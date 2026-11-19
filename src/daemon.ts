@@ -10719,7 +10719,7 @@ ipcRoute('POST', REPORT_SESSION_RELAY_ROUTE, async (req, res) => {
       ? 'private_card'
       : !larkTransportEnabled({ chatId: ds!.chatId, apiOnly: bot.apiOnly }) ? 'no_lark_transport' : undefined;
     if (blockedBy) return unpublished({ publicationError: 'report_publication_unavailable', blockedBy });
-    const card = buildMarkdownCard(buildRelayFallbackReportMarkdown(reason, fallback.content), undefined, '');
+    const card = buildMarkdownCard(buildRelayFallbackReportMarkdown(reason), undefined, '');
     let published: ReportDeliveryResponse;
     try {
       published = await deliverPublishedReport({
@@ -10727,6 +10727,11 @@ ipcRoute('POST', REPORT_SESSION_RELAY_ROUTE, async (req, res) => {
         key: fallback.deliveryKey,
         cardJson: card, chatId: fallback.chatId,
         delivery: 'publish',
+        beforeFirstPublication: () => atomicWriteFileSync(
+          join(config.session.dataDir, 'report-deliveries', `${fallback.deliveryKey}.report.json`),
+          JSON.stringify({ dispatchRoot: fallback.dispatchRoot, sessionId: ds!.session.sessionId, reason, content: fallback.content }),
+          { mode: 0o600, durable: true, followTargetSymlink: false },
+        ),
         validate: () => {
           const fresh = authorizeFallback();
           if (findActiveBySessionId(ds!.session.sessionId) !== ds
@@ -10777,9 +10782,6 @@ ipcRoute('POST', REPORT_SESSION_RELAY_ROUTE, async (req, res) => {
     if (!proof.ok) throw new Error(proof.error);
   };
   const targetDaemon = findOnlineDaemon(decision.target.larkAppId);
-  if (!targetDaemon && decision.delivery === 'relay') {
-    return jsonRes(res, 503, { ok: false, error: 'relay_target_daemon_offline' });
-  }
   const triggerMeta = {
     requestId: `report:${decision.source.sessionId}:${Date.now()}`,
     receivedAt: new Date().toISOString(),

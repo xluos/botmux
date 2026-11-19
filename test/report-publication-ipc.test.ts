@@ -1,7 +1,7 @@
 /** Real HTTP IPC router, authorization, journal and sessionReply; only the
  * provider and source daemon transport are replaced. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
@@ -275,15 +275,15 @@ describe('report publication IPC', () => {
       ds.session.replyTargets = { 'turn-report': { rootMessageId: 'om_dispatch', updatedAt: new Date().toISOString() } };
     }
     sessions.set(activeSessionKey(ds), ds);
-    const result = await report();
+    const result = await report({ publishTo: 'thread' });
     expect(result).toMatchObject({ status: 200, body: { publishedMessageId: 'om_reply',
       publicationTarget: { mode: 'thread', rootMessageId: 'om_dispatch', chatId: CHAT } } });
     expect(mocks.reply).toHaveBeenCalledWith(APP, 'om_dispatch', expect.any(String), 'interactive', true,
       expect.any(String), expect.objectContaining({ sessionId: 'source' }));
     expect(mocks.send).not.toHaveBeenCalled();
   });
-  it('publishes at the authenticated task chat top level', async () => {
-    expect(await report({ publishTo: 'chat' })).toMatchObject({ status: 200, body: {
+  it.each([{}, { publishTo: 'chat' }])('publishes at the authenticated task chat top level with %j', async options => {
+    expect(await report(options)).toMatchObject({ status: 200, body: {
       publishedMessageId: 'om_top', publicationTarget: { mode: 'top-level', chatId: CHAT },
     } });
     expect(mocks.send).toHaveBeenCalledWith(APP, CHAT, expect.any(String), 'interactive', expect.any(String), expect.any(Object));
@@ -301,14 +301,14 @@ describe('report publication IPC', () => {
   });
   it('retries a withdrawn-root rejection with no unknown journal or fallback send', async () => {
     mocks.reply.mockRejectedValueOnce(Object.assign(new Error('withdrawn'), { name: 'MessageWithdrawnError' }));
-    expect(await report()).toMatchObject({ status: 422, body: { error: 'report_publication_rejected' } });
+    expect(await report({ publishTo: 'thread' })).toMatchObject({ status: 422, body: { error: 'report_publication_rejected' } });
     expect(journals()).toEqual([]); expect(mocks.send).not.toHaveBeenCalled();
-    expect((await report()).status).toBe(200);
+    expect((await report({ publishTo: 'thread' })).status).toBe(200);
   });
   it('publishes changed content with a new key instead of replaying the old receipt', async () => {
     mocks.reply.mockResolvedValueOnce('om_first').mockResolvedValueOnce('om_second');
-    const first = await report(); const replay = await report();
-    const second = await report({ content: 'corrected result' });
+    const first = await report({ publishTo: 'thread' }); const replay = await report({ publishTo: 'thread' });
+    const second = await report({ publishTo: 'thread', content: 'corrected result' });
     expect(replay.body).toEqual(first.body);
     expect(first.body.publishedMessageId).toBe('om_first');
     expect(second.body.publishedMessageId).toBe('om_second');
@@ -317,14 +317,14 @@ describe('report publication IPC', () => {
   });
   it('retries only relay when the source daemon comes back online', async () => {
     mocks.online.mockReturnValue(undefined);
-    const first = await report({ delivery: 'publish-and-relay' });
+    const first = await report({ delivery: 'publish-and-relay', publishTo: 'thread' });
     expect(first.status).toBeGreaterThanOrEqual(500);
     expect(first.body.publishedMessageId).toBe('om_reply');
     mocks.online.mockReturnValue({ ipcPort: 19999 });
-    const retry = await report({ delivery: 'publish-and-relay' });
+    const retry = await report({ delivery: 'publish-and-relay', publishTo: 'thread' });
     expect(retry.status).toBe(200); expect(mocks.reply).toHaveBeenCalledTimes(1);
     expect(mocks.fetch.mock.calls.filter(call => call[1] === '/api/trigger')).toHaveLength(1);
-    expect((await report({ delivery: 'publish-and-relay' })).body).toEqual(retry.body);
+    expect((await report({ delivery: 'publish-and-relay', publishTo: 'thread' })).body).toEqual(retry.body);
     expect(mocks.fetch.mock.calls.filter(call => call[1] === '/api/trigger')).toHaveLength(1);
   });
 });
@@ -366,10 +366,15 @@ describe('relay fallback publication (#2262)', () => {
     expect(mocks.reply).toHaveBeenCalledTimes(1);
     expect(mocks.reply).toHaveBeenCalledWith(APP, 'om_dispatch', expect.any(String), 'interactive', true,
       expect.any(String), expect.objectContaining({ sessionId: 'source' }));
-    // The notice leads the card; the original report follows it unchanged.
     const [notice, ...rest] = publishedCardBlocks();
     expect(notice).toContain(`未送达主编排：${UNDELIVERED_REPORT_RELAY_REASON_TEXT[reason]}`);
-    expect(rest).toEqual(['Result', 'Done']);
+    expect(rest).toEqual([]);
+    const dir = join(config.session.dataDir, 'report-deliveries');
+    const records = readdirSync(dir).filter(name => name.endsWith('.report.json'));
+    expect(records).toHaveLength(1);
+    const record = join(dir, records[0]!);
+    expect(statSync(record).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(record, 'utf8')).content).toContain('Done');
   };
 
   it('publishes visibly when the orchestrator daemon is offline', async () => {

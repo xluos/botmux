@@ -950,11 +950,10 @@ describe('report relay fallback (#2262)', () => {
       .toBe(false);
   });
 
-  it('leads the visible report with the undelivered reason and keeps the report intact', () => {
+  it('only publishes the undelivered reason', () => {
     for (const [reason, text] of Object.entries(UNDELIVERED_REPORT_RELAY_REASON_TEXT)) {
-      const markdown = buildRelayFallbackReportMarkdown(reason as keyof typeof UNDELIVERED_REPORT_RELAY_REASON_TEXT, '## 结果\n完成');
-      expect(markdown.split('\n')[0]).toContain(`未送达主编排：${text}`);
-      expect(markdown.endsWith('\n\n## 结果\n完成')).toBe(true);
+      const markdown = buildRelayFallbackReportMarkdown(reason as keyof typeof UNDELIVERED_REPORT_RELAY_REASON_TEXT);
+      expect(markdown).toBe(`**未送达主编排：${text}**`);
     }
   });
 

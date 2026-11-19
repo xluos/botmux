@@ -310,7 +310,7 @@ describe('report CLI recipient root and authenticated relay', () => {
     expect(result.requests).toEqual([{ url: '/api/report-relay', body: {
       sessionId: 'current-thread', dispatchRoot: THREAD, content: 'Ready for review', delivery: 'relay',
       originCapability: CAPABILITY, originTurnId: 'turn-report', originDispatchAttempt: 2,
-      relayFallback: 'publish',
+      relayFallback: 'notice-only',
     } }]);
   });
 
@@ -675,7 +675,7 @@ describe('report CLI relay fallback (#2262)', () => {
       ok: true, triggerId: 'trigger-report', reportTarget: { sessionId: 'orchestrator', larkAppId: 'cli_reviewer' },
     } });
     expect(result.status, result.stderr).toBe(0);
-    expect(result.requests[0].body).toMatchObject({ relayFallback: 'publish', explicitDispatchRoot: true });
+    expect(result.requests[0].body).toMatchObject({ relayFallback: 'notice-only', explicitDispatchRoot: true });
     expect(result.output).toMatchObject({ delivery: 'orchestrator-session', reportedTo: 'orchestrator' });
     expect(result.output).not.toHaveProperty('relayDelivered');
   });

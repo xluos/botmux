@@ -17044,7 +17044,7 @@ async function cmdReport(rest: string[]): Promise<void> {
   --dispatch-root <id>   dispatch 注入的精确 seed；优先且不命中时 fail closed
   --recipient-root <id>  仅指定历史收件人来源根消息；校验失败不降级，不代替 --dispatch-root
   --delivery <mode>      relay（默认，仅回传来源会话；主编排不在线、会话已关闭或还没启动好、
-                         派单目标已不在时，改为在当前派单话题可见发布并注明未送达原因）|
+                         派单目标已不在时，在当前派单话题提示未送达原因，正文保存在本机）|
                          publish（仅发布到当前聊天）|publish-and-relay（发布并回传来源会话）
   --publish-to <target>  chat（默认，当前群顶层）|thread（当前派单话题）
   --status <状态>        同步子任务状态：pending|in_progress|blocked|completed|failed
@@ -17426,7 +17426,11 @@ async function cmdReport(rest: string[]): Promise<void> {
           ...(projectProgressRaw !== undefined ? { progress: Number(projectProgressRaw) } : {}),
           ...(projectRemaining ? { remaining: projectRemaining } : {}),
           ...(projectMilestone ? { milestone: projectMilestone } : {}),
-          ...(reportDelivery !== 'relay' ? { delivery: reportDelivery } : {}),
+          delivery: reportDelivery,
+          ...(reportDelivery === 'relay' ? {
+            relayFallback: 'notice-only',
+            ...(explicitDispatchRoot ? { explicitDispatchRoot: true } : {}),
+          } : {}),
           ...(publishTo ? { publishTo } : {}),
         },
       });

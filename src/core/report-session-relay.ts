@@ -185,7 +185,7 @@ function verifyReportRelaySource(
   const publishTo = body.publishTo ?? 'chat';
   if (publishTo !== 'thread' && publishTo !== 'chat') return { ok: false, status: 400, error: 'bad_publish_target' };
   if (delivery === 'relay' && body.publishTo !== undefined) return { ok: false, status: 400, error: 'publish_target_requires_publication' };
-  if (body.relayFallback !== undefined && body.relayFallback !== 'publish') {
+  if (body.relayFallback !== undefined && body.relayFallback !== 'publish' && body.relayFallback !== 'notice-only') {
     return { ok: false, status: 400, error: 'bad_relay_fallback' };
   }
   if (body.relayFallback !== undefined && delivery !== 'relay') {
@@ -248,7 +248,7 @@ function verifyReportRelaySource(
     content,
     delivery,
     publishTo,
-    relayFallback: body.relayFallback === 'publish',
+    relayFallback: body.relayFallback === 'publish' || body.relayFallback === 'notice-only',
     explicitDispatchRoot: body.explicitDispatchRoot === true,
     ...(projectStatus ? { projectStatus } : {}),
     ...(typeof progress === 'number' ? { progress } : {}),
@@ -414,14 +414,13 @@ export function authorizeReportRelayFallbackPublication(
 export function wantsReportRelayFallbackOnMissingTarget(raw: unknown): boolean {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
   const body = raw as Record<string, unknown>;
-  return body.relayFallback === 'publish' && body.explicitDispatchRoot === true;
+  return (body.relayFallback === 'publish' || body.relayFallback === 'notice-only') && body.explicitDispatchRoot === true;
 }
 
 export function buildRelayFallbackReportMarkdown(
   reason: UndeliveredReportRelayReason,
-  content: string,
 ): string {
-  return `**未送达主编排：${UNDELIVERED_REPORT_RELAY_REASON_TEXT[reason]}**\n\n${content}`;
+  return `**未送达主编排：${UNDELIVERED_REPORT_RELAY_REASON_TEXT[reason]}**`;
 }
 
 export type ReportRelayFallbackBlockedBy = 'prompt_injection' | 'private_card' | 'no_lark_transport';
@@ -450,7 +449,7 @@ export function describeReportRelayFallback(raw: unknown): string | undefined {
     : typeof fallback.reasonText === 'string' ? fallback.reasonText : undefined;
   const failed = reason ? `回注失败（${reason}）` : '回注失败';
   return fallback.published === true
-    ? `${failed}，已在派单话题可见发布`
+    ? `${failed}，已在派单话题提示未送达`
     : `${failed}，未能发布：${describeReportFallbackPublicationFailure(fallback.publicationError, fallback.blockedBy)}`;
 }
 
