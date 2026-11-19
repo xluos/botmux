@@ -6,9 +6,10 @@ import * as pty from '../../utils/pty.js';
 import xtermHeadless from '@xterm/headless';
 import type { BackendType, SessionBackend, SpawnOpts, SessionProbe, HerdrBackendConfig, HerdrBackendPlacement } from './types.js';
 import { logger } from '../../utils/logger.js';
-import { sessionChildEnvWithInject } from '../../core/session-env.js';
+import { sessionChildEnvWithInject, sessionEnvUnsetFlags, trustedSessionEnvUnsetFlags } from '../../core/session-env.js';
 import { herdrExecutable } from '../../utils/herdr-executable.js';
 import { herdrPaneTerminalDevice, readTerminalDeviceGrid } from '../../utils/herdr-pane-grid.js';
+import { maskCredentialShapes } from '../../core/stuck-page-catalog.js';
 
 const { Terminal } = xtermHeadless;
 
@@ -69,8 +70,33 @@ const SERVER_BOOT_DEADLINE_MS = 5000;
 const STATUS_WAIT_TIMEOUT_MS = 30_000;
 // Bound automatic agent detection after explicitly running the launcher in a
 // new pane. Input readiness remains gated by the worker's onAgentStatus hook.
-const PANE_AGENT_START_TIMEOUT_MS = 30_000;
+// 60s rather than 30s: on a heavily loaded host a cold CLI start
+// plus herdr's own detection can exceed 30s, and the failure is terminal for
+// a session started by an inbound message (no daemon-side startup auto-retry).
+export const PANE_AGENT_START_TIMEOUT_MS = 60_000;
 const PANE_AGENT_DETECTION_POLL_MS = 100;
+// A launch that Herdr never recognises is usually a one-off stall (observed
+// on a loaded macOS host: the same command re-run seconds later starts in
+// ~3s, while sibling sessions start normally). The failure is terminal for a
+// turn-carrying session — the daemon only auto-retries turn-less startups —
+// so a fresh CLI start (SpawnOpts.retryPaneAgentStart) is retried once in a
+// FRESH pane before it is reported. Restarts do not opt in: the restart
+// coordinator's 40s deadline would expire first and a late success would
+// leave the session fenced (see restart-paths-worker-ready.test.ts).
+export const PANE_AGENT_START_ATTEMPTS = 2;
+// Rows of the stalled pane logged before it is closed, for diagnosis.
+const PANE_AGENT_STALL_SNAPSHOT_LINES = 15;
+
+/** Herdr never recognised the launched CLI within the deadline (the only
+ *  launch failure worth a fresh-pane retry; wrong kind / herdr errors are not). */
+class PaneAgentNotDetectedError extends Error {
+  /** Whether the attempt's pane (or the tab/workspace holding it) was closed. */
+  closed = false;
+  constructor(message: string, readonly paneId: string, readonly snapshot?: string) {
+    super(message);
+    this.name = 'PaneAgentNotDetectedError';
+  }
+}
 // A started launcher deletes itself. This fallback only reaps one Herdr never
 // ran, and is long enough for a macOS Gatekeeper assessment of the exec to end.
 const PANE_AGENT_LAUNCHER_FALLBACK_CLEANUP_MS = 60_000;
@@ -90,7 +116,6 @@ const PANE_AGENT_KIND_BY_EXECUTABLE: Readonly<Record<string, string>> = {
   pi: 'pi',
   claude: 'claude',
   codex: 'codex',
-  gemini: 'gemini',
   'cursor-agent': 'cursor',
   agy: 'agy',
   omp: 'omp',
@@ -134,6 +159,9 @@ function jsonCommand(args: string[], opts?: { timeout?: number; input?: string; 
   return result.ok ? result.value : undefined;
 }
 
+/** exec failures (errno codes) that waiting will not fix. */
+const HERDR_EXEC_PERMANENT_CODES = new Set(['ENOENT', 'EACCES', 'ENOEXEC', 'ENOTDIR']);
+
 /** Required command variant used by multi-step Herdr protocols.
  *
  * `jsonCommand()` intentionally collapses command failures to undefined for
@@ -163,17 +191,24 @@ function requiredJsonCommand(
     const stderr = typeof err?.stderr === 'string' ? err.stderr.trim() : err?.stderr?.toString?.().trim();
     const stdout = typeof err?.stdout === 'string' ? err.stdout.trim() : err?.stdout?.toString?.().trim();
     const detail = stderr || stdout;
-    throw new Error(`${operation} failed${detail ? `: ${detail.slice(0, 1000)}` : ''}`);
+    // herdr did not answer (our exec deadline hit, the host could not fork, or
+    // it exited without output), as opposed to answering with an error. A
+    // missing or unusable executable will not get better by waiting.
+    const transient = err?.code
+      ? !HERDR_EXEC_PERMANENT_CODES.has(err.code)
+      : !detail;
+    throw Object.assign(new Error(`${operation} failed${detail ? `: ${detail.slice(0, 1000)}` : ''}`),
+      transient ? { herdrTransient: true } : {});
   }
   if (!raw) {
     if (opts?.allowEmpty) return undefined;
-    throw new Error(`${operation} failed: empty response`);
+    throw Object.assign(new Error(`${operation} failed: empty response`), { herdrTransient: true });
   }
   let value: any;
   try {
     value = JSON.parse(raw);
   } catch {
-    throw new Error(`${operation} failed: invalid JSON response`);
+    throw Object.assign(new Error(`${operation} failed: invalid JSON response`), { herdrTransient: true });
   }
   if (value?.error) {
     const code = typeof value.error.code === 'string' ? value.error.code : 'unknown_error';
@@ -239,6 +274,27 @@ function shellSingleQuote(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
+/** The command Herdr finally executes for the CLI.
+ *
+ * Herdr starts the CLI from an INTERACTIVE shell, so both kinds of removal must
+ * sit on the FINAL exec — after the pane's rcfile ran:
+ *   - ordinary `unsetEnv` (session env overlay removals, and a fresh dsh-tui
+ *     spawn's launcher resume markers which the rcfile could otherwise re-add),
+ *   - protected host-authorized removals (which may name reserved BOTMUX_*
+ *     keys), keeping their existing trusted-only validation.
+ */
+export function buildHerdrFinalCommand(
+  bin: string,
+  args: string[],
+  opts: { unsetEnv?: readonly string[]; protectedUnsetEnv?: readonly string[] },
+): string[] {
+  const unsetFlags = [
+    ...sessionEnvUnsetFlags(opts.unsetEnv),
+    ...trustedSessionEnvUnsetFlags(opts.protectedUnsetEnv),
+  ];
+  return unsetFlags.length > 0 ? ['/usr/bin/env', ...unsetFlags, bin, ...args] : [bin, ...args];
+}
+
 /** Build a short-lived canonical launcher for Herdr's managed-agent facade.
  *
  * Run this script by absolute path so interactive shell rc files cannot
@@ -248,15 +304,16 @@ function shellSingleQuote(value: string): string {
  * once when a launch step fails, and only as a delayed fallback after the
  * agent was detected (see startPaneAgent).
  */
-function createPaneAgentLauncher(
+export function createPaneAgentLauncher(
   canonicalExecutable: string,
   bin: string,
   args: string[],
   originalPath: string,
+  opts: { unsetEnv?: readonly string[]; protectedUnsetEnv?: readonly string[] },
 ): { dir: string; path: string } {
   const dir = mkdtempSync(join(tmpdir(), 'botmux-herdr-launch-'));
   const path = join(dir, canonicalExecutable);
-  const command = [bin, ...args].map(shellSingleQuote).join(' ');
+  const command = buildHerdrFinalCommand(bin, args, opts).map(shellSingleQuote).join(' ');
   writeFileSync(path, [
     '#!/bin/sh',
     // Minimise the lifetime of the mode-0700 file containing the exact argv.
@@ -667,6 +724,10 @@ export class HerdrBackend implements SessionBackend {
     this.childEnv = this.opts.externalTarget
       ? undefined
       : sessionChildEnvWithInject(opts);
+    const protectedUnsetFlags = trustedSessionEnvUnsetFlags(opts.protectedUnsetEnv);
+    for (let index = 1; index < protectedUnsetFlags.length; index += 2) {
+      delete this.childEnv?.[protectedUnsetFlags[index]!];
+    }
     this.ensureServer();
 
     const external = this.opts.externalTarget;
@@ -709,13 +770,20 @@ export class HerdrBackend implements SessionBackend {
         const envArgs = this.opts.ownsSession === false
           ? envCommandArgs(this.childEnv ?? {})
           : [];
+        // Ordinary + protected removals both have to survive the pane's shell
+        // rcfile, so they belong on the FINAL command (see
+        // buildHerdrFinalCommand) — not merely on the env this call forwards.
+        const finalCommand = buildHerdrFinalCommand(bin, args, {
+          unsetEnv: opts.unsetEnv,
+          protectedUnsetEnv: opts.protectedUnsetEnv,
+        });
         const started = requiredJsonCommand(
           `herdr agent start ${this.agentName} in ${this.sessionName}`,
           herdrSessionArgs(this.sessionName, [
           'agent', 'start', this.agentName,
           '--cwd', opts.cwd,
           ...envArgs,
-          '--', bin, ...args,
+          '--', ...finalCommand,
           ]),
           { timeout: 10_000, env: this.childEnv },
         );
@@ -916,6 +984,20 @@ export class HerdrBackend implements SessionBackend {
 
   getChildPid(): number | null {
     if (this.cliPid) return this.cliPid;
+    const pid = this.readForegroundLaunchPid();
+    if (pid !== null) this.cliPid = pid;
+    return this.cliPid ?? null;
+  }
+
+  getStablePanePid(): number | null {
+    // Re-read the same foreground launch identity that supplied the worker's
+    // original panePid, but never consult the cliPid later refined by wrapper
+    // discovery. A transient initial failure can therefore recover to the same
+    // identity; a real foreground replacement fails the retry fence.
+    return this.readForegroundLaunchPid();
+  }
+
+  private readForegroundLaunchPid(): number | null {
     if (!this.paneId || !this.cliExecutable || this.exited) return null;
     // HERDR owns the process, so it is not a child of the worker. Resolve
     // the exact pane's foreground CLI for the worker's procStart-bound marker.
@@ -929,9 +1011,7 @@ export class HerdrBackend implements SessionBackend {
         && basename(executable) === this.cliExecutable
         && Number.isSafeInteger(p.pid) && p.pid > 1 && p.pid !== info.shell_pid;
     });
-    if (candidates.length !== 1) return null;
-    this.cliPid = candidates[0].pid;
-    return this.cliPid ?? null;
+    return candidates.length === 1 ? candidates[0].pid : null;
   }
 
   getAttachInfo() {
@@ -1086,8 +1166,57 @@ export class HerdrBackend implements SessionBackend {
    * rc files can reorder PATH and bypass our launcher, losing wrappers and
    * argv. Execute the launcher explicitly with `pane run`, wait for Herdr to
    * detect the expected kind, then name and verify that exact pane's agent.
+   *
+   * Not detected within PANE_AGENT_START_TIMEOUT_MS: the attempt's pane is
+   * closed (with a snapshot of its screen logged) and the launch is retried
+   * once in a fresh pane; only the last attempt's failure is reported.
    */
   private startPaneAgent(bin: string, args: string[], opts: SpawnOpts): string {
+    const attempts = opts.retryPaneAgentStart ? PANE_AGENT_START_ATTEMPTS : 1;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return this.startPaneAgentOnce(bin, args, opts);
+      } catch (err) {
+        if (!(err instanceof PaneAgentNotDetectedError)) throw err;
+        // The screen is the only evidence of why the CLI never showed up. Keep
+        // it off stderr: the daemon may post a dying worker's last stderr rows
+        // to the chat.
+        if (err.snapshot) {
+          logger.info(`[herdr-backend] last rows of stalled pane ${err.paneId} (attempt ${attempt}/${attempts}):\n${err.snapshot}`);
+        }
+        if (attempt >= attempts || !err.closed) {
+          if (attempts > 1) {
+            err.message += err.closed
+              ? ` (attempt ${attempt}/${attempts})`
+              : ` (attempt ${attempt}/${attempts}; the stalled pane could not be closed, so it was not retried)`;
+          }
+          throw err;
+        }
+        logger.warn(
+          `[herdr-backend] ${err.message}; closed it and retrying in a fresh pane `
+          + `(attempt ${attempt + 1}/${attempts})`,
+        );
+        // The failed attempt already closed what it created; never let the
+        // retry (or a later kill) target those stale ids.
+        this.createdWorkspaceId = undefined;
+        this.createdTabId = undefined;
+        this.paneId = undefined;
+      }
+    }
+  }
+
+  /** Rows at the bottom of a stalled pane, best effort (never throws). */
+  private stalledPaneSnapshot(paneId: string): string | undefined {
+    const text = readHerdrTextCommand(herdrSessionArgs(this.sessionName, [
+      'pane', 'read', paneId, '--source', 'recent', '--lines', String(PANE_AGENT_STALL_SNAPSHOT_LINES), '--format', 'text',
+    ]));
+    const rows = text.split('\n').map(r => r.trimEnd()).filter(Boolean);
+    return rows.length
+      ? maskCredentialShapes(rows.slice(-PANE_AGENT_STALL_SNAPSHOT_LINES).join('\n')).slice(0, 2000)
+      : undefined;
+  }
+
+  private startPaneAgentOnce(bin: string, args: string[], opts: SpawnOpts): string {
     // Launch wrappers can replace bin with env, systemd-run, or a sandbox.
     // Identify the managed kind by the original CLI; the launcher still
     // executes the complete wrapped command.
@@ -1184,7 +1313,10 @@ export class HerdrBackend implements SessionBackend {
       }
       this.paneId = paneId;
 
-      launcher = createPaneAgentLauncher(kind, bin, args, originalPath);
+      launcher = createPaneAgentLauncher(kind, bin, args, originalPath, {
+        unsetEnv: opts.unsetEnv,
+        protectedUnsetEnv: opts.protectedUnsetEnv,
+      });
       requiredJsonCommand(
         `herdr pane run ${paneId} in ${this.sessionName}`,
         // One quoted COMMAND argument reaches the shell verbatim, even while
@@ -1195,12 +1327,26 @@ export class HerdrBackend implements SessionBackend {
 
       const detectionDeadline = Date.now() + PANE_AGENT_START_TIMEOUT_MS;
       let detected = false;
+      let lastListError: Error | undefined;
       while (Date.now() < detectionDeadline) {
-        const listed = requiredJsonCommand(
-          `herdr agent list in ${this.sessionName}`,
-          herdrSessionArgs(this.sessionName, ['agent', 'list']),
-          { timeout: Math.max(1, Math.min(5000, detectionDeadline - Date.now())), env: this.childEnv },
-        );
+        let listed: any;
+        try {
+          listed = requiredJsonCommand(
+            `herdr agent list in ${this.sessionName}`,
+            herdrSessionArgs(this.sessionName, ['agent', 'list']),
+            { timeout: Math.max(1, Math.min(5000, detectionDeadline - Date.now())), env: this.childEnv },
+          );
+        } catch (err: any) {
+          // A poll herdr did not answer (timed out / no output / empty / not
+          // JSON) on a loaded host is not a verdict on the launch: keep polling
+          // until the deadline. Anything herdr actually answered with — a JSON
+          // error on stdout or stderr, a missing binary — still fails at once.
+          if (!err?.herdrTransient) throw err;
+          lastListError = err;
+          sleepSync(Math.min(PANE_AGENT_DETECTION_POLL_MS, detectionDeadline - Date.now()));
+          continue;
+        }
+        lastListError = undefined;
         const agent = extractAgents(listed).find(row => row?.pane_id === paneId && !agentRowExited(row));
         if (agent?.agent === kind) {
           detected = true;
@@ -1212,7 +1358,12 @@ export class HerdrBackend implements SessionBackend {
         sleepSync(Math.min(PANE_AGENT_DETECTION_POLL_MS, detectionDeadline - Date.now()));
       }
       if (!detected) {
-        throw new Error(`Herdr did not detect "${kind}" in pane ${paneId} within ${PANE_AGENT_START_TIMEOUT_MS} ms`);
+        throw new PaneAgentNotDetectedError(
+          `Herdr did not detect "${kind}" in pane ${paneId} within ${PANE_AGENT_START_TIMEOUT_MS} ms`
+          + (lastListError ? ` (last agent list error: ${lastListError.message})` : ''),
+          paneId,
+          this.stalledPaneSnapshot(paneId),
+        );
       }
 
       requiredJsonCommand(
@@ -1233,24 +1384,28 @@ export class HerdrBackend implements SessionBackend {
       launched = true;
       return paneId;
     } catch (err) {
+      // Any successful close removes the pane (closing its workspace or tab
+      // closes it too, after which `pane close` itself reports failure).
+      let closed = false;
       if (typeof this.createdWorkspaceId === 'string' && this.createdWorkspaceId) {
-        runHerdr(
+        closed = runHerdr(
           herdrSessionArgs(this.sessionName, ['workspace', 'close', this.createdWorkspaceId]),
           { timeout: 5000 },
-        );
+        ) || closed;
       }
       if (typeof this.createdTabId === 'string' && this.createdTabId) {
-        runHerdr(
+        closed = runHerdr(
           herdrSessionArgs(this.sessionName, ['tab', 'close', this.createdTabId]),
           { timeout: 5000 },
-        );
+        ) || closed;
       }
       if (typeof paneId === 'string' && paneId) {
-        runHerdr(
+        closed = runHerdr(
           herdrSessionArgs(this.sessionName, ['pane', 'close', paneId]),
           { timeout: 5000 },
-        );
+        ) || closed;
       }
+      if (err instanceof PaneAgentNotDetectedError) err.closed = closed;
       throw err;
     } finally {
       if (launcher && launched) {

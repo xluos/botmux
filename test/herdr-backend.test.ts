@@ -18,7 +18,7 @@
 import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 
 // Command assertions use the bare name whether or not this host has herdr on PATH.
 vi.mock('../src/utils/herdr-executable.js', () => ({ herdrExecutable: () => 'herdr' }));
@@ -33,7 +33,10 @@ vi.mock('node-pty', () => ({
 
 import { execFileSync, spawn } from 'node:child_process';
 import * as pty from 'node-pty';
-import { HerdrBackend, __testOnly_resetHerdrAgentWaitProbe, chunkByUtf8Bytes } from '../src/adapters/backend/herdr-backend.js';
+import {
+  HerdrBackend, PANE_AGENT_START_TIMEOUT_MS, PANE_AGENT_START_ATTEMPTS, __testOnly_resetHerdrAgentWaitProbe, chunkByUtf8Bytes,
+} from '../src/adapters/backend/herdr-backend.js';
+import { logger } from '../src/utils/logger.js';
 
 const mockedExecFileSync = vi.mocked(execFileSync);
 const mockedSpawn = vi.mocked(spawn);
@@ -414,6 +417,47 @@ describe('HerdrBackend.spawn', () => {
     be.kill();
   });
 
+  it.skipIf(process.platform === 'win32')('Herdr 0.7.5: removes protected env after the interactive rcfile before exec', async () => {
+    setManagedLaunchResponses('claude');
+    const be = new HerdrBackend(SESSION);
+    be.spawn('/usr/bin/env', [], {
+      cwd: '/work',
+      cols: 120,
+      rows: 30,
+      env: {
+        PATH: '/usr/bin:/bin',
+        FIXTURE_SECRET: 'base-secret',
+        BOTMUX_PROTECTED_SECRET_FD: '3',
+      },
+      injectEnv: { FIXTURE_TOKEN: 'per-bot-token' },
+      protectedUnsetEnv: ['FIXTURE_SECRET', 'FIXTURE_TOKEN', 'BOTMUX_PROTECTED_SECRET_FD'],
+      cliBin: '/home/test/.local/bin/claude',
+    });
+
+    const workspaceCall = herdrCall('workspace', 'create')!;
+    expect(workspaceCall).not.toContain('FIXTURE_SECRET=base-secret');
+    expect(workspaceCall).not.toContain('FIXTURE_TOKEN=per-bot-token');
+    expect(workspaceCall).not.toContain('BOTMUX_PROTECTED_SECRET_FD=3');
+
+    const launcherPath = paneLauncherPath();
+    const { execFileSync: realExecFileSync } = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+    const output = realExecFileSync('/bin/sh', [launcherPath], {
+      encoding: 'utf8',
+      env: {
+        PATH: '/usr/bin:/bin',
+        KEEP_AFTER_RC: 'visible',
+        FIXTURE_SECRET: 'restored-by-rcfile',
+        FIXTURE_TOKEN: 'restored-by-rcfile',
+        BOTMUX_PROTECTED_SECRET_FD: '9',
+      },
+    });
+    expect(output).toContain('KEEP_AFTER_RC=visible');
+    expect(output).not.toContain('FIXTURE_SECRET=');
+    expect(output).not.toContain('FIXTURE_TOKEN=');
+    expect(output).not.toContain('BOTMUX_PROTECTED_SECRET_FD=');
+    be.kill();
+  });
+
   it('Herdr 0.7.5: rejects unsupported launch wrappers before creating a workspace', () => {
     setManagedLaunchResponses('pi');
     const be = new HerdrBackend(SESSION);
@@ -545,7 +589,7 @@ describe('HerdrBackend.spawn', () => {
     setManagedLaunchResponses('pi', [{
       match: a => a.includes('agent') && a.includes('list'),
       reply: () => {
-        vi.setSystemTime(++polls === 1 ? 29_950 : 30_000);
+        vi.setSystemTime(++polls === 1 ? PANE_AGENT_START_TIMEOUT_MS - 50 : PANE_AGENT_START_TIMEOUT_MS);
         return JSON.stringify({ result: { agents: [
           { name: null, pane_id: MANAGED_PANE, agent: null },
         ] } });
@@ -553,8 +597,9 @@ describe('HerdrBackend.spawn', () => {
     }]);
     const be = new HerdrBackend(SESSION);
 
+    // No retryPaneAgentStart (an in-worker restart): one attempt only.
     expect(() => be.spawn('pi', [], { cwd: '/work', cols: 80, rows: 24, env: {} }))
-      .toThrow(/did not detect "pi" in pane w_launch-1 within 30000 ms/);
+      .toThrow(/did not detect "pi" in pane w_launch-1 within \d+ ms$/);
     const listCalls = mockedExecFileSync.mock.calls.filter(call => {
       const args = call[1] as string[];
       return args.includes('agent') && args.includes('list');
@@ -565,6 +610,392 @@ describe('HerdrBackend.spawn', () => {
     expect(herdrCall('agent', 'rename')).toBeUndefined();
     expect(herdrCall('agent', 'start')).toBeUndefined();
     expect(existsSync(dirname(paneLauncherPath()))).toBe(false);
+    be.kill();
+  });
+
+  /** Herdr replies for a fresh start whose first `n` launches are never
+   *  recognised; later launches come up as claude. */
+  function stallFirstLaunches(n: number, extra: HerdrResponseHandler[] = []): { workspaces: () => number } {
+    let workspaces = 0;
+    setManagedLaunchResponses('claude', [
+      ...extra,
+      {
+        match: a => a.includes('workspace') && a.includes('create'),
+        reply: () => { workspaces++; return WORKSPACE_CREATED_REPLY(`w_try${workspaces}`, `w_try${workspaces}-1`); },
+      },
+      {
+        match: a => a.includes('pane') && a.includes('read'),
+        reply: () => PANE_READ_REPLY('$ /tmp/botmux-launch/claude\nexport ANTHROPIC_AUTH_TOKEN=sk-abcdefghijklmnop\n'),
+      },
+      {
+        match: a => a.includes('agent') && a.includes('list'),
+        reply: () => {
+          if (workspaces <= n) {
+            vi.setSystemTime(Date.now() + PANE_AGENT_START_TIMEOUT_MS);
+            return JSON.stringify({ result: { agents: [{ name: null, pane_id: `w_try${workspaces}-1`, agent: null }] } });
+          }
+          return JSON.stringify({ result: { agents: [
+            { name: null, pane_id: `w_try${workspaces}-1`, agent: 'claude', agent_status: 'idle' },
+          ] } });
+        },
+      },
+      {
+        match: a => a.includes('agent') && a.includes('get'),
+        reply: () => JSON.stringify({ result: { agent: { name: 'botmux', pane_id: `w_try${workspaces}-1`, agent: 'claude' } } }),
+      },
+    ]);
+    return { workspaces: () => workspaces };
+  }
+
+  const FRESH_START = { cwd: '/work', cols: 80, rows: 24, env: {}, retryPaneAgentStart: true };
+
+  it('Herdr 0.7.5: a fresh start Herdr never recognises is retried once in a fresh pane', () => {
+    // 11/2026: on a loaded macOS host a fresh session's launch occasionally
+    // stalled past the deadline while siblings started normally, and re-sending
+    // the same message started it in ~3s. A turn-carrying startup failure gets
+    // no daemon-side retry, so the worker retries once before reporting it.
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined as any);
+    const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined as any);
+    onTestFinished(() => { warn.mockRestore(); info.mockRestore(); });
+    const herdr = stallFirstLaunches(1);
+    const be = new HerdrBackend(SESSION);
+
+    be.spawn('/usr/local/bin/claude', ['--session-id', 'sid-1'], FRESH_START);
+
+    expect(herdr.workspaces()).toBe(2);
+    expect(herdrCall('workspace', 'close', 'w_try1')).toBeDefined();   // the stalled attempt is closed
+    expect(herdrCall('workspace', 'close', 'w_try2')).toBeUndefined(); // the retry is kept
+    expect(herdrCall('pane', 'read', 'w_try1-1')).toBeDefined();       // snapshot taken before closing
+    expect(herdrCall('agent', 'rename')).toEqual(['--session', SESSION, 'agent', 'rename', 'w_try2-1', 'botmux']);
+    const runs = mockedExecFileSync.mock.calls
+      .map(call => call[1] as string[])
+      .filter(args => args.includes('pane') && args.includes('run'));
+    expect(runs.map(args => args[4])).toEqual(['w_try1-1', 'w_try2-1']);
+    // stderr (warn) gets one summary line; the screen goes to the log only, masked.
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]![0]).toMatch(/did not detect "claude" in pane w_try1-1.*retrying in a fresh pane \(attempt 2\/2\)$/);
+    expect(warn.mock.calls[0]![0]).not.toContain('\n');
+    const shot = info.mock.calls.map(c => String(c[0])).find(m => m.includes('last rows of stalled pane w_try1-1'));
+    expect(shot).toContain('/tmp/botmux-launch/claude');
+    expect(shot).not.toContain('sk-abcdefghijklmnop');
+    be.kill();
+  });
+
+  it('Herdr 0.7.5: a fresh start failing twice reports the last attempt and logs both screens', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined as any);
+    const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined as any);
+    onTestFinished(() => { warn.mockRestore(); info.mockRestore(); });
+    const herdr = stallFirstLaunches(2);
+    const be = new HerdrBackend(SESSION);
+
+    expect(() => be.spawn('/usr/local/bin/claude', ['--session-id', 'sid-1'], FRESH_START))
+      .toThrow(/did not detect "claude" in pane w_try2-1 within \d+ ms \(attempt 2\/2\)$/);
+    expect(herdr.workspaces()).toBe(2);
+    expect(herdrCall('workspace', 'close', 'w_try1')).toBeDefined();
+    expect(herdrCall('workspace', 'close', 'w_try2')).toBeDefined();
+    expect(herdrCall('agent', 'rename')).toBeUndefined();
+    const shots = info.mock.calls.map(c => String(c[0])).filter(m => m.includes('last rows of stalled pane'));
+    expect(shots).toHaveLength(2);
+    expect(warn).toHaveBeenCalledTimes(1);
+    be.kill();
+  });
+
+  it('Herdr 0.7.5: a stalled pane that could not be closed is not retried beside it', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const herdr = stallFirstLaunches(1, [{
+      // Neither the workspace nor the pane itself could be closed.
+      match: a => a.includes('close'),
+      reply: () => { throw Object.assign(new Error('spawnSync herdr ETIMEDOUT'), { code: 'ETIMEDOUT' }); },
+    }]);
+    const be = new HerdrBackend(SESSION);
+
+    expect(() => be.spawn('/usr/local/bin/claude', ['--session-id', 'sid-1'], FRESH_START))
+      .toThrow(/did not detect "claude" in pane w_try1-1.*\(attempt 1\/2; the stalled pane could not be closed, so it was not retried\)$/);
+    expect(herdr.workspaces()).toBe(1);
+    be.kill();
+  });
+
+  it('Herdr 0.7.5: closing the stalled workspace counts as closed even though `pane close` then fails', () => {
+    // Real Herdr: once the workspace is gone, closing its pane reports an error.
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const herdr = stallFirstLaunches(1, [{
+      match: a => a.includes('pane') && a.includes('close'),
+      reply: () => { throw Object.assign(new Error('pane not found'), { status: 1 }); },
+    }]);
+    const be = new HerdrBackend(SESSION);
+
+    be.spawn('/usr/local/bin/claude', ['--session-id', 'sid-1'], FRESH_START);
+
+    expect(herdr.workspaces()).toBe(2);
+    expect(herdrCall('workspace', 'close', 'w_try1')).toBeDefined();
+    expect(herdrCall('agent', 'rename')).toEqual(['--session', SESSION, 'agent', 'rename', 'w_try2-1', 'botmux']);
+    be.kill();
+  });
+
+  /** Split placement (the shape a shared host uses): the stalled split is
+   *  closed and the retry splits from the same target pane again. */
+  function stallFirstSplit(paneCloseFails: boolean): { splits: string[][] } {
+    const splits: string[][] = [];
+    setManagedLaunchResponses('claude', [
+      { match: a => a.includes('workspace') && a.includes('list'), reply: () => JSON.stringify({ result: { workspaces: [{ workspace_id: 'ws-main', focused: true }] } }) },
+      { match: a => a.includes('tab') && a.includes('list'), reply: () => JSON.stringify({ result: { tabs: [{ tab_id: 't-bm', workspace_id: 'ws-main', label: '5 Botmux', focused: false }] } }) },
+      { match: a => a.includes('pane') && a.includes('list'), reply: () => JSON.stringify({ result: { panes: [{ pane_id: 'p-host', tab_id: 't-bm', focused: true }] } }) },
+      {
+        match: a => a.includes('pane') && a.includes('split'),
+        reply: a => { splits.push(a); return JSON.stringify({ result: { pane: { pane_id: `p-try${splits.length}`, tab_id: 't-bm' } } }); },
+      },
+      {
+        match: a => a.includes('pane') && a.includes('close'),
+        reply: () => { if (paneCloseFails) throw Object.assign(new Error('spawnSync herdr ETIMEDOUT'), { code: 'ETIMEDOUT' }); return ''; },
+      },
+      { match: a => a.includes('pane') && a.includes('read'), reply: () => PANE_READ_REPLY('$ /tmp/botmux-launch/claude\n') },
+      {
+        match: a => a.includes('agent') && a.includes('list'),
+        reply: () => {
+          if (splits.length === 1) {
+            vi.setSystemTime(Date.now() + PANE_AGENT_START_TIMEOUT_MS);
+            return JSON.stringify({ result: { agents: [{ name: null, pane_id: 'p-try1', agent: null }] } });
+          }
+          return JSON.stringify({ result: { agents: [{ name: null, pane_id: `p-try${splits.length}`, agent: 'claude', agent_status: 'idle' }] } });
+        },
+      },
+      { match: a => a.includes('agent') && a.includes('get'), reply: () => AGENT_GET_REPLY(`p-try${splits.length}`) },
+    ]);
+    return { splits };
+  }
+
+  it('Herdr 0.7.5: split placement closes only the stalled split and retries from the same target pane', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const herdr = stallFirstSplit(false);
+    const be = new HerdrBackend(SESSION, { herdrConfig: { placement: 'split', tab: '5 Botmux' } });
+
+    be.spawn('/usr/local/bin/claude', ['--session-id', 'sid-1'], FRESH_START);
+
+    expect(herdr.splits).toHaveLength(2);
+    for (const split of herdr.splits) expect(split).toContain('p-host');
+    const closes = mockedExecFileSync.mock.calls.map(c => c[1] as string[]).filter(a => a.includes('close'));
+    expect(closes).toEqual([['--session', SESSION, 'pane', 'close', 'p-try1']]);
+    expect(herdrCall('agent', 'rename')).toEqual(['--session', SESSION, 'agent', 'rename', 'p-try2', 'botmux']);
+    be.kill();
+  });
+
+  it('Herdr 0.7.5: split placement does not split again beside a stalled pane it could not close', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const herdr = stallFirstSplit(true);
+    const be = new HerdrBackend(SESSION, { herdrConfig: { placement: 'split', tab: '5 Botmux' } });
+
+    expect(() => be.spawn('/usr/local/bin/claude', ['--session-id', 'sid-1'], FRESH_START))
+      .toThrow(/in pane p-try1 .*could not be closed, so it was not retried\)$/);
+    expect(herdr.splits).toHaveLength(1);
+    be.kill();
+  });
+
+  it('Herdr 0.7.5: tab placement counts the closed tab as closed even though `pane close` then fails', () => {
+    // Real Herdr: once the tab is gone, closing its root pane exits 1.
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const tabs: string[] = [];
+    setManagedLaunchResponses('claude', [
+      { match: a => a.includes('workspace') && a.includes('list'), reply: () => JSON.stringify({ result: { workspaces: [{ workspace_id: 'ws-main', focused: true }] } }) },
+      {
+        match: a => a.includes('tab') && a.includes('create'),
+        reply: () => {
+          const n = tabs.push(`t-try${tabs.length + 1}`);
+          return JSON.stringify({ result: { tab: { tab_id: `t-try${n}` }, root_pane: { pane_id: `p-try${n}` } } });
+        },
+      },
+      {
+        match: a => a.includes('pane') && a.includes('close'),
+        reply: () => { throw Object.assign(new Error('pane not found'), { status: 1 }); },
+      },
+      { match: a => a.includes('pane') && a.includes('read'), reply: () => PANE_READ_REPLY('$ /tmp/botmux-launch/claude\n') },
+      {
+        match: a => a.includes('agent') && a.includes('list'),
+        reply: () => {
+          if (tabs.length === 1) {
+            vi.setSystemTime(Date.now() + PANE_AGENT_START_TIMEOUT_MS);
+            return JSON.stringify({ result: { agents: [{ name: null, pane_id: 'p-try1', agent: null }] } });
+          }
+          return JSON.stringify({ result: { agents: [{ name: null, pane_id: `p-try${tabs.length}`, agent: 'claude', agent_status: 'idle' }] } });
+        },
+      },
+      { match: a => a.includes('agent') && a.includes('get'), reply: () => AGENT_GET_REPLY(`p-try${tabs.length}`) },
+    ]);
+    const be = new HerdrBackend(SESSION, { herdrConfig: { placement: 'tab' } });
+
+    be.spawn('/usr/local/bin/claude', ['--session-id', 'sid-1'], FRESH_START);
+
+    expect(tabs).toEqual(['t-try1', 't-try2']);
+    expect(herdrCall('tab', 'close', 't-try1')).toBeDefined();
+    expect(herdrCall('tab', 'close', 't-try2')).toBeUndefined();
+    expect(herdrCall('agent', 'rename')).toEqual(['--session', SESSION, 'agent', 'rename', 'p-try2', 'botmux']);
+    be.kill();
+  });
+
+  it('Herdr 0.7.5: without retryPaneAgentStart (an in-worker restart) a stalled launch is not retried', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const herdr = stallFirstLaunches(1);
+    const be = new HerdrBackend(SESSION);
+
+    expect(() => be.spawn('/usr/local/bin/claude', ['--resume', 'sid-1'], { cwd: '/work', cols: 80, rows: 24, env: {} }))
+      .toThrow(/did not detect "claude" in pane w_try1-1 within \d+ ms$/);
+    expect(herdr.workspaces()).toBe(1);
+    be.kill();
+  });
+
+  it('Herdr 0.7.5: only a not-detected launch is retried; a wrong detected kind fails at once', () => {
+    let workspaces = 0;
+    setManagedLaunchResponses('pi', [
+      {
+        match: a => a.includes('workspace') && a.includes('create'),
+        reply: () => { workspaces++; return WORKSPACE_CREATED_REPLY(MANAGED_WORKSPACE, MANAGED_PANE); },
+      },
+      {
+        match: a => a.includes('agent') && a.includes('list'),
+        reply: () => JSON.stringify({ result: { agents: [
+          { name: null, pane_id: MANAGED_PANE, agent: 'codex', agent_status: 'idle' },
+        ] } }),
+      },
+    ]);
+    const be = new HerdrBackend(SESSION);
+
+    expect(() => be.spawn('pi', [], { cwd: '/work', cols: 80, rows: 24, env: {}, retryPaneAgentStart: true }))
+      .toThrow(/detected "codex" instead of "pi"/);
+    expect(workspaces).toBe(1);
+    be.kill();
+  });
+
+  // How execFileSync fails when herdr does not answer. The real timeout shape
+  // carries an errno code (ret.error merged with the spawnSync result) and may
+  // have partial output; a process killed from outside has neither.
+  const unansweredAgentList = [
+    {
+      name: 'the exec timeout fired (ETIMEDOUT, partial stderr)',
+      reply: () => {
+        throw Object.assign(new Error('spawnSync herdr ETIMEDOUT'), {
+          code: 'ETIMEDOUT', errno: -110, syscall: 'spawnSync herdr', status: null, signal: 'SIGTERM',
+          stdout: '', stderr: 'some partial warning',
+        });
+      },
+    },
+    {
+      name: 'the host could not fork (EAGAIN)',
+      reply: () => {
+        throw Object.assign(new Error('spawnSync herdr EAGAIN'), { code: 'EAGAIN', errno: -11, stdout: '', stderr: '' });
+      },
+    },
+    {
+      name: 'herdr was killed without output',
+      reply: () => {
+        throw Object.assign(new Error('Command failed: herdr agent list'), {
+          status: null, signal: 'SIGTERM', stdout: '', stderr: '',
+        });
+      },
+    },
+    { name: 'an empty response', reply: () => '' },
+    { name: 'a non-JSON response', reply: () => 'not json' },
+  ];
+
+  it.each(unansweredAgentList)('Herdr 0.7.5: an agent list poll where $name keeps polling instead of failing the launch', ({ reply }) => {
+    // Loaded host (load ≈ 25): single `herdr agent list` calls hit their 5s
+    // exec timeout while the CLI is still coming up. Each one used to fail the
+    // whole launch as "herdr agent list … failed"; a message-started session
+    // has no daemon-side retry, so the user saw 会话启动失败.
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    let polls = 0;
+    setManagedLaunchResponses('pi', [{
+      match: a => a.includes('agent') && a.includes('list'),
+      reply: () => {
+        polls++;
+        vi.setSystemTime(polls * 5_000);
+        if (polls <= 2) return reply();
+        return JSON.stringify({ result: { agents: [
+          { name: null, pane_id: MANAGED_PANE, agent: 'pi', agent_status: 'idle' },
+        ] } });
+      },
+    }]);
+    const be = new HerdrBackend(SESSION);
+
+    be.spawn('pi', [], { cwd: '/work', cols: 80, rows: 24, env: {} });
+    // MUTATION CHECK: treating this answer as permanent fails here with
+    // "herdr agent list … failed" on the first poll.
+    expect(polls).toBe(3);
+    expect(herdrCall('agent', 'rename')).toBeDefined();
+    expect(herdrCall('workspace', 'close')).toBeUndefined();
+    be.kill();
+    rmSync(dirname(paneLauncherPath()), { recursive: true, force: true });
+  });
+
+  it('Herdr 0.7.5: agent list failing until the deadline reports the timeout with the last poll error', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    let polls = 0;
+    setManagedLaunchResponses('pi', [{
+      match: a => a.includes('agent') && a.includes('list'),
+      reply: () => {
+        vi.setSystemTime(++polls * (PANE_AGENT_START_TIMEOUT_MS / 3));
+        throw Object.assign(new Error('Command failed: herdr agent list'), {
+          status: null, signal: 'SIGTERM', stdout: '', stderr: '',
+        });
+      },
+    }]);
+    const be = new HerdrBackend(SESSION);
+
+    expect(() => be.spawn('pi', [], { cwd: '/work', cols: 80, rows: 24, env: {} }))
+      .toThrow(/did not detect "pi" in pane w_launch-1.*last agent list error: herdr agent list in .* failed/);
+    expect(polls).toBeGreaterThanOrEqual(2); // kept polling after the first failure
+    expect(herdrCall('workspace', 'close', MANAGED_WORKSPACE)).toBeDefined();
+    expect(herdrCall('agent', 'rename')).toBeUndefined();
+    expect(existsSync(dirname(paneLauncherPath()))).toBe(false);
+    be.kill();
+  });
+
+  it.each([
+    {
+      name: 'a JSON error on stderr with exit status 1',
+      reply: () => {
+        throw Object.assign(new Error('Command failed: herdr'), {
+          status: 1, stdout: '', stderr: JSON.stringify({ error: { code: 'agent_list_failed', message: 'x' } }),
+        });
+      },
+    },
+    {
+      name: 'a missing herdr binary (ENOENT)',
+      reply: () => { throw Object.assign(new Error('spawnSync herdr ENOENT'), { code: 'ENOENT' }); },
+    },
+  ])('Herdr 0.7.5: an agent list answer of $name fails the launch on the first poll', ({ reply }) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    setManagedLaunchResponses('pi', [{
+      match: a => a.includes('agent') && a.includes('list'),
+      // Each poll costs time, so a mutated (always-retry) loop reaches the
+      // deadline and ends in "did not detect" instead of spinning forever.
+      reply: () => { vi.setSystemTime(Date.now() + 5_000); return reply(); },
+    }]);
+    const be = new HerdrBackend(SESSION);
+
+    let error: unknown;
+    try { be.spawn('pi', [], { cwd: '/work', cols: 80, rows: 24, env: {} }); } catch (err) { error = err; }
+    // MUTATION CHECK: retrying every poll failure keeps polling until the
+    // deadline and ends in "did not detect".
+    expect(String(error)).toMatch(/herdr agent list in .* failed/);
+    expect(String(error)).not.toMatch(/did not detect/);
+    const listCalls = mockedExecFileSync.mock.calls.filter(call => {
+      const args = call[1] as string[];
+      return args.includes('agent') && args.includes('list');
+    });
+    expect(listCalls).toHaveLength(1);
+    expect(herdrCall('workspace', 'close', MANAGED_WORKSPACE)).toBeDefined();
     be.kill();
   });
 
@@ -668,6 +1099,41 @@ describe('HerdrBackend.spawn', () => {
     expect(startCall).toBeDefined();
     expect(startCall).toContain('--session');
     expect(startCall![startCall!.indexOf('--session') + 1]).toBe(SESSION);
+    be.kill();
+  });
+
+  it('legacy Herdr prefixes trusted protected removals after shell startup', () => {
+    setHerdrResponses([
+      { match: a => a.includes('--version'), reply: () => 'herdr 0.6.6\n' },
+      { match: a => a[0] === 'session' && a[1] === 'list', reply: () => EXISTING_SESSION_REPLY },
+      {
+        match: a => a.includes('agent') && a.includes('start'),
+        reply: () => JSON.stringify({ result: { agent: { name: 'botmux', pane_id: '2-3' } } }),
+      },
+      { match: a => a.includes('read'), reply: () => PANE_READ_REPLY('hello') },
+    ]);
+    const be = new HerdrBackend(SESSION);
+    be.spawn('claude', [], {
+      cwd: '/work',
+      cols: 120,
+      rows: 30,
+      env: { FIXTURE_SECRET: 'base-secret', BOTMUX_PROTECTED_SECRET_FD: '3' },
+      injectEnv: { FIXTURE_TOKEN: 'per-bot-token' },
+      protectedUnsetEnv: ['FIXTURE_SECRET', 'FIXTURE_TOKEN', 'BOTMUX_PROTECTED_SECRET_FD'],
+    });
+
+    const startCall = herdrCall('agent', 'start', 'botmux')!;
+    expect(startCall.slice(startCall.indexOf('--') + 1)).toEqual([
+      '/usr/bin/env',
+      '-u', 'FIXTURE_SECRET',
+      '-u', 'FIXTURE_TOKEN',
+      '-u', 'BOTMUX_PROTECTED_SECRET_FD',
+      'claude',
+    ]);
+    const startOpts = findCallOpts(a => a.includes('agent') && a.includes('start'));
+    expect(startOpts?.env?.FIXTURE_SECRET).toBeUndefined();
+    expect(startOpts?.env?.FIXTURE_TOKEN).toBeUndefined();
+    expect(startOpts?.env?.BOTMUX_PROTECTED_SECRET_FD).toBeUndefined();
     be.kill();
   });
 
@@ -2135,6 +2601,27 @@ describe('HERDR CLI process identity', () => {
     processes = [{ pid: 10, argv0: cli }, { pid: 21, argv: ['/bin/' + cli] }, { pid: 20, argv: ['/bin/helper', cli] }];
     expect(be.getChildPid()).toBe(21);
     expect(herdrCall('process-info')).toEqual(['--session', SESSION, 'pane', 'process-info', '--pane', 'exact-pane']);
+    be.kill();
+  });
+  it('re-reads foreground launch identity independently of cliPid rewrites', () => {
+    let processes: any[] = [];
+    setHerdrResponses([{ match: a => a.includes('process-info'), reply: () => JSON.stringify({
+      result: { process_info: { shell_pid: 10, foreground_processes: processes } },
+    }) }]);
+    const be = new HerdrBackend(SESSION);
+    Object.assign(be, { paneId: 'exact-pane', cliExecutable: 'claude' });
+    expect(be.getChildPid()).toBeNull();
+    processes = [{ pid: 21, argv: ['/bin/claude'] }];
+    expect(be.getChildPid()).toBe(21);
+    expect(be.getStablePanePid()).toBe(21);
+    be.cliPid = 22;
+    processes = [{ pid: 30, argv: ['/bin/claude'] }];
+    expect(be.getChildPid()).toBe(22);
+    expect(be.getStablePanePid()).toBe(30);
+    processes = [];
+    expect(be.getStablePanePid()).toBeNull();
+    processes = [{ pid: 30, argv: ['/bin/claude'] }];
+    expect(be.getStablePanePid()).toBe(30);
     be.kill();
   });
 });

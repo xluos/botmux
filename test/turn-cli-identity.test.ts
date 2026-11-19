@@ -26,16 +26,28 @@ vi.mock('../src/utils/user-token.js', () => ({
   resolveUserToken: vi.fn(async (appId: string, _secret: string, _brand: string, openId?: string) =>
     tokens.get(`${appId}|${openId ?? ''}`) ?? null),
   lookupAuthorizedUserName: vi.fn(() => undefined),
+  // cli-identity.ts imports this. vitest tolerates a missing mock export; bun
+  // rejects the module at link time. Any new user-token import from
+  // cli-identity has to be added here too.
+  isUsableOpenId: (openId: unknown) => typeof openId === 'string' && /^[A-Za-z0-9_-]{1,120}$/.test(openId),
+  // capability-authorization 的 lark 本地登录态检查拉入此命名导出；vitest 容忍缺导出、bun link 期拒绝，本测试不走该路径。
+  userTokenAuthState: vi.fn(() => ({ state: 'unknown' })),
 }));
 
 // bytedcli shells out to the real CLI; here we control who is authorized.
 const bytedcliJwts = new Map<string, { cloudJwt: string; codeJwt?: string }>();
 vi.mock('../src/services/bytedcli-auth.js', () => ({
+  renewBytedcliJwts: vi.fn(async () => null),
   mintBytedcliJwts: vi.fn(async (openId: string) => bytedcliJwts.get(openId) ?? null),
   beginBytedcliLogin: vi.fn(async () => ({
     authUrl: 'https://cloud.example.com/auth?state=auto',
     completeToken: 'tok-auto',
   })),
+  // capability-authorization 经 describeBytedcliAuth、meego-auth 经 parseEnvelope/runBytedcliInHome 拉入这些命名导出；
+  // vitest 容忍 mock 缺导出、bun 在 link 期拒绝（同上方 user-token 的处理），本测试不走这些路径。
+  describeBytedcliAuth: vi.fn(async () => ({ state: 'unknown' })),
+  parseEnvelope: vi.fn(() => null),
+  runBytedcliInHome: vi.fn(async () => ({ ok: false, stdout: '', stderr: 'runBytedcliInHome is not mocked in this test' })),
 }));
 
 // lark-cli per-person HOME (device-code). The turn resolver is scripted per
@@ -47,12 +59,19 @@ vi.mock('../src/services/lark-cli-auth.js', () => ({
   resolveLarkCliHomeForTurn: (openId: string) => resolveLarkCliHomeForTurn(openId),
   pendingLarkCliChallenge: vi.fn((openId: string) => pendingChallenges.has(openId) ? { deviceCode: 'dc' } : null),
   beginLarkCliLogin: vi.fn(async () => ({ authUrl: 'https://example.com/lark-device' })),
+  // capability-authorization 的本地登录态检查拉入此命名导出；vitest 容忍缺导出、bun link 期拒绝，本测试不走该路径。
+  describeLarkCliAuth: vi.fn(() => ({ state: 'unknown' })),
 }));
 
-const { publishTurnCliIdentity } = await import('../src/core/turn-cli-identity.js');
+const { publishTurnCliIdentity, trackTurnIdentityPublication } = await import('../src/core/turn-cli-identity.js');
+const { clearRestoredLapses, unattendedTask, deliverUnattendedLapse, __resetUnattendedNoticesForTest } = await import('../src/core/capability-authorization.js');
+const { isUnattendedIdentityTurnId } = await import('../src/core/workflow-event-turn.js');
 const { writeSessionIdentity, recallProvenIdentityContent, renderIdentityWrapper } = await import('../src/core/cli-identity.js');
 const { parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');
 const { noteSenderUnionId } = await import('../src/core/platform-credential-source.js');
+const { beginLarkCliLogin } = await import('../src/services/lark-cli-auth.js');
+const { prepareScheduledRecoveryRun } = await import('../src/core/scheduled-send.js');
+const { assertScheduledAuthorityCurrent, isManualScheduleRun, isManualScheduledTurn } = await import('../src/core/scheduled-turn-provenance.js');
 
 const APP = 'cli_bot';
 const ALICE = 'ou_alice';
@@ -79,7 +98,8 @@ function botConfig(triggerUserAuth: unknown = { enabled: true, tools: ['lark-cli
   } as any;
 }
 
-function publish(config: any, senderOpenId: string | undefined, turnId = 'turn-default') {
+// Default: a 1:1 chat, the only place a refusal may carry an auth link.
+function publish(config: any, senderOpenId: string | undefined, turnId = 'turn-default', privateChat = true) {
   return publishTurnCliIdentity({
     botConfig: config,
     turnId,
@@ -87,6 +107,7 @@ function publish(config: any, senderOpenId: string | undefined, turnId = 'turn-d
     sessionDataDir: dir,
     sessionId: SESSION,
     senderOpenId,
+    privateChat,
   });
 }
 
@@ -177,6 +198,37 @@ describe('publishTurnCliIdentity — withholding removes, never inherits', () =>
     expect(body).not.toContain('tok-alice');
     expect(body).toContain("BOTMUX_IDENTITY_MODE='denied'");
     expect(body).toContain('https://example.com/lark-device');
+    expect(body).toContain('[reason=not_authorized]');
+  });
+
+  // A group member opening someone else's device link authorizes as
+  // THEMSELVES; the agent relays whatever the refusal carries into the chat.
+  it('in a group: denies without any link and never starts a device login', async () => {
+    const begins = vi.mocked(beginLarkCliLogin).mock.calls.length;
+    const outcomes = await publish(botConfig(), BOB, 'turn-group', false);
+    expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('needs-authorization');
+    const body = identityBody('lark-cli', 'turn-group');
+    expect(body).toContain("BOTMUX_IDENTITY_MODE='denied'");
+    expect(body).not.toContain('https://example.com/lark-device');
+    expect(body).not.toMatch(/https?:\/\//);
+    expect(body).toContain('/login');
+    // The cause is still named in a group, just without a link.
+    expect(body).toContain('[reason=not_authorized]');
+    expect(vi.mocked(beginLarkCliLogin).mock.calls.length).toBe(begins);
+  });
+
+  // A group turn with no human sender takes the same linkless group branch and
+  // must still name no_sender; the p2p no-sender case cannot see this branch.
+  it('in a group with no sender: denies linkless with [reason=no_sender]', async () => {
+    const begins = vi.mocked(beginLarkCliLogin).mock.calls.length;
+    const outcomes = await publish(botConfig(), undefined, 'turn-group-no-sender', false);
+    expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('needs-authorization');
+    const body = identityBody('lark-cli', 'turn-group-no-sender');
+    expect(body).toContain("BOTMUX_IDENTITY_MODE='denied'");
+    expect(body).not.toMatch(/https?:\/\//);
+    expect(body).toContain('[reason=no_sender]');
+    expect(body).not.toContain('[reason=not_authorized]');
+    expect(vi.mocked(beginLarkCliLogin).mock.calls.length).toBe(begins);
   });
 
   // Scheduled runs, hooks, meeting events and bot-to-bot handoffs have no
@@ -188,10 +240,11 @@ describe('publishTurnCliIdentity — withholding removes, never inherits', () =>
     const outcomes = await publish(botConfig(), undefined);
     expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('needs-authorization');
     expect(identityBody('lark-cli')).not.toContain('tok-alice');
+    expect(identityBody('lark-cli')).toContain('[reason=no_sender]');
   });
 
   it('reports needs-authorization instead of degrading under fallback: none', async () => {
-    const config = botConfig({ enabled: true, tools: ['lark-cli'], fallback: 'none' });
+    const config = botConfig({ enabled: true, tools: ['lark-cli'] });
     const outcomes = await publish(config, BOB);
     expect(identityBody('lark-cli')).toContain('飞书');
     expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('needs-authorization');
@@ -232,14 +285,14 @@ describe('publishTurnCliIdentity — withholding removes, never inherits', () =>
     // Someone refused for lack of authorization usually has no stored name, so
     // the nameless path is the common one — it must read as a sentence, not
     // print a raw open_id back at the person.
-    expect(body).not.toContain(ALICE);
+    expect(body.replace(/BOTMUX_IDENTITY_OPEN_ID='[^']*'/, '')).not.toContain(ALICE);
     expect(body).toContain('你自己');
   });
 
   it('uses the stored name when we actually know it', async () => {
     const { lookupAuthorizedUserName } = await import('../src/utils/user-token.js');
     vi.mocked(lookupAuthorizedUserName).mockReturnValueOnce('孙晓雪');
-    const config = botConfig({ enabled: true, tools: ['lark-cli'], fallback: 'none' });
+    const config = botConfig({ enabled: true, tools: ['lark-cli'] });
     await publish(config, ALICE);
     expect(identityBody('lark-cli')).toContain('孙晓雪');
   });
@@ -280,7 +333,7 @@ describe('publishTurnCliIdentity — turn stamping', () => {
   });
 
   it('stamps the turn on a refusal too', async () => {
-    const config = botConfig({ enabled: true, tools: ['lark-cli'], fallback: 'none' });
+    const config = botConfig({ enabled: true, tools: ['lark-cli'] });
     await publish(config, BOB, 'turn-B');
     const body = identityBody('lark-cli', 'turn-B');
     expect(body).toContain("BOTMUX_IDENTITY_MODE='denied'");
@@ -536,7 +589,8 @@ describe('target daemon consumes signed message authority', () => {
         if (options.memberError) throw new Error('member list exceeds 2000 members');
         return options.member === false ? [] : ['ou_alice_target'];
       },
-      publishTurnCliIdentity, noteSenderUnionId, localeForBot: () => 'en', logger: { warn: vi.fn(), error: vi.fn(), info: vi.fn() },
+      publishTurnCliIdentity, trackTurnIdentityPublication, noteSenderUnionId, localeForBot: () => 'en',
+      clearRestoredLapses, unattendedTask, isUnattendedIdentityTurnId, logger: { warn: vi.fn(), error: vi.fn(), info: vi.fn() },
       // A session whose worker has not reported yet publishes under the
       // fail-closed single default; tests set ds.reportedModel to stage that.
       identityStorageModelForDaemonSession: (session: any) => session.reportedModel ?? 'proven',
@@ -550,6 +604,11 @@ describe('target daemon consumes signed message authority', () => {
         const match = /^schedule:([0-9a-z_]{1,50}):[0-9a-f-]{36}$/.exec(turnId);
         return match?.[1] ?? null;
       },
+      // prepareTurnCliIdentity / the extracted scheduler callback took new
+      // schedule-authority dependencies; bind the real ones (recovery is inert
+      // here because these sessions carry no ordinaryTurnRecovery).
+      prepareScheduledRecoveryRun,
+      assertScheduledAuthorityCurrent, isManualScheduleRun, isManualScheduledTurn,
       resolveScheduledRunIdentity,
       noteScheduledIdentityGap: vi.fn(),
       noteScheduledIdentityRestored: vi.fn(),
@@ -560,6 +619,8 @@ describe('target daemon consumes signed message authority', () => {
       scheduleAuthorityStore: undefined as any,
       // noteTurnReceived's reaction bookkeeping: a card-on session stops there.
       streamingCardDisabledFor: () => false,
+      // This harness isolates identity; Oncall acceptance has no configured source.
+      registerOncallTurn: () => {},
     };
     const handlers = new Function('scope', 'with (scope) { ' + code
       + '; return { refreshTurnCliIdentity, prepareTurnCliIdentity, handleIdentityDecisionFlip, noteTurnReceived }; }')(scopeValues);
@@ -606,6 +667,24 @@ describe('target daemon consumes signed message authority', () => {
   }
   const firstScheduledTurn = 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc';
   const nextScheduledTurn = 'schedule:a1b2c3d4:23456789-1234-1234-1234-123456789abc';
+
+  it('an unattended external turn whose person has credentials again ends its lapse: the next lapse is a new notice', async () => {
+    __resetUnattendedNoticesForTest();
+    const h = await targetHarness();
+    h.scopeValues.getBot = () => ({ config: botConfig({ enabled: true, tools: ['bytedcli'] }) });
+    h.ds.session.replyTargets.trg_x1 = { senderOpenId: ALICE, rootMessageId: 'om_root', updatedAt: new Date().toISOString() };
+    const send = vi.fn(async () => undefined);
+    const lapse = () => deliverUnattendedLapse({
+      appId: APP, taskId: SESSION, taskName: 'x', openId: ALICE, locale: 'zh', sendDirect: send,
+      entries: [{ provider: 'bytedcli', url: 'https://cloud.example.test/auth' }],
+    });
+    await lapse(); await lapse();
+    expect(send).toHaveBeenCalledTimes(1);
+    bytedcliJwts.set(ALICE, { cloudJwt: 'alice-cloud' });
+    await h.prepare('trg_x1');
+    await lapse();
+    expect(send).toHaveBeenCalledTimes(2);
+  });
 
   it.each(['bytedcli', 'lark-cli'] as const)('publishes creator credentials and executes the %s wrapper on every scheduled turn', async tool => {
     const h = await targetHarness();
@@ -690,6 +769,9 @@ describe('target daemon consumes signed message authority', () => {
   it('the production scheduler prepares ordinary tasks before dispatch', async () => {
     const h = await targetHarness();
     const { task } = directSchedule(h);
+    // The real scheduler claims the run (writing lastRunId) before the
+    // callback; the post-admission authority fence compares against it.
+    task.lastRunId = 'test-run';
     bytedcliJwts.set(ALICE, { cloudJwt: 'scheduled-alice' });
     let execute: (task: any, context: any) => Promise<void>;
     let dispatches = 0;
@@ -925,6 +1007,87 @@ describe('target daemon consumes signed message authority', () => {
     await h.run(turnId);
     expect(identityBody('bytedcli', turnId))
       .toContain('scheduled-original-user');
+    expect(h.ds.scheduledToolActors).toBeUndefined();
+  });
+
+  it('publishes an ownerless schedule child controller only as the exact-turn tool actor', async () => {
+    const h = await targetHarness();
+    const turnId = 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc';
+    const task = {
+      id: 'a1b2c3d4', chatId: 'oc_chat', ownerOpenId: undefined, ownerUnionId: undefined,
+    };
+    const authority = {
+      kind: 'delegated', state: 'active', task,
+      grantId: 'schedule-child:cli_app:parent01:schedule:parent01:run-1',
+      controlOpenId: 'ou_alice_target', controlUnionId: 'on_alice',
+      credentialOpenId: 'ou_alice_target', runScopes: [], selfManage: false,
+    };
+    let currentAuthority = authority;
+    h.scopeValues.scheduleAuthorityStore = { getRecord: () => currentAuthority };
+    h.scopeValues.readGlobalConfig = () => ({ scheduleDelegation: { runEnabled: true } });
+    h.scopeValues.authorizeDelegatedScheduleRun = vi.fn(async () => ({
+      task, targetOpenId: 'ou_alice_target', usesControllerToolActor: true,
+    }));
+    const publication = vi.fn(async () => []);
+    h.scopeValues.publishTurnCliIdentity = publication;
+    h.scopeValues.noteSenderUnionId = vi.fn();
+    h.scopeValues.noteScheduledIdentityRestored = vi.fn();
+
+    await h.run(turnId);
+
+    expect(publication).toHaveBeenCalledWith(expect.objectContaining({
+      senderOpenId: 'ou_alice_target', turnId,
+    }));
+    expect(publication.mock.calls[0]![0]).not.toHaveProperty('delegatedIdentity');
+    expect(h.ds.scheduledToolActors?.get(turnId)).toEqual({
+      openId: 'ou_alice_target', unionId: 'on_alice',
+    });
+    expect(task.ownerOpenId).toBeUndefined();
+    expect(task.ownerUnionId).toBeUndefined();
+
+    publication.mockImplementationOnce(async () => {
+      currentAuthority = { ...authority, state: 'paused' };
+      return [];
+    });
+    await expect(h.run(turnId)).rejects.toThrow();
+    expect(h.ds.scheduledToolActors).toBeUndefined();
+  });
+
+  it('keeps an ownerless child\'s controller tool actor when its cold-started turn is replayed after the one-shot completed', async () => {
+    // A child fired into a fresh or restored session publishes under the
+    // single default; the new worker then reports proven. The one-shot was
+    // already marked completed when its turn was dispatched, so the replay of
+    // that admitted turn must still resolve the controller (owner path parity).
+    const h = await targetHarness();
+    const { authorizeDelegatedScheduleRun } = await import('../src/core/schedule-delegated-runtime.js');
+    const turnId = 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc';
+    const task = { id: 'a1b2c3d4', chatId: 'oc_chat', larkAppId: APP, enabled: true,
+      parsed: { kind: 'once', runAt: '2026-11-16T12:00:00.000Z' } };
+    const authority = {
+      kind: 'delegated', state: 'active', task,
+      grantId: 'schedule-child:cli_bot:parent01:schedule:parent01:run-1',
+      controlOpenId: 'ou_alice_target', controlUnionId: 'on_alice',
+      credentialOpenId: 'ou_alice_target', runScopes: [], selfManage: false,
+    };
+    let current: any = authority;
+    h.scopeValues.scheduleAuthorityStore = { getRecord: () => current };
+    h.scopeValues.readGlobalConfig = () => ({ scheduleDelegation: { runEnabled: true } });
+    h.scopeValues.getBot = () => ({ config: botConfig({ enabled: true, tools: ['lark-cli', 'bytedcli'] }) });
+    h.scopeValues.getDashboardAdminOpenIds = () => ['ou_alice_target'];
+    (h.scopeValues as any).authorizeDelegatedScheduleRun = authorizeDelegatedScheduleRun;
+    Object.assign(h.ds.session, { status: 'active' });
+    h.ds.worker = { killed: false };
+    h.ds.reportedModel = 'single';
+    await h.prepare(turnId);
+    expect(h.ds.lastPublishedIdentityModel).toBe('single');
+
+    current = { ...authority, state: 'completed',
+      task: { ...task, enabled: false, disabledReason: 'once_completed' } };
+    h.ds.reportedModel = 'proven';
+    await h.flip({ model: 'proven', flipped: true, turnId });
+
+    expect(h.ds.lastIdentityDecisionRepublish).toEqual({ model: 'proven', turnId, ok: true });
+    expect(h.ds.scheduledToolActors?.get(turnId)).toEqual({ openId: 'ou_alice_target', unionId: 'on_alice' });
   });
 
   it.each(['signed kickoff', 'delegated scheduled turn'] as const)(
@@ -994,5 +1157,85 @@ it('does not begin another login when the bytedcli provider fails', async () => 
   expect(provider.beginBytedcliLogin).not.toHaveBeenCalled();
   const written = identityBody('bytedcli', 'turn-unavailable');
   expect(written).toContain('停止自动重试');
+  expect(written).toContain('[reason=provider_unavailable]');
   expect(written).not.toContain('old-sender-credential');
+});
+
+// The governed tools are prepared side by side: a slow tool (a bytedcli mint
+// is several CLI runs) must not hold back the other one, and the turn is still
+// released only once BOTH have published or refused.
+describe('publishTurnCliIdentity — tools are prepared concurrently', () => {
+  const both = () => botConfig({ enabled: true, tools: ['lark-cli', 'bytedcli'] });
+  function deferred<T>() {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>(r => { resolve = r; });
+    return { promise, resolve };
+  }
+
+  it('starts the second tool while the first is still resolving, and keeps the outcome order', async () => {
+    const lark = deferred<string | null>();
+    resolveLarkCliHomeForTurn.mockImplementationOnce(() => lark.promise);
+    const provider = await import('../src/services/bytedcli-auth.js');
+    const minted = vi.mocked(provider.mintBytedcliJwts);
+    const before = minted.mock.calls.length;
+    bytedcliJwts.set(ALICE, { cloudJwt: 'alice-cloud' });
+    const run = publish(both(), ALICE, 'turn-par');
+    await vi.waitFor(() => expect(minted.mock.calls.length).toBe(before + 1));
+    lark.resolve('/isolated/alice');
+    expect(await run).toEqual([{ tool: 'lark-cli', state: 'user' }, { tool: 'bytedcli', state: 'user' }]);
+    expect(identityBody('lark-cli', 'turn-par')).toContain('/isolated/alice');
+    expect(identityBody('bytedcli', 'turn-par')).toContain('alice-cloud');
+  });
+
+  it('settles the publication only after the slower tool has landed', async () => {
+    const provider = await import('../src/services/bytedcli-auth.js');
+    const slow = deferred<{ cloudJwt: string } | null>();
+    vi.mocked(provider.mintBytedcliJwts).mockImplementationOnce(() => slow.promise);
+    larkHomes.set(ALICE, '/isolated/alice');
+    let settled = false;
+    const run = publish(both(), ALICE, 'turn-slow').then(v => { settled = true; return v; });
+    await vi.waitFor(() => expect(published('lark-cli', 'turn-slow')).toBe(true));
+    await new Promise(r => setTimeout(r, 20));
+    expect(settled).toBe(false);
+    slow.resolve({ cloudJwt: 'late-cloud' });
+    await run;
+    expect(identityBody('bytedcli', 'turn-slow')).toContain('late-cloud');
+  });
+
+  it('one tool failing does not change what the other publishes', async () => {
+    const provider = await import('../src/services/bytedcli-auth.js');
+    vi.mocked(provider.mintBytedcliJwts).mockRejectedValueOnce(new Error('provider unavailable'));
+    larkHomes.set(ALICE, '/isolated/alice');
+    expect(await publish(both(), ALICE, 'turn-iso')).toEqual([
+      { tool: 'lark-cli', state: 'user' }, { tool: 'bytedcli', state: 'unavailable' },
+    ]);
+    expect(identityBody('lark-cli', 'turn-iso')).toContain('/isolated/alice');
+    expect(identityBody('bytedcli', 'turn-iso')).toContain('[reason=provider_unavailable]');
+  });
+});
+
+describe('awaitTurnIdentityPublication — waits out a whole platform grant', () => {
+  // A tool call that arrives while the turn's identity is still being fetched
+  // waits for it. A wait shorter than the grant budget refused the call while
+  // the credentials were still on their way.
+  it('returns once a publication that took the whole grant budget has landed, not before', async () => {
+    const { awaitTurnIdentityPublication } = await import('../src/core/turn-cli-identity.js');
+    const { TOTAL_BUDGET_MS } = await import('../src/platform/credential-grant-budget.js');
+    vi.useFakeTimers();
+    try {
+      let landed = false;
+      void trackTurnIdentityPublication(dir, SESSION, new Promise<void>(resolve => setTimeout(() => {
+        landed = true; resolve();
+      }, TOTAL_BUDGET_MS)));
+      let returned = false;
+      const waiting = awaitTurnIdentityPublication(dir, SESSION).then(() => { returned = true; });
+      await vi.advanceTimersByTimeAsync(TOTAL_BUDGET_MS - 1);
+      expect(returned).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await waiting;
+      expect(landed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

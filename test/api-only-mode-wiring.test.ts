@@ -15,6 +15,7 @@ import {
 import { triggerSessionTurn } from '../src/core/trigger-session.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { readProcessStartIdentity } from '../src/core/session-marker.js';
 import { downloadMessageResource } from '../src/im/lark/client.js';
 import { __testOnly_driveApiCall } from '../src/im/lark/doc-comment.js';
 import * as groupsStore from '../src/services/groups-store.js';
@@ -129,6 +130,7 @@ describe('no-transport sessions on the daemon IPC surface', () => {
 
     for (const [label, chatId, appId] of [
       ['HTTP virtual chat on a normal bot', 'http_async_nt', 'app_normal'],
+      ['CLI headless chat on a normal bot', 'headless_hl_11111111-1111-4111-8111-111111111111', 'app_normal'],
       ['apiOnly bot in a real-looking chat', 'oc_real_nt', 'local_riff'],
     ] as const) {
       find.mockReturnValue(activeSession(chatId, appId));
@@ -138,6 +140,13 @@ describe('no-transport sessions on the daemon IPC surface', () => {
         body: JSON.stringify({ name: 'new', proactive: true, originCapability: CAP }),
       });
       expect(await rename.json(), label).toMatchObject({ ok: false, error: 'no_feishu_transport' });
+      const project = await fetch(`${base}/project`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'init', title: 'must not persist', goal: 'must not send', originCapability: CAP }),
+      });
+      expect(project.status, label).toBe(409);
+      expect(await project.json(), label).toMatchObject({ ok: false, error: 'no_feishu_transport' });
       const history = await fetch(`${base}/history`);
       expect(history.status, label).toBe(200);
       expect(await history.json(), label).toMatchObject({ ok: true, messages: [], hint: 'no_feishu_transport' });
@@ -244,6 +253,134 @@ describe('CLI transport gate for a managed no-transport turn', () => {
       rmSync(dataDir, { recursive: true, force: true });
     }
   }, 120_000);
+
+  it('follows the session record when a bound session still carries its spawn-time headless env', () => {
+    // A headless session that is later bound/transferred to a real chat keeps the
+    // CLI process it was spawned with: the tmux backend re-attaches to the
+    // surviving bmx-<sessionId> instead of respawning, so BOTMUX_CHAT_ID stays
+    // `headless_*` for the rest of that generation. The session record has
+    // already moved and is the routing truth — `send` (and every sibling verb)
+    // must not be refused for the whole life of that process.
+    const dataDir = mkdtempSync(join(tmpdir(), 'api-only-cli-bound-'));
+    try {
+      seedPersistedSessionRows(dataDir, 'cli_gate_bot', {
+        s_bound: { sessionId: 's_bound', chatId: 'oc_bound_gate', larkAppId: 'cli_gate_bot', rootMessageId: 'om_bound_root', scope: 'thread', status: 'active' },
+      });
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: 's_bound' }));
+      const env: Record<string, string> = {};
+      for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('BOTMUX_') && v !== undefined) env[k] = v;
+      env.SESSION_DATA_DIR = dataDir;
+      env.BOTMUX_SESSION_ID = 's_bound';
+      env.BOTMUX_CHAT_ID = 'headless_hl_stale';
+      env.BOTMUX_LARK_APP_ID = 'cli_gate_bot';
+      for (const { args, status, downstream } of [
+        // `send` validates --response-kind and similar argv shapes before the
+        // root gate, so the bad value must be one cmdSend checks after its gate.
+        { args: ['send', '--plugin-card-action', 'BAD!', 'hello'], status: 2, downstream: /无效 plugin id/ },
+        { args: ['create-group'], status: 1, downstream: /--bot/ },
+      ]) {
+        const r = spawnSyncTsScript('src/cli.ts', args, { env, encoding: 'utf8', timeout: 60_000 });
+        // Invalid arguments stop before credentials or network activity, but
+        // only after both transport gates have accepted the bound session.
+        expect(r.status, args.join(' ')).toBe(status);
+        expect(String(r.stderr), args.join(' ')).toMatch(downstream);
+        expect(String(r.stderr), args.join(' ')).not.toMatch(/headless automation session|no Feishu transport/);
+      }
+      // tabs / top-notice prefer the caller's env chat over the record; the
+      // headless snapshot must not shadow the chat the session was bound to.
+      // No bot is configured here, so the command fails before any Feishu call
+      // and reports the chat it resolved.
+      const tabs = spawnSyncTsScript('src/cli.ts', ['tabs', 'list', '--json'], { env, encoding: 'utf8', timeout: 60_000 });
+      const tabsResult = String(tabs.stdout).trim().split('\n').pop() ?? '';
+      expect(tabsResult, String(tabs.stderr)).toMatch(/^\{/);
+      expect(JSON.parse(tabsResult).chatId).toBe('oc_bound_gate');
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it.each(['headless_gate', 'http_async_gate', 'http_wait_gate'])(
+    'refuses a conflicting env session while its ancestor remains %s', chatId => {
+      const dataDir = mkdtempSync(join(tmpdir(), 'api-only-cli-conflict-'));
+      try {
+        seedPersistedSessionRows(dataDir, 'cli_gate_bot', {
+          s_virtual: { sessionId: 's_virtual', chatId, larkAppId: 'cli_gate_bot', scope: 'chat', status: 'active' },
+          s_real: { sessionId: 's_real', chatId: 'oc_real_gate', larkAppId: 'cli_gate_bot', scope: 'chat', status: 'active' },
+        });
+        mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+        writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: 's_virtual' }));
+        const env: Record<string, string> = {};
+        for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('BOTMUX_') && v !== undefined) env[k] = v;
+        env.SESSION_DATA_DIR = dataDir;
+        env.BOTMUX_SESSION_ID = 's_real';
+        env.BOTMUX_CHAT_ID = 'oc_real_gate';
+        env.BOTMUX_LARK_APP_ID = 'cli_gate_bot';
+        const r = spawnSyncTsScript('src/cli.ts', ['create-group'], { env, encoding: 'utf8', timeout: 60_000 });
+        expect(r.status).toBe(2);
+        expect(String(r.stderr)).toMatch(/marker names session s_virtual, but BOTMUX_SESSION_ID names s_real/);
+      } finally {
+        rmSync(dataDir, { recursive: true, force: true });
+      }
+    }, 120_000,
+  );
+
+  it('refuses when a verified ancestor marker and BOTMUX_SESSION_ID name two different real sessions', () => {
+    // Either session could reach Feishu on its own, so only the conflict check
+    // stands between this call and routing it through a session it may not own.
+    const dataDir = mkdtempSync(join(tmpdir(), 'api-only-cli-real-conflict-'));
+    try {
+      seedPersistedSessionRows(dataDir, 'cli_gate_bot', {
+        s_marker: { sessionId: 's_marker', chatId: 'oc_marker_gate', larkAppId: 'cli_gate_bot', scope: 'chat', status: 'active' },
+        s_env: { sessionId: 's_env', chatId: 'oc_env_gate', larkAppId: 'cli_gate_bot', scope: 'chat', status: 'active' },
+      });
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({
+        sessionId: 's_marker',
+        procStart: readProcessStartIdentity(process.pid),
+      }));
+      const env: Record<string, string> = {};
+      for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('BOTMUX_') && v !== undefined) env[k] = v;
+      env.SESSION_DATA_DIR = dataDir;
+      env.BOTMUX_SESSION_ID = 's_env';
+      env.BOTMUX_CHAT_ID = 'oc_env_gate';
+      env.BOTMUX_LARK_APP_ID = 'cli_gate_bot';
+      for (const args of [['create-group'], ['send', '--plugin-card-action', 'BAD!', 'hello']]) {
+        const r = spawnSyncTsScript('src/cli.ts', args, { env, encoding: 'utf8', timeout: 60_000 });
+        expect(r.status, args.join(' ')).toBe(2);
+        expect(String(r.stderr), args.join(' ')).toMatch(/marker names session s_marker, but BOTMUX_SESSION_ID names s_env/);
+      }
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it('refuses an apiOnly bot even with a real-chat session record', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'api-only-cli-real-'));
+    try {
+      seedPersistedSessionRows(dataDir, 'cli_gate_bot', {
+        s_real: { sessionId: 's_real', chatId: 'oc_real_gate', larkAppId: 'cli_gate_bot', scope: 'chat', status: 'active' },
+      });
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: 's_real' }));
+      mkdirSync(join(dataDir, '.botmux'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux', 'bots.json'), JSON.stringify([
+        { larkAppId: 'cli_gate_bot', apiOnly: true, cliId: 'traex' },
+      ]));
+      const env: Record<string, string> = {};
+      for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('BOTMUX_') && v !== undefined) env[k] = v;
+      env.HOME = dataDir;
+      env.SESSION_DATA_DIR = dataDir;
+      env.BOTMUX_SESSION_ID = 's_real';
+      env.BOTMUX_CHAT_ID = 'oc_real_gate';
+      env.BOTMUX_LARK_APP_ID = 'cli_gate_bot';
+      const r = spawnSyncTsScript('src/cli.ts', ['create-group'], { env, encoding: 'utf8', timeout: 60_000 });
+      expect(r.status).toBe(2);
+      expect(String(r.stderr)).toMatch(/no Feishu transport/);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  }, 120_000);
 });
 
 describe('core-only entrypoint', () => {
@@ -344,26 +481,44 @@ describe('source-structure guards (no injectable seam)', () => {
   });
 
   // 源码结构护栏(K2)：trusted caller 的 senderType 是消费方区分「真人」与「bot 自触发」的唯一依据（数据库账号映射、
-  // 审批门、审计归属都靠它）；五个 IM 入口（三个 inline + queue + ask）经 #2039 的 trustedCallerForInboundTurn
+  // 审批门、审计归属都靠它）；五个 IM 入口（三个 inline + queue + ask）加卡片点击入口，经 trustedCallerForInboundTurn
   // 包装、dispatch launch 仍走 trustedCallerForTurn，都在 daemon 闭包里没有 seam。不变量：inline IM 入口一律经
   // senderIsBotTriState（含 cross-ref 外部 bot 信号）推导，绝不用裸 sender_type 比较把 peer bot 写成 'user'；
   // queue/ask 只能转发同帧早先算好的三态局部量；dispatch launch 把直接触发者标成 bot，且 callerUnionId 证词绝不喂给
   // evaluateBotTalk。来历：#1145、#2039。
   it('every trusted caller stamps a tri-state sender type and never vouches for a bot as a person', () => {
     const inbound = callArgs(daemonSource, 'trustedCallerForInboundTurn');
-    expect(inbound).toHaveLength(5);
+    expect(inbound).toHaveLength(6);
+    // The card-click entry has no platform sender_type. It must pass the
+    // card-click predicate (peer cross-ref, identity-cache bot/app, and the
+    // three union-id bot tables) rather than a literal false, which would
+    // vouch a team bot as a person.
+    const cardEntries = inbound.filter(args => /cardClickOperatorIsBotOrApp\(/.test(args[3] ?? ''));
+    expect(cardEntries).toHaveLength(1);
+    expect(cardEntries[0]![3]).not.toMatch(/\bfalse\b/);
+    const cardPredicate = read('src/services/card-click-turn-bind.ts');
+    const predicateStart = cardPredicate.indexOf('export function cardClickOperatorIsBotOrApp');
+    const predicate = cardPredicate.slice(predicateStart, cardPredicate.indexOf('export function createCardClickTurnBinder', predicateStart));
+    expect(predicate).toContain('isKnownPeerBot(');
+    expect(predicate).toContain("type === 'bot'");
+    expect(predicate).toContain("type === 'app'");
+    expect(predicate).toContain('isTeamBot(');
+    expect(predicate).toContain('isPlatformTeamBot(');
+    expect(predicate).toContain('isTrustedSameOwnerSiblingBot(');
+    const humanEntries = inbound.filter(args => !/cardClickOperatorIsBotOrApp\(/.test(args[3] ?? ''));
+    expect(humanEntries).toHaveLength(5);
     // Three inline IM entries (new topic, principal-lane proposer, thread
     // reply) name parsed.senderType and the cross-ref foreign-bot leg at the
     // call site. The (?!false) lookahead rejects downgrading any single site
     // to a literal, which would vouch a peer bot as a person.
-    const inlineEntries = inbound.filter(args => args.some(a => /\bparsed\.senderType\b/.test(a)));
+    const inlineEntries = humanEntries.filter(args => args.some(a => /\bparsed\.senderType\b/.test(a)));
     expect(inlineEntries).toHaveLength(3);
     for (const args of inlineEntries) {
       expect(args[3], args.join(', ')).toMatch(/^senderIsBotTriState\(\s*parsed\.senderType\s*,\s*(?!false\b)\w+/);
     }
     // The queue and ask sites forward a tri-state value computed earlier in
     // the same frame; pin the local names so a boolean literal goes red.
-    const precomputedEntries = inbound.filter(args => !args.some(a => /\bparsed\.senderType\b/.test(a)));
+    const precomputedEntries = humanEntries.filter(args => !args.some(a => /\bparsed\.senderType\b/.test(a)));
     expect(precomputedEntries).toHaveLength(2);
     for (const args of precomputedEntries) {
       expect(args[3], args.join(', ')).toMatch(/^(?:senderIsBot|byType)$/);

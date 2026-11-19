@@ -1,3 +1,4 @@
+import { recordDeploymentContinuation } from '../src/services/deployment-continuation.js';
 /**
  * Restore-time close decision for persistent backends (tmux/zellij/herdr/zmx).
  *
@@ -53,6 +54,8 @@ const bot = vi.hoisted(() => ({
   cliLaunchMode: undefined as import('../src/core/cli-launch-mode.js').CliLaunchMode | undefined,
 }));
 
+vi.mock('../src/im/lark/event-dispatcher.js', () => ({ canTalk: vi.fn(() => true) }));
+
 vi.mock('../src/config.js', () => ({
   config: {
     session: {
@@ -82,6 +85,7 @@ const transferState = vi.hoisted(() => ({
 }));
 
 vi.mock('../src/core/worker-pool.js', () => ({
+  dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: vi.fn(),
   forkAdoptWorker: vi.fn(),
   // Faithful union: any isolation source (live bot flag or the session's frozen
@@ -102,6 +106,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   getCurrentCliVersion: vi.fn(() => '1.0.0-test'),
   restoreUsageLimitRuntimeState: vi.fn(),
   ensureOrdinaryTurnRecoveryAttached: vi.fn(),
+  resumeTurnNotices: vi.fn(),
   ensureReadonlyTaskContinuationAttached: vi.fn(),
   markReadonlyTaskContinuationInterruptedByRestart: vi.fn(() => false),
   withActiveSessionKeyLock: vi.fn(async (_map: Map<string, any>, _key: string, action: () => any) => action()),
@@ -1042,7 +1047,7 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
     );
     expect(HerdrBackend.probeSession).not.toHaveBeenCalled();
     expect(closeSession).not.toHaveBeenCalled();
-    expect(forkWorker).toHaveBeenCalledWith(expect.objectContaining({ session: s }), '', true, { reattachLiveBackend: true });
+    expect(forkWorker).toHaveBeenCalledWith(expect.objectContaining({ session: s }), '', true, expect.objectContaining({ reattachLiveBackend: true, memoryNoticeAudience: 'owner-only' }));
   });
 
   it('isolates a collision-loser close refusal and continues restoring later rows', async () => {
@@ -1064,7 +1069,7 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
       expect.objectContaining({ session: expect.objectContaining({ sessionId: survivor.sessionId }) }),
       '',
       true,
-      { reattachLiveBackend: true },
+      expect.objectContaining({ reattachLiveBackend: true, memoryNoticeAudience: 'owner-only' }),
     );
     expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('ownership probe unavailable'));
   });
@@ -1153,7 +1158,7 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
 
     expect(ZmxBackend.probeSessions).toHaveBeenCalledTimes(2);
     expect(forkWorker).toHaveBeenCalledTimes(1);
-    expect(forkWorker).toHaveBeenCalledWith(expect.objectContaining({ session: expect.objectContaining({ sessionId: first.sessionId }) }), '', true, { reattachLiveBackend: true });
+    expect(forkWorker).toHaveBeenCalledWith(expect.objectContaining({ session: expect.objectContaining({ sessionId: first.sessionId }) }), '', true, expect.objectContaining({ reattachLiveBackend: true, memoryNoticeAudience: 'owner-only' }));
     expect(sessionStore.getSession(second.sessionId)!.status).toBe('active');
     expect(closeSession).not.toHaveBeenCalled();
   });
@@ -1241,7 +1246,7 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
     });
     const restored = map.get(sessionKey('om_cli_mismatch_pending', 'app_test'));
     expect(restored).toBeDefined();
-    expect(forkWorker).toHaveBeenCalledWith(restored, '', true, { reattachLiveBackend: true });
+    expect(forkWorker).toHaveBeenCalledWith(restored, '', true, expect.objectContaining({ reattachLiveBackend: true, memoryNoticeAudience: 'owner-only' }));
   });
 
   it('isolates a failed ZMX mismatch teardown and continues closing later sessions', async () => {
@@ -1499,7 +1504,7 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
     wp.registry = map;
     await restoreActiveSessions(map);
     expect(vi.mocked(forkWorker).mock.calls.find(([ds]) => ds.session.sessionId === alive.sessionId)?.[3])
-      .toEqual({ reattachLiveBackend: true });
+      .toEqual(expect.objectContaining({ reattachLiveBackend: true, memoryNoticeAudience: 'owner-only' }));
 
     vi.mocked(forkWorker).mockClear();
     probe.result = 'missing';
@@ -1516,7 +1521,8 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
     await restoreActiveSessions(map2);
     const call = vi.mocked(forkWorker).mock.calls.find(([ds]) => ds.session.sessionId === coldSpawn.sessionId);
     expect(call).toBeDefined();
-    expect(call![3]).toBeUndefined();
+    expect(call![3]).toMatchObject({ memoryNoticeAudience: 'owner-only' });
+    expect(call![3]?.reattachLiveBackend).toBeUndefined();
   });
 
   // ── blocker #3d: a sandbox session persisted as adopt must be CONVERTED to a
@@ -1591,7 +1597,7 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
     expect(restored.session.lastCodexAppInput).toEqual(expected);
     expect(restored.lastUserPrompt).toBe('第 20 轮用户原文');
     expect(restored.lastCliInput).toContain('第 20 轮用户原文');
-    expect(forkWorker).toHaveBeenCalledWith(restored, '', true, { reattachLiveBackend: true });
+    expect(forkWorker).toHaveBeenCalledWith(restored, '', true, expect.objectContaining({ reattachLiveBackend: true, memoryNoticeAudience: 'owner-only' }));
     expect(sessionStore.getSession(s.sessionId)?.lastCodexAppInput).toEqual(expected);
   });
 
@@ -1627,7 +1633,7 @@ describe('restoreActiveSessions — persistent-backend zombie-close decision', (
     const canonical = map.get(sessionKey('om_pending_collision', 'app_test'))!;
     expect(canonical.session.sessionId).toBe(first.sessionId);
     expect(forkWorker).toHaveBeenCalledTimes(1);
-    expect(forkWorker).toHaveBeenCalledWith(canonical, '', true, { reattachLiveBackend: true });
+    expect(forkWorker).toHaveBeenCalledWith(canonical, '', true, expect.objectContaining({ reattachLiveBackend: true, memoryNoticeAudience: 'owner-only' }));
   });
 });
 
@@ -2121,4 +2127,62 @@ describe('closeCliMismatchedSessionsForBot — runtime CLI hot-switch sweep', ()
       .toMatchObject({ closed: 0 });
   });
 
+});
+
+
+describe('restoreActiveSessions — deployment interrupted Codex turn', () => {
+  function checkpoint() {
+    bot.cliId = 'codex';
+    const row = makeActivePersistentSession('om_deployment');
+    row.cliSessionId = 'native-original'; row.workerGeneration = 4;
+    sessionStore.updateSession(row);
+    recordDeploymentContinuation(row, { type: 'native_input_consumed', ordinaryInteractive: true, turnId: 'om_task',
+      proofKind: 'codex_history_match', nativeSessionId: 'native-original' }, {
+      currentTurnId: 'om_task', workerGeneration: 4, rpc: false,
+      caller: { senderType: 'user', requestLarkAppId: 'app_test', requestUserOpenId: 'ou_original' },
+    }, previous => sessionStore.updateDeploymentContinuation(row, previous));
+    return row;
+  }
+  it('eagerly wakes only a missing backend and persists the claim before forking', async () => {
+    const row = checkpoint(); probe.result = 'missing';
+    const active = new Map<string, DaemonSession>(); wp.registry = active;
+    let witnessed = false;
+    vi.mocked(forkWorker).mockImplementationOnce((ds, prompt, resume, options) => {
+      expect(sessionStore.getOwnedSession(row.sessionId)?.deploymentContinuation?.state).toBe('claimed');
+      expect(prompt).toBe(''); expect(resume).toMatchObject({ resume: true });
+      expect(options?.deploymentContinuation?.caller.requestUserOpenId).toBe('ou_original');
+      expect(ds.activeInteractiveTurn).toBeUndefined();
+      witnessed = true; return true;
+    });
+    await restoreActiveSessions(active);
+    expect(witnessed).toBe(true);
+    sessionStore.init('app_test'); vi.mocked(forkWorker).mockClear();
+    const second = new Map<string, DaemonSession>(); wp.registry = second;
+    await restoreActiveSessions(second);
+    expect(forkWorker).not.toHaveBeenCalled();
+  });
+  it.each(['rejected', 'pre-ipc-error', 'post-ipc-error'] as const)('fences restore outcome %s', async outcome => {
+    const row = checkpoint(); probe.result = 'missing';
+    const active = new Map<string, DaemonSession>(); wp.registry = active;
+    vi.mocked(forkWorker).mockImplementationOnce((_ds, _prompt, resume, options) => {
+      if (outcome === 'rejected') { options?.onAdmission?.('rejected'); return false; }
+      if (outcome === 'post-ipc-error' && typeof resume === 'object') resume.onIpcDispatchAttempted?.();
+      throw new Error('injected startup failure');
+    });
+    await restoreActiveSessions(active);
+    expect(sessionStore.getOwnedSession(row.sessionId)?.deploymentContinuation?.state)
+      .toBe(outcome === 'post-ipc-error' ? 'claimed' : 'running');
+  });
+  it('reattaches surviving native work without injecting a continuation', async () => {
+    checkpoint(); probe.result = 'exists';
+    const active = new Map<string, DaemonSession>(); wp.registry = active;
+    await restoreActiveSessions(active);
+    expect(forkWorker).toHaveBeenCalledWith(expect.anything(), '', true, expect.objectContaining({ reattachLiveBackend: true, memoryNoticeAudience: 'owner-only' }));
+  });
+  it('does not act when backend existence is unknown', async () => {
+    checkpoint(); probe.result = 'unknown';
+    const active = new Map<string, DaemonSession>(); wp.registry = active;
+    await restoreActiveSessions(active);
+    expect(forkWorker).not.toHaveBeenCalled();
+  });
 });

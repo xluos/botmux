@@ -69,6 +69,7 @@ vi.mock('../src/services/project-scanner.js', () => ({
 }));
 
 const forkWorkerMock = vi.fn();
+const recordTurnExplicitMentionMock = vi.fn();
 const sendWorkerInputMock = vi.fn();
 const closeWorkerSessionMock = vi.fn(async () => ({ ok: true, outcome: 'closed', alreadyClosed: false }));
 /** Registration-time quarantine check (the real one scans the session store). */
@@ -76,7 +77,9 @@ const findQuarantinedRoutingConflictMock = vi.fn((_key: string, _appId: string):
 const runAutoWorktreeCommitMock = vi.fn(async () => {});
 let activeRegistryMock: Map<string, DaemonSession> | null = null;
 vi.mock('../src/core/worker-pool.js', () => ({
+  dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: (...a: any[]) => forkWorkerMock(...a),
+  recordTurnExplicitMention: (...a: any[]) => recordTurnExplicitMentionMock(...a),
   sendWorkerInput: (...a: any[]) => sendWorkerInputMock(...a),
   forkAdoptWorker: vi.fn(),
   adoptSandboxBlocked: vi.fn((botCfg, session) => botCfg?.sandbox === true || botCfg?.readIsolation === true || session?.sandbox === true || process.env.BOTMUX_SANDBOX === '1'),
@@ -85,6 +88,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   getCurrentCliVersion: vi.fn(() => 'test-cli-v1'),
   restoreUsageLimitRuntimeState: vi.fn(),
   ensureOrdinaryTurnRecoveryAttached: vi.fn(),
+  resumeTurnNotices: vi.fn(),
   ensureReadonlyTaskContinuationAttached: vi.fn(),
   findQuarantinedRoutingConflict: (...a: [string, string]) => findQuarantinedRoutingConflictMock(...a),
   setActiveSessionIfActive: vi.fn((map: Map<string, any>, k: string, ds: any) => {
@@ -167,6 +171,7 @@ beforeEach(() => {
   store.clear();
   sessionSeq = 0;
   forkWorkerMock.mockClear();
+  recordTurnExplicitMentionMock.mockClear();
   sendMessageMock.mockClear();
   uploadImageMock.mockClear();
   replyMessageMock.mockClear();
@@ -364,6 +369,7 @@ describe('spawnDashboardSession — backlog (待办池) parks without starting t
         turnId: 'turn-before-crash',
         dispatchAttempt: undefined,
       },
+      expect.objectContaining({ memoryNoticeAudience: 'owner-only' }),
     );
   });
 
@@ -401,7 +407,9 @@ describe('spawnDashboardSession — backlog (待办池) parks without starting t
     expect(restored.session.queued).toBe(false);
     expect(restored.hasHistory).toBe(false);
     expect(restored.session.codexAppDispatchLedger).toHaveLength(1);
-    expect(forkWorkerMock).toHaveBeenCalledWith(restored, '', true);
+    expect(forkWorkerMock).toHaveBeenCalledWith(
+      restored, '', true, expect.objectContaining({ memoryNoticeAudience: 'owner-only' }),
+    );
   });
 
   it('starts a restored pre-clean-input backlog task safely from the Dashboard button', async () => {
@@ -486,7 +494,7 @@ describe('spawnDashboardSession — backlog (待办池) parks without starting t
     expect(payload.content.match(/CURRENT_REPLY_SENTINEL/g)).toHaveLength(1);
     expect(payload).not.toHaveProperty('codexAppInput');
 
-    rememberLastCliInput(restored, 'CURRENT_REPLY_SENTINEL', payload);
+    rememberLastCliInput(restored, 'CURRENT_REPLY_SENTINEL', payload, 'om_current');
     expect(restored.lastCliInput).toBe(payload.content);
     expect(restored.lastCodexAppInput).toBeUndefined();
     expect(restored.session.lastCodexAppInput).toBeUndefined();
@@ -527,6 +535,37 @@ describe('spawnDashboardSession — backlog (待办池) parks without starting t
     expect(sendMessageMock).toHaveBeenCalledWith(APP, CHAT, expect.any(String), 'interactive');
     expect(deleteMessageMock).toHaveBeenCalledWith(APP, 'om_stale_picker');
     expect(forkWorkerMock).not.toHaveBeenCalled();
+  });
+
+  it('restored picker with no selectable project records the opening\'s explicit @ on the forked turn', async () => {
+    const pending: Session = {
+      sessionId: 'pending-picker-at',
+      chatId: CHAT,
+      rootMessageId: CHAT,
+      scope: 'chat',
+      larkAppId: APP,
+      title: 'pick a repo',
+      status: 'active',
+      createdAt: new Date('2026-01-01T00:00:00Z').toISOString(),
+      queued: true,
+      queuedPrompt: 'OPENING_N',
+      pendingRepoSetup: {
+        mode: 'picker',
+        prompt: 'OPENING_N',
+        turnId: 'om_opening_at',
+        mentions: [{ key: '@_user_1', name: 'TestBot', openId: 'ou_bot' }],
+      },
+    };
+    store.set(pending.sessionId, pending);
+
+    const active = new Map<string, DaemonSession>();
+    await restoreActiveSessions(active);
+
+    const restored = active.get(sessionKey(CHAT, APP))!;
+    expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+    const forkedTurnId = forkWorkerMock.mock.calls[0]![2]?.turnId;
+    expect(forkedTurnId).toBe('om_opening_at');
+    expect(recordTurnExplicitMentionMock).toHaveBeenCalledWith(restored, forkedTurnId, true);
   });
 
   it('isolates a picker publish failure and keeps restoring later sessions with the exact setup journal', async () => {

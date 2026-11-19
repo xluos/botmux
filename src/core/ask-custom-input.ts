@@ -4,7 +4,7 @@ export const ASK_CUSTOM_MAX_LENGTH = 1000;
 export const ASK_CUSTOM_TOTAL_LENGTH = 2000;
 /** Only general question origins. Host-owned security/identity approvals stay closed. */
 export function supportsAskCustomInput(ask: Pick<PendingAsk, 'originKind' | 'questions'>): boolean {
-  return ['explicit', 'host_explicit', 'hook', 'native-user-input', 'native-user-input-async'].includes(ask.originKind ?? '')
+  return !ask.questions.some(q => q.input) && ['explicit', 'host_explicit', 'hook', 'native-user-input', 'native-user-input-async'].includes(ask.originKind ?? '')
     && ask.questions.some(q => q.allowCustom !== false);
 }
 
