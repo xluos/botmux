@@ -1,5 +1,12 @@
+import { isAbsolute } from 'node:path';
 import { sanitizePerBotEnv, isReservedPerBotEnvKey } from './per-bot-env.js';
-import { BOTMUX_INJECTED_ENV_KEYS, WORKFLOW_WORKER_ENV_KEYS, redactChildEnv } from '../utils/child-env.js';
+import { resolveTmuxSocketRoot } from '../adapters/backend/tmux-socket-root.js';
+import {
+  BOTMUX_INJECTED_ENV_KEYS,
+  CORE_ONLY_SERVICE_ENV_KEYS,
+  WORKFLOW_WORKER_ENV_KEYS,
+  redactChildEnv,
+} from '../utils/child-env.js';
 import { applySessionEnvUnset } from './session-env.js';
 import {
   protectedMcpRedactedEnvKeys,
@@ -24,9 +31,11 @@ export const STRICT_ENV_BASELINE = [
 // scripts/fenced-run.ts marks its whole process tree; a strict boundary that
 // dropped the mark would let scope code derive the real user bus again
 // (session-scope.ts userSystemdBusEnv). BOTMUX* names cannot be granted via inherit.
-const FENCE_MARKER_KEYS = ['BOTMUX_FENCED_RUN'] as const;
+// The application-scoped mention policy is another non-secret host control:
+// a strict shell boundary must not silently turn notifications back on.
+const HOST_MARKER_KEYS = ['BOTMUX_FENCED_RUN', 'BOTMUX_LARK_MENTION_POLICY', 'BOTMUX_LARK_MENTION_APP_ID'] as const;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const PROCESS_HOME_KEYS = new Set(['GROK_HOME', 'DSH_HOME', 'LARKSUITE_CLI_DATA_DIR']);
+const PROCESS_HOME_KEYS = new Set(['GROK_HOME', 'DSH_HOME', 'LARKSUITE_CLI_DATA_DIR', 'CODEBUDDY_CONFIG_DIR']);
 
 export function normalizeEnvPolicy(raw: unknown): EnvPolicy | undefined {
   if (raw === undefined) return undefined;
@@ -51,7 +60,7 @@ export function inheritBotEnv(base: NodeJS.ProcessEnv, policy?: EnvPolicy): Node
   if (normalized?.mode !== 'strict') return { ...base };
   const out: NodeJS.ProcessEnv = {};
   // Revalidate at IPC boundaries: malformed strict config must never widen it.
-  for (const key of [...STRICT_ENV_BASELINE, ...FENCE_MARKER_KEYS, ...(normalized.inherit ?? [])]) {
+  for (const key of [...STRICT_ENV_BASELINE, ...HOST_MARKER_KEYS, ...(normalized.inherit ?? [])]) {
     if (base[key] !== undefined) out[key] = base[key];
   }
   return out;
@@ -88,15 +97,23 @@ export function buildBotWorkerEnv(
   base: NodeJS.ProcessEnv,
   policy?: EnvPolicy,
   protectedMcpPolicy?: ProtectedMcpWorkerPolicy,
+  controlCwd: string = process.cwd(),
 ): NodeJS.ProcessEnv {
   const env = inheritBotEnv(base, policy);
   if (policy?.mode === 'strict') {
+    // CORE_ONLY_SERVICE_ENV_KEYS: a core-only worker re-synthesizes the same
+    // apiOnly bot as its daemon (bot-registry), so it needs the whole family.
     for (const key of [...BOTMUX_INJECTED_ENV_KEYS, ...WORKFLOW_WORKER_ENV_KEYS,
-      'BOTMUX_SANDBOX', 'BOTMUX_CORE_ONLY', 'BOTMUX_HOME', 'BOTMUX_CONFIG_DIR',
+      ...CORE_ONLY_SERVICE_ENV_KEYS,
+      'BOTMUX_SANDBOX', 'BOTMUX_HOME', 'BOTMUX_CONFIG_DIR',
       'BOTMUX_DATA_DIR', 'BOTMUX_NO_CLAIM', 'BOTMUX_BOT_INDEX',
       'BOTMUX_WORKFLOW_ENABLED', 'BOTMUX_REQUIRE_MENTION_DECISION', 'BOTMUX_LANG',
       'BOTMUX_WORKER_HTTP_HOST', 'BOTMUX_WORKER_HOST', 'LARK_APP_ID', 'LARK_APP_SECRET',
       'BOTMUX_PROGRAM_STATUS_RELAY',
+      // Lark/Feishu OpenAPI 基址是 worker 控制面解析（截图上传、受保护读的
+      // 用户 token）所需的 botmux 自身配置；strict 下不随继承进入 worker，
+      // 但也不应放宽到 CLI 子进程业务环境（不在 BOTMUX_INJECTED_ENV_KEYS）。
+      'BOTMUX_FEISHU_OPEN_API_BASE_URL', 'BOTMUX_LARK_OPEN_API_BASE_URL',
     ]) {
       if (isReservedPerBotEnvKey(key) && base[key] !== undefined) env[key] = base[key];
     }
@@ -104,17 +121,26 @@ export function buildBotWorkerEnv(
   if (policy?.mode === 'strict') {
     // Host-owned worker HTTP/watchdog settings are control-plane only. The
     // CLI boundary does not retain them without an explicit user grant.
-    // BOTMUX_TMUX_SOCKET: which tmux server the worker creates managed panes on
-    // (tmux-socket.ts) — dropping it would undo an operator's opt-out per bot.
+    // BOTMUX_TMUX_SOCKET/TMUX_TMPDIR: the label and root of the worker's tmux
+    // server. Dropping either retargets strict workers to a different server.
     for (const key of ['WEB_HOST', 'WEB_EXTERNAL_HOST', 'WEB_EXTERNAL_PORT',
-      'STUCK_DETECTOR_ENABLED', 'STUCK_DETECTOR_TIMEOUT_MS', 'BOTMUX_TMUX_SOCKET']) {
+      'STUCK_DETECTOR_ENABLED', 'STUCK_DETECTOR_TIMEOUT_MS', 'BOTMUX_TMUX_SOCKET', 'TMUX_TMPDIR']) {
       if (base[key] !== undefined) env[key] = base[key];
     }
   }
-  // Apply dynamic capability redaction last: a protected source may share a
-  // name with a normally retained worker control key (for example under a
-  // strict policy), and the protected boundary must win that collision.
+  // Apply dynamic capability redaction before final path normalization: a
+  // protected source may share a name with a normally retained worker control
+  // key (for example under a strict policy), and the protected boundary must
+  // win that collision.
   for (const key of protectedMcpRedactedEnvKeys(protectedMcpPolicy)) delete env[key];
+  // Pin only the strict worker control plane to the daemon's OWN resolution of
+  // a relative root. The daemon's workerless probes use that same cwd, while
+  // the worker receives an absolute value and can no longer retarget creation,
+  // reattachment or cleanup by changing cwd. Inherit and absolute values keep
+  // their historical spelling; protected redaction above still wins.
+  if (policy?.mode === 'strict' && env.TMUX_TMPDIR !== undefined && !isAbsolute(env.TMUX_TMPDIR)) {
+    env.TMUX_TMPDIR = resolveTmuxSocketRoot(env, controlCwd);
+  }
   return env;
 }
 

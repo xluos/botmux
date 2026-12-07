@@ -28,7 +28,7 @@ When run inside a session, botmux works out which session it is on its own. No s
 | List bots in the group and their open_id (for `--mention`) | `botmux bots list` |
 | Ask people to choose via a button card | `botmux ask buttons --options "a,b" "<question>"` |
 | Create / edit / delete scheduled tasks | `botmux schedule ...`, see [Scheduled Tasks](/en/schedule) |
-| List this session's Skills, read one in full | `botmux skill list` / `botmux skill show <name>` |
+| List this session's Skills (optionally as JSON), read one in full | `botmux skill list [--json]` / `botmux skill show <name>` |
 
 For the full list see [CLI Commands](/en/cli-commands), or run `botmux --help` in a session. Most subcommands support `botmux <subcommand> --help`.
 
@@ -63,10 +63,10 @@ In three cases botmux sends the final reply to Lark for you, and the AI doesn't 
 | Case | What happens |
 |------|------|
 | `codex-app` (Codex App protocol) | The final reply is forwarded automatically. Use `botmux send` only for mid-turn progress, attachments, or @-ing another bot |
-| `replyDelivery: "transcript"` | botmux takes the last answer of the turn from the CLI's transcript and sends it. The prompt stops mentioning `botmux send` |
+| `replyDelivery: "transcript"` (Auto-forward final reply, opt-in) | botmux takes the last answer of the turn from the CLI's session record and sends it. The routing prompt stops requiring `botmux send` (keeping only `--mention` / `--mention-back` for bot-to-bot collaboration) |
 | `promptInjection: "none"` (zero injection) | botmux adds nothing to the prompt and injects no Skills; the final answer is sent back automatically |
 
-The last two only work with CLIs whose transcripts botmux can read. See [bots.json](/en/bots-json) for setup.
+The last two only work with CLIs whose session records botmux can read. See [bots.json](/en/bots-json) for setup.
 
 ## Built-in Skills
 

@@ -9,13 +9,15 @@
  * Run: bun run test test/dashboard-ipc-trigger-user-auth-status.test.ts
  */
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { __testOnly_resetBotRegistry, getBot, loadBotConfigs, registerBot } from '../src/bot-registry.js';
 import { setLarkAppId, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { __setLarkCliHomeRootForTest, larkCliHomeFor } from '../src/services/lark-cli-auth.js';
+import { BYTEDCLI_HOME_ROOT } from '../src/services/bytedcli-home.js';
+import { recordPerson } from '../src/services/person-directory.js';
 
 const APP = `cli_tua${randomBytes(4).toString('hex')}`;
 const OPEN = `ou_tua${randomBytes(4).toString('hex')}`;
@@ -88,6 +90,38 @@ afterAll(async () => {
 function base(): string {
   return `http://127.0.0.1:${handle!.port}/api/bot-trigger-user-auth-status`;
 }
+
+describe('authorization roster through the real daemon IPC', () => {
+  it('queries bytedcli independently from user-token counts, revokes one person, and preserves the other person', async () => {
+    const person = `ou_roster${randomBytes(4).toString('hex')}`;
+    const bytedHome = join(BYTEDCLI_HOME_ROOT, person);
+    const bin = join(dir, 'roster-bin');
+    mkdirSync(bytedHome, { recursive: true });
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'bytedcli'), '#!/bin/sh\ncase "$1 $2" in\n"auth status") printf \'%s\\n\' \'{"status":"success","data":{"authenticated":true,"access_token":"provider-secret-must-not-leak"}}\';;\n"auth logout") exit 0;;\n*) exit 1;;\nesac\n', { mode: 0o755 });
+    recordPerson(APP, person, `on_roster${randomBytes(4).toString('hex')}`);
+    const previousPath = process.env.PATH;
+    process.env.PATH = bin;
+    try {
+      const rosterUrl = `http://127.0.0.1:${handle!.port}/api/bot-trigger-user-auth/users`;
+      const before = await (await fetch(rosterUrl)).json();
+      expect(before.ok).toBe(true);
+      expect(before.summary).toMatchObject({ total: 2, bytedcliAuthorized: 1, larkAuthorized: 1 });
+      expect(before.users.find((user: { openId: string }) => user.openId === person)?.tools.bytedcli.state).toBe('authorized');
+      expect(JSON.stringify(before)).not.toContain('provider-secret');
+      const revoked = await fetch(rosterUrl + '/' + person, { method: 'DELETE' });
+      expect(revoked.status).toBe(200);
+      expect(await revoked.json()).toMatchObject({ ok: true, openId: person, removed: { bytedcli: true }, remoteLogout: { bytedcli: 'ok' } });
+      const after = await (await fetch(rosterUrl)).json();
+      expect(after.summary).toMatchObject({ total: 1, bytedcliAuthorized: 0, larkAuthorized: 1 });
+      expect(after.users.map((user: { openId: string }) => user.openId)).toEqual([OPEN]);
+      expect(existsSync(larkCliHomeFor(OPEN))).toBe(true);
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
+      rmSync(bytedHome, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('GET /api/bot-trigger-user-auth-status', () => {
   it('keeps the aggregate when openId is absent or blank, and adds one person when it is set', async () => {
@@ -169,6 +203,41 @@ describe('GET /api/bot-trigger-user-auth-status', () => {
     const again = await (await fetch(base())).json();
     expect(again.ok).toBe(true);
     expect(again.user).toBeUndefined();
+  });
+
+  it('reports missingManagedTools and missingToolsAdvisory when triggerUserAuth is enabled but daemon PATH lacks a governed tool', async () => {
+    const cfg = getBot(APP).config as { triggerUserAuth?: unknown; env?: Record<string, string> };
+    const prevPolicy = cfg.triggerUserAuth;
+    const prevEnv = cfg.env;
+    const emptyPathDir = join(dir, 'empty-bin');
+    const populatedPathDir = join(dir, 'populated-bin');
+    mkdirSync(emptyPathDir, { recursive: true });
+    mkdirSync(populatedPathDir, { recursive: true });
+    writeFileSync(join(populatedPathDir, 'bytedcli'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    try {
+      // Disabled / absent: no missing-tools warning.
+      cfg.triggerUserAuth = undefined;
+      cfg.env = { PATH: emptyPathDir };
+      const offBody = await (await fetch(base())).json();
+      expect(offBody.missingManagedTools).toBeUndefined();
+      expect(offBody.missingToolsAdvisory).toBeUndefined();
+
+      // Enabled with bytedcli absent from effective daemon PATH: surfaces clear warning.
+      cfg.triggerUserAuth = { enabled: true, tools: ['bytedcli'], capabilities: ['bytecloud'] };
+      const missingBody = await (await fetch(base())).json();
+      expect(missingBody.missingManagedTools).toEqual(['bytedcli']);
+      expect(missingBody.missingToolsAdvisory).toContain('bytedcli');
+      expect(missingBody.missingToolsAdvisory).toContain('botmux restart');
+
+      // Enabled with bytedcli present on effective PATH: warning clears.
+      cfg.env = { PATH: populatedPathDir };
+      const presentBody = await (await fetch(base())).json();
+      expect(presentBody.missingManagedTools).toBeUndefined();
+      expect(presentBody.missingToolsAdvisory).toBeUndefined();
+    } finally {
+      cfg.triggerUserAuth = prevPolicy;
+      cfg.env = prevEnv;
+    }
   });
 
   it('still requires the trusted-host gate when auth is on', async () => {

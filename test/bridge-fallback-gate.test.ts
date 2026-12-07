@@ -479,6 +479,32 @@ describe('cross-conversation delivery boundaries', () => {
       { ...emptyGate, terminalStatus: 'completed' }, 200, [delivered], false,
     )).toBe(false);
   });
+
+  // Transcript delivery (the default for transcript-capable CLIs): the forwarded
+  // final IS the answer, and botmux send only carries what it cannot — a
+  // cross-bot @ in another chat, a report to an orchestrator, a progress detour.
+  // Only a declared final that already answered this conversation retires it.
+  describe('under transcript delivery', () => {
+    const otherRoot = { deliveryKind: 'detoured_send', targetChatId: 'oc_source', targetRootMessageId: 'om_other_root' } as const;
+    it('a same-chat --into final already answered this conversation', () => {
+      expect(shouldSuppressBridgeEmit(gate(), 200, [marker(otherRoot)], false, 'transcript')).toBe(true);
+    });
+
+    it.each([
+      ['a cross-chat send (e.g. @-ing a bot elsewhere)', { deliveryKind: 'detoured_send', targetChatId: 'oc_other' }],
+      ['a report to an orchestrator session', { deliveryKind: 'dispatch_report', targetSessionId: 'session-orchestrator' }],
+      ['a progress-only same-chat detour', { ...otherRoot, responseKind: 'progress' }],
+    ] as const)('still forwards the source-topic final after %s', (_label, routing) => {
+      expect(shouldSuppressBridgeEmit(gate(), 200, [marker(routing)], false, 'transcript')).toBe(false);
+    });
+
+    it('a shorter progress send in this topic does not swallow the forwarded final', () => {
+      expect(shouldSuppressBridgeEmit(gate(), 200, [marker({
+        deliveryKind: 'current_session_send', targetChatId: 'oc_source', responseKind: 'progress',
+        contentLength: normalise('已收到，开始处理').length, previewText: '已收到，开始处理',
+      })], false, 'transcript')).toBe(false);
+    });
+  });
 });
 
 describe('mixed turn-identity rolling-upgrade fallback', () => {
@@ -959,6 +985,36 @@ describe('shouldSuppressBridgeEmit', () => {
       [legacyMarker],
       false,
     )).toBe(false);
+  });
+
+  it('non-adopt: explicit responseKind=progress without replyCardResponseKind never swallows a shorter final', () => {
+    const longProgress = '核心功能开发、单元测试、类型检查与本地预览构建均已通过，正在移动端浏览器中跑通全流程真实业务验收，验证通过后立即发布独立体验链接。';
+    const shorterFinal = 'Verification failed on proxy config; build stopped before publish.';
+    const progressMarker: BridgeSendMarker = {
+      sentAtMs: 200,
+      responseKind: 'progress',
+      ...buildBridgeSendMarkerContent(longProgress),
+    };
+    expect(shouldSuppressBridgeEmit(
+      { ...turn(100), finalText: shorterFinal },
+      500,
+      [progressMarker],
+      false,
+      'send',
+    )).toBe(false);
+    // Once an explicit final is sent, fallback is still suppressed unconditionally.
+    const finalMarker: BridgeSendMarker = {
+      sentAtMs: 300,
+      responseKind: 'final',
+      ...buildBridgeSendMarkerContent(shorterFinal),
+    };
+    expect(shouldSuppressBridgeEmit(
+      { ...turn(100), finalText: shorterFinal },
+      500,
+      [progressMarker, finalMarker],
+      false,
+      'send',
+    )).toBe(true);
   });
 
   it('never lets a terminal-independent outbound message replace the turn final', () => {

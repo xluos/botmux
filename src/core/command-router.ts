@@ -1,4 +1,7 @@
 import { normalizeDelegatedSlashCommand } from './delegated-slash.js';
+import { isTraeLoginCompleteCommandText } from './trae-login-command.js';
+import { resolveCliName } from '../adapters/cli/registry.js';
+import { QODER_REASONING_EFFORTS } from '../services/qoder-model-catalog.js';
 /**
  * 命令路由器 —— 斜杠命令的**分类层**（设计 docs/design/2026-09-11-command-router.md R1 / §5）。
  *
@@ -30,6 +33,9 @@ import { PASSTHROUGH_COMMANDS } from './passthrough-commands.js';
 import { docWatchCommandNeedsSession } from './doc-watch-command.js';
 import { phaseHasLiveWorker, phaseHasSession, type SessionPhase } from './session-phase.js';
 
+const DEFAULT_EFFORT_HEADER_RE = /^\/effort\s+(?:low|medium|high|xhigh|max|ultra)(?:\s|$)/i;
+const QODER_EFFORT_HEADER_RE = new RegExp(`^\\/effort\\s+(?:${QODER_REASONING_EFFORTS.join('|')})(?:\\s|$)`, 'i');
+
 export interface SlashCommandInvocation {
   cmd: string;
   content: string;
@@ -40,7 +46,13 @@ export interface SlashCommandInvocation {
  *  are intentionally left for the CLI instead of being intercepted by the
  *  daemon; otherwise discussion text such as `/adopt <pane>` can accidentally
  *  trigger real daemon actions. */
-export function parseSlashCommandInvocation(content: string, cliId?: string): SlashCommandInvocation | null {
+export function parseSlashCommandInvocation(
+  content: string,
+  cliId?: string,
+  /** Commands that accept a multi-line body for this message only (see
+   *  `SlashRouteInput.multilineCommands`); on top of MULTILINE_COMMANDS. */
+  multilineCommands?: ReadonlySet<string>,
+): SlashCommandInvocation | null {
   // trim BOTH ends: a trailing newline/space rides into the returned `content`
   // and, for a passthrough command relayed verbatim to the CLI (raw_input), gets
   // typed as a literal trailing newline — which breaks the CLI's slash-command
@@ -54,21 +66,35 @@ export function parseSlashCommandInvocation(content: string, cliId?: string): Sl
   const [cmdRaw] = firstLine.split(/\s+/);
   const cmd = cmdRaw?.toLowerCase();
   if (!cmd) return null;
+  // Callback control input can contain malformed URLs/angle brackets or
+  // pasted newlines. Keep it on the administrator path for validation; it
+  // must never become a model prompt merely because the syntax is invalid.
+  if (cmd === '/dashboard' && isTraeLoginCompleteCommandText(trimmed)) {
+    return { cmd, content: trimmed };
+  }
 
   // Explicit payload commands keep their entire body, including examples.
   const spec = commandSpec(cmd);
+  const effortHeaderMatches = cliId === 'qodercli'
+    ? QODER_EFFORT_HEADER_RE.test(trimmed)
+    : DEFAULT_EFFORT_HEADER_RE.test(trimmed);
   const cliPayload = !!spec?.cliId && commandCliIdMatches(spec.cliId, cliId) && spec.multiline === true
-    && /^\/effort\s+(?:low|medium|high|xhigh|max|ultra)(?:\s|$)/i.test(trimmed);
-  const literalBody = spec?.literalBody === true && (!spec.cliId || cliPayload);
+    && (spec.name !== '/effort' || effortHeaderMatches);
+  // Antigravity sends the entire side question to a separate native
+  // conversation. Splitting later lines into a cascade would send that part
+  // of the question into the main conversation instead.
+  const antigravityBtw = cliId === 'antigravity' && cmd === '/btw';
+  const literalBody = antigravityBtw || (spec?.literalBody === true && (!spec.cliId || cliPayload));
   // Treat angle-bracket placeholders as documentation, not an invocation.
-  const invocationPrefix = cliPayload ? firstLine.split(/\s+/).slice(0, 2).join(' ') : firstLine;
-  if ((!literalBody || cliPayload) && /<[^>\r\n]+>/.test(invocationPrefix)) return null;
+  const effortPayload = cliPayload && spec?.name === '/effort';
+  const invocationPrefix = effortPayload ? firstLine.split(/\s+/).slice(0, 2).join(' ') : firstLine;
+  if ((!literalBody || effortPayload) && /<[^>\r\n]+>/.test(invocationPrefix)) return null;
 
   const restNonBlank = lines.slice(1).map(l => l.trim()).filter(Boolean);
   if (restNonBlank.length > 0) {
     // A list of slash commands is almost certainly discussion / planning text.
     if (!literalBody && restNonBlank.some(l => l.startsWith('/'))) return null;
-    if (!MULTILINE_COMMANDS.has(cmd) && !cliPayload) return null;
+    if (!MULTILINE_COMMANDS.has(cmd) && !multilineCommands?.has(cmd) && !cliPayload && !antigravityBtw) return null;
   }
 
   return { cmd, content: trimmed };
@@ -82,6 +108,49 @@ export function isSessionlessCommandInvocation(cmd: string, content: string): bo
   if (!SESSIONLESS_DAEMON_COMMANDS.has(cmd)) return false;
   if (cmd !== '/watch-comment') return true;
   return !docWatchCommandNeedsSession(content);
+}
+
+/**
+ * `/cli <唯一可解析 CLI>` is the only `/cli` shape whose handler replaces the
+ * entry snapshot (and even that replacement can still be rejected by Riff /
+ * bot-env / security checks). The routing gate therefore does NOT skip entry
+ * resolution for `/cli`; call sites use {@link isExplicitCliSelectionText} to
+ * make a dead entry template non-fatal for that explicit-override shape, while
+ * a successfully resolved entry snapshot stays attached if the handler rejects.
+ * The resolution check mirrors `command-handler`'s `/cli` branch via the same
+ * `resolveCliName`.
+ */
+function isExplicitCliSelection(cmd: string, fullText: string): boolean {
+  if (cmd !== '/cli') return false;
+  // parseSlashCommandInvocation returns the whole invocation as `content`;
+  // strip the command prefix to get the argument list, mirroring the handler.
+  const args = fullText.replace(/^\/cli(?:\s+|$)/i, '').trim().split(/\s+/u).filter(Boolean);
+  if (args.length !== 1) return false;
+  return resolveCliName(args[0]!)?.kind === 'cli';
+}
+
+/** Text-level form of {@link isExplicitCliSelection} for call sites that only
+ * have the raw slash text (e.g. the daemon snapshot-resolution boundary). */
+export function isExplicitCliSelectionText(text: string, multilineCommands?: ReadonlySet<string>): boolean {
+  const invocation = parseSlashCommandInvocation(text, undefined, multilineCommands);
+  if (!invocation) return false;
+  return isExplicitCliSelection(invocation.cmd, invocation.content);
+}
+
+/** Commands that a fresh topic can handle before selecting an Agent. CLI-specific
+ * commands still need the prospective CLI to decide between handling and passthrough.
+ * `entryAgentIndependent` commands (`/adopt`) never consume the entry snapshot.
+ * `/cli` is intentionally NOT gated here: bare/unknown/rejected shapes must keep
+ * the entry Agent, and the explicit-selection dead-template tolerance is handled
+ * at the snapshot-resolution call sites via {@link isExplicitCliSelectionText}. */
+export function isCliIndependentNoSessionCommand(text: string, multilineCommands?: ReadonlySet<string>): boolean {
+  const invocation = parseSlashCommandInvocation(text, undefined, multilineCommands);
+  if (!invocation) return false;
+  const spec = commandSpec(invocation.cmd);
+  if (!spec || spec.cliId) return false;
+  return !!spec.special || !!spec.claimWithoutSessionOnly || spec.sessionPolicy === 'existingOnly'
+    || !!spec.entryAgentIndependent
+    || isSessionlessCommandInvocation(invocation.cmd, invocation.content);
 }
 
 export type RouteContext = 'new-topic' | 'thread';
@@ -116,6 +185,10 @@ export interface SlashRouteInput {
   /** 当前 bot 有效插件声明的飞书指令：指令名 → pluginId（两个插件同名时为 null，执行段 fail closed）。
    *  缺省 = 无插件指令，判定与改造前逐字一致。 */
   pluginCommands?: ReadonlyMap<string, string | null>;
+  /** 本条消息额外接受多行正文的命令（按 bot 配置 + 本条正文由入口算好）。今天只有
+   *  `/g` 带任务开工时（首行 `--start`，或 `groupCreation.autoStart: true` 且无
+   *  `--no-start`）才放进来；缺省 = 判定与改造前逐字一致。 */
+  multilineCommands?: ReadonlySet<string>;
 }
 
 /** runtime 级联的一项：透传命令行，或最后的正文。 */
@@ -190,7 +263,7 @@ export function classifySlash(input: SlashRouteInput): SlashRouteDecision {
   }
 
   // ② parse：不以 `/` 开头是"没有命令"；占位符/多行是"讨论文本"。
-  const invocation = parseSlashCommandInvocation(input.text, input.cliId);
+  const invocation = parseSlashCommandInvocation(input.text, input.cliId, input.multilineCommands);
   if (!invocation) {
     if (!input.text.trim().startsWith('/')) return { kind: 'forward', reason: 'no_slash' };
     // 多行被今天的解析器判成"讨论文本"的，只在「thread + 活 worker + 无附件」下再试一次

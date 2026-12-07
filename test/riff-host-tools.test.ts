@@ -10,7 +10,7 @@ import { isBunRuntime, spawnNodeTsScript } from './helpers/ts-runner.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { SkillFeedbackStore } from '../src/services/skill-feedback-store.js';
 import { handleSkillFeedbackCardAction } from '../src/im/lark/skill-feedback-card.js';
-import { RiffHostTools, RIFF_HOST_TOOLS_ROUTE, executeRiffHostTool, parseRiffHostRequest,
+import { RiffHostTools, RIFF_HOST_TOOLS_ROUTE, executeRiffHostTool, parseRiffHostRequest, riffHostFileArguments,
   RIFF_HOST_MAX_ATTACHMENT_BYTES, RIFF_HOST_MAX_BYTES,
   type RiffHostContext, type RiffHostBinding } from '../src/services/riff-host-tools.js';
 import { quotedAttachments, QuotedAttachmentLimitError } from '../src/services/remote-runner-session-tool.js';
@@ -142,6 +142,25 @@ describe('Riff host boundary', () => {
     expect(parseRiffHostRequest(request(['whiteboard', 'status'])).argv[1]).toBe('status');
     expect(() => parseRiffHostRequest(request(['whiteboard', 'read', '--id', 'other']))).toThrow();
   });
+  it.each(['--follow-thread-at', '--no-follow-thread'])('accepts the cross-chat follow flag %s at the Riff host boundary', flag => {
+    expect(riffHostFileArguments(['send', '--chat-id', 'oc_followed', flag, 'hello'])).toEqual([]);
+  });
+
+  it('accepts the complete followed-thread reply command at the Riff host boundary', () => {
+    expect(riffHostFileArguments([
+      'send', '--chat-id', 'oc_followed', '--into', 'om_followed_root', '--no-follow-thread', 'hello',
+    ])).toEqual([]);
+    expect(riffHostFileArguments(['send', '--into=om_other', 'body'])).toEqual([]);
+  });
+
+  it.each([
+    ['separate', ['send', '--chat-id', 'oc_followed', '--into', '/etc/passwd', 'hello']],
+    ['inline', ['send', '--into=../../etc/passwd', 'body']],
+    ['bad-prefix', ['send', '--into', 'not_an_om_id', 'body']],
+  ])('rejects a non-om --into topic root (%s)', (_label, argv) => {
+    expect(() => riffHostFileArguments(argv)).toThrow('riff_host_invalid_into');
+  });
+
   it('delivers through the real host send path, indexes feedback and accepts a click without resending', async () => {
     const directory = root(), dataDir = join(directory, 'data'), app = 'cli_test', turnId = 'om_turn_host';
     mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
@@ -183,7 +202,7 @@ describe('Riff host boundary', () => {
   }, 30_000);
 
   it.each([
-    ['send', '--session-id', 'other', 'body'], ['send', '--into=om_other', 'body'],
+    ['send', '--session-id', 'other', 'body'],
     ['chat', 'create', '--bot', 'other'], ['chat', 'members', '--lark-app-id', 'other'],
     ['schedule', 'add', 'every 1h', 'prompt', '--lark-app-id', 'other'],
     ['send', '--content-file', '/etc/passwd'], ['card', 'patch', '--card-file=/etc/passwd'],
@@ -202,10 +221,11 @@ describe('Riff host boundary', () => {
     expect(stdin.stdin).toBe('heredoc');
   });
 
-  it.each(['--voice', '--text', '--card'])('keeps the body after the boolean send flag %s', async flag => {
+  it.each(['--voice', '--text', '--card', '--no-auto-mention'])('keeps the body after the boolean send flag %s', async flag => {
     const read = vi.fn(async () => { throw new Error('unexpected stdin'); });
     const prepared = await prepareRiffHostRequest(['send', flag, 'answer', '--no-mention'], read);
     expect(prepared.argv).toEqual(['send', flag, 'answer', '--no-mention']);
+    expect(parseRiffHostRequest(prepared).argv).toContain(flag);
     expect(read).not.toHaveBeenCalled();
   });
 
@@ -487,6 +507,22 @@ describe('Riff host boundary', () => {
     expect(() => parseRiffHostRequest(request(['quoted', 'om_one', '--bogus']))).toThrow('riff_host_flag_unsupported');
   });
 
+  it('accepts board history --receipt at the shared Riff whitelist and host parse boundary', () => {
+    // PR #4113 给 board history 增加 --receipt；Riff 会话在 cli.ts 提前改走宿主工具网关，
+    // 客户端 prepareRiffHostRequest 与宿主 parseRiffHostRequest 共用 riffHostFileArguments
+    // 里的 SPECS 白名单。白名单漏项会让 Riff 管家在到达 board parser 之前就被拒。
+    const argv = ['board', 'history', '5', '已报 owner', '--receipt'];
+    expect(riffHostFileArguments(argv)).toEqual([]);
+    const parsed = parseRiffHostRequest(request(argv, 'operation-receipt-1'));
+    expect(parsed.argv).toEqual(argv);
+    // 布尔 flag 不接受内联值，与 board parser 的「--receipt 不接受值」一致
+    expect(() => riffHostFileArguments(['board', 'history', '5', '已报', '--receipt=false']))
+      .toThrow('riff_host_invalid_flag');
+    // 同族未知 flag 仍被拒
+    expect(() => riffHostFileArguments(['board', 'history', '5', 'x', '--receipt-now']))
+      .toThrow('riff_host_flag_unsupported:--receipt-now');
+  });
+
   it('packs nested attachments from batch quoted envelopes and keeps host paths out of stdout', () => {
     const dataDir = root();
     const attachmentDir = join(dataDir, 'attachments');
@@ -513,6 +549,12 @@ describe('Riff host boundary', () => {
     expect(rewritten.messages[0].attachments[0].path).toBe(packaged.attachments![0]!.placeholder);
     expect(rewritten.messages[1].attachments[0].path).toBe(packaged.attachments![1]!.placeholder);
     expect(packaged.stdout).not.toContain(dataDir);
+  });
+
+  it('rejects an unknown attachment kind even when the file exists', () => {
+    const { ctx, paths } = quotedFixture([1]);
+    const stdout = JSON.stringify({ attachments: [{ path: paths[0], name: 'audio.mp3', type: 'audio' }] });
+    expect(() => quotedAttachments(stdout, { SESSION_DATA_DIR: ctx.dataDir })).toThrow('invalid attachment');
   });
 
   it('rejects batch attachments outside the attachment root and caps the count across messages', () => {
@@ -547,10 +589,15 @@ describe('Riff host boundary', () => {
     mkdirSync(attachmentDir, { recursive: true });
     const hostPath = join(attachmentDir, 'chart.png');
     writeFileSync(hostPath, 'chart bytes');
+    const videoPath = join(attachmentDir, 'clip.mp4');
+    writeFileSync(videoPath, Buffer.from([255, 0, 42]));
     // Same envelope cmdQuoted prints for several ids: per-id errors exit 1.
     const stdout = JSON.stringify({
       sessionId: 'session-1',
-      messages: [{ messageId: 'om_one', attachments: [{ path: hostPath, name: 'chart.png', type: 'image' }] }],
+      messages: [{ messageId: 'om_one', attachments: [
+        { path: hostPath, name: 'chart.png', type: 'image' },
+        { path: videoPath, name: 'clip.mp4', type: 'video' },
+      ] }],
       errors: exitCode ? [{ messageId: 'om_gone', error: 'not found' }] : [],
       requestedCount: 2, total: 1, incomplete: exitCode !== 0,
     });
@@ -570,6 +617,9 @@ describe('Riff host boundary', () => {
     expect(path).not.toContain('botmux-session-tool://');
     roots.push(join(path, '..'));
     expect(readFileSync(path, 'utf8')).toBe('chart bytes');
+    const clip = restored.messages[0].attachments[1];
+    expect(clip).toMatchObject({ name: 'clip.mp4', type: 'video' });
+    expect(readFileSync(clip.path)).toEqual(Buffer.from([255, 0, 42]));
     expect(restored.errors).toEqual(exitCode ? [{ messageId: 'om_gone', error: 'not found' }] : []);
   });
 

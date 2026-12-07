@@ -21,11 +21,25 @@
  * tmux command would fail. Functional probe + soft fallback fixes both.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
-import { readFileSync, unlinkSync } from 'node:fs';
+import { lstatSync, readFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { detectPlatform, type PackageManager, type PlatformInfo } from './detect-platform.js';
+import { tmuxSocketArgs } from '../adapters/backend/tmux-socket.js';
+import { resolveTmuxSocketRoot, tmuxSocketPathIn } from '../adapters/backend/tmux-socket-root.js';
 import {
+  managedTmuxBinDir,
+  managedTmuxBinDirIfInstalled,
+  resetManagedTmuxVerificationForTests,
+} from './tmux-managed-path.js';
+import {
+  isLiveServerTmuxShimDir,
+  liveServerTmuxBinDirIfNewer,
+  resetLiveServerTmuxPathCache,
+} from './tmux-live-server-path.js';
+import {
+  CORE_ONLY_FROZEN_LOOPBACK_ENV,
+  inheritedFromCoreOnlyService,
   isBotmuxManagedTmuxEnvKey,
   isBotmuxManagedTmuxServerGlobalEnvKey,
   scrubTraeGitAttributionEnv,
@@ -170,6 +184,8 @@ export function getTmuxVersionCached(): TmuxVersion | null {
 export function refreshTmuxVersion(): TmuxVersion | null {
   cachedTmuxVersion = undefined;
   cachedTmuxVersionNullAt = 0;
+  resetLiveServerTmuxPathCache();
+  resetManagedTmuxVerificationForTests();
   return getTmuxVersionCached();
 }
 
@@ -240,6 +256,50 @@ export function clientTmuxVersionForEnv(env: NodeJS.ProcessEnv): TmuxVersion | n
   }
 }
 
+function readTmuxServerVersion(socketArgs: readonly string[], timeout: number): string {
+  return execFileSync('tmux', [...socketArgs, 'display-message', '-p', '#{version}'], {
+    encoding: 'utf-8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout,
+    env: tmuxEnv(),
+  });
+}
+
+export interface LiveTmuxServerVersion {
+  readonly socketPath: string;
+  readonly version: TmuxVersion;
+}
+
+function liveTmuxServerSocketPath(socketName?: string): string | undefined {
+  const uid = process.getuid?.();
+  const root = process.env.TMUX_TMPDIR;
+  // The launch resolves a relative TMUX_TMPDIR against the child cwd.
+  if (uid === undefined || (root && !isAbsolute(root))) return;
+  return tmuxSocketPathIn(resolveTmuxSocketRoot(), uid, socketName);
+}
+
+/**
+ * Positive evidence for the worker's selected socket, with no client-version
+ * fallback. Only a clean reply from a modern running server can replace the
+ * disposable startup probe. The actual pane launch still checks ownership
+ * and observes real new-session failures.
+ */
+export function probeLiveTmuxServerVersion(socketName?: string): LiveTmuxServerVersion | null {
+  try {
+    const socketPath = liveTmuxServerSocketPath(socketName);
+    // Skip even the read-only CLI round trip on a genuinely cold socket.
+    if (!socketPath || !lstatSync(socketPath).isSocket()) return null;
+    // This can only save work. Give a busy server a short chance to answer
+    // before proceeding with the full probe and its own existing budgets.
+    const reply = readTmuxServerVersion(['-S', socketPath], 200).trim();
+    if (!/^\d+\.\d+[a-z]?$/.test(reply)) return null;
+    const version = parseTmuxVersion(reply);
+    return version && tmuxVersionAtLeast(version, 3, 2) ? { socketPath, version } : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Version of the tmux SERVER currently answering `socketArgs` (`[]` = the
  * default server), as reported by `display-message -p '#{version}'`. Commands
@@ -267,18 +327,9 @@ export function clientTmuxVersionForEnv(env: NodeJS.ProcessEnv): TmuxVersion | n
  */
 export function serverTmuxVersion(socketArgs: readonly string[], clientVersion: TmuxVersion | null): TmuxVersion | null {
   try {
-    const out = execFileSync('tmux', [...socketArgs, 'display-message', '-p', '#{version}'], {
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      // Same budget as the other version probes (TMUX_VERSION_PROBE_TIMEOUT_MS):
-      // a loaded host delays a SAME-version server's answer by seconds (the
-      // gate's own measurements saw 0.93–4.45s at load ~4 and a blown 3s
-      // budget at load ~70). A shorter budget here would time out on a modern
-      // but busy server, and the fail-closed branch would then silence the
-      // 77/127 crash-exit-code channel on exactly those hosts.
-      timeout: TMUX_VERSION_PROBE_TIMEOUT_MS,
-      env: tmuxEnv(),
-    });
+    // Use the full budget when selecting server features. A shorter deadline
+    // here could downgrade the 77/127 crash-exit-code channel on a busy server.
+    const out = readTmuxServerVersion(socketArgs, TMUX_VERSION_PROBE_TIMEOUT_MS);
     const parsed = parseTmuxVersion(String(out ?? ''));
     return parsed ?? clientVersion;
   } catch (err: any) {
@@ -290,6 +341,23 @@ export function serverTmuxVersion(socketArgs: readonly string[], clientVersion: 
     // Fast failure with no server: the next server comes from this client.
     return clientVersion;
   }
+}
+
+/** Reuse a live reply only for the same socket pathname. A native relay can
+ * reattach to an absolute socket that differs from its ambient named server. */
+export function resolveTmuxStartupServerVersion({
+  socketName, exactSocketPath, observed, clientVersion,
+}: {
+  socketName?: string;
+  exactSocketPath?: string;
+  observed: LiveTmuxServerVersion | null;
+  clientVersion: TmuxVersion | null;
+}): TmuxVersion | null {
+  if (observed && observed.socketPath === (exactSocketPath ?? liveTmuxServerSocketPath(socketName))) {
+    return observed.version;
+  }
+  const socketArgs = exactSocketPath ? ['-S', exactSocketPath] : tmuxSocketArgs(socketName);
+  return serverTmuxVersion(socketArgs, clientVersion);
 }
 
 /**
@@ -375,10 +443,10 @@ const TMUX_PATH_EXTRAS = [
   '/sbin',
 ];
 
-function withTmuxSearchPath(pathValue: string | undefined): string {
+function withTmuxSearchPath(pathValue: string | undefined, preferred?: string): string {
   const seen = new Set<string>();
   const merged: string[] = [];
-  for (const part of [...(pathValue?.split(':') ?? []), ...TMUX_PATH_EXTRAS]) {
+  for (const part of [...(preferred ? [preferred] : []), ...(pathValue?.split(':') ?? []), ...TMUX_PATH_EXTRAS]) {
     if (!part || seen.has(part)) continue;
     seen.add(part);
     merged.push(part);
@@ -386,12 +454,25 @@ function withTmuxSearchPath(pathValue: string | undefined): string {
   return merged.join(':');
 }
 
-export function tmuxEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+/**
+ * Environment for inspecting the installed `tmux` binary that NEW servers start
+ * from (excludes the temporary `.botmux-server-bin/<pid>` protocol shim, which
+ * only exists while an older-vs-newer live server is running).
+ */
+export function tmuxClientEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const cleaned = { ...env };
   // A tmux server snapshots its first client's environment globally. Keep a
   // Trae-started Botmux from seeding the broken attribution hook into every
   // later pane while preserving unrelated user Git config slots.
   scrubTraeGitAttributionEnv(cleaned, () => {});
+  // Likewise a core-only service's frozen loopback terminal host: on a shared
+  // server every later session, a Feishu one included, would inherit it. Only
+  // that exact value and only from such a service — a host a user exported keeps
+  // seeding the server as before.
+  const frozenHost = CORE_ONLY_FROZEN_LOOPBACK_ENV.WEB_EXTERNAL_HOST;
+  if (inheritedFromCoreOnlyService(env) && cleaned.WEB_EXTERNAL_HOST === frozenHost) {
+    delete cleaned.WEB_EXTERNAL_HOST;
+  }
   const rest: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(cleaned)) {
     // TMUX/TMUX_PANE would re-target a dead parent server; botmux-managed keys
@@ -400,9 +481,35 @@ export function tmuxEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv
     if (isBotmuxManagedTmuxEnvKey(key)) continue;
     rest[key] = value;
   }
+  // An earlier tmuxEnv() call may already have prepended botmux's managed
+  // tmux dir (workers inherit the daemon's derived PATH). Strip every stale
+  // occurrence first, then re-prepend it only when the copy verifies NOW and
+  // no fence is active: otherwise a copy that broke after the PATH was first
+  // derived (a library removed, a noexec remount), or a fence entered
+  // afterwards, would keep shadowing the user's tmux through the inherited
+  // PATH entry even though the fresh health check already says not to use it.
+  const managedBin = managedTmuxBinDirIfInstalled(undefined, env);
+  const inheritedPath = (rest.PATH?.split(':') ?? [])
+    .filter(part => part && part !== managedTmuxBinDir() && !isLiveServerTmuxShimDir(part))
+    .join(':');
   return {
     ...rest,
-    PATH: withTmuxSearchPath(rest.PATH),
+    PATH: withTmuxSearchPath(inheritedPath, managedBin),
+  };
+}
+
+export function tmuxEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const clientEnv = tmuxClientEnv(env);
+  const candidatePath = clientEnv.PATH ?? '';
+  const liveServerBin = liveServerTmuxBinDirIfNewer(candidatePath, env);
+  return {
+    ...clientEnv,
+    // botmux's own prebuilt tmux (installed only by the one-click upgrade on a
+    // host whose tmux no package manager owns) wins over whatever else is on
+    // PATH, unless an already-running dedicated server is executing an even
+    // newer protocol-incompatible tmux binary — so every socket-facing tmux
+    // call agrees on a binary that can actually speak to the live server.
+    PATH: liveServerBin ? withTmuxSearchPath(candidatePath, liveServerBin) : candidatePath,
   };
 }
 
@@ -578,8 +685,9 @@ export function scrubTmuxServerGlobalEnv(socketName?: string): TmuxGlobalEnvScru
 function cleanupTmuxProbeSocket(sockName: string, env: NodeJS.ProcessEnv = process.env): void {
   if (typeof process.getuid !== 'function') return;
 
-  const baseDir = env.TMUX_TMPDIR || '/tmp';
-  const socketPath = join(baseDir, `tmux-${process.getuid()}`, sockName);
+  // The probe socket lives where tmux put it: the root tmux itself resolved
+  // (a $TMUX_TMPDIR that is not an existing directory falls back to /tmp).
+  const socketPath = tmuxSocketPathIn(resolveTmuxSocketRoot(env), process.getuid(), sockName);
   try {
     unlinkSync(socketPath);
   } catch {
@@ -691,16 +799,73 @@ export function buildInstallArgv(pm: PackageManager, pkg: string, info: Platform
   }
 }
 
+/**
+ * Wrap a privileged command for a NON-interactive caller (the daemon has no
+ * TTY, so a password prompt can never be answered): root runs it as is,
+ * NOPASSWD sudo gets `sudo -n`, anything else is undefined (= tell the owner
+ * the command instead of running it).
+ */
+export function nonInteractivePrivilegedArgv(cmd: string[], info: PlatformInfo): string[] | undefined {
+  return sudoPrefix(cmd, { ...info, hasTty: false });
+}
+
+/**
+ * argv that UPGRADES an already-installed tmux with the package manager that
+ * owns it. Differs from buildInstallArgv on purpose: `brew install` / `dnf
+ * install` are no-ops for an installed package. `aptVersion` pins the exact
+ * Debian version the caller selected (it may live in `*-backports`, which
+ * apt's default pin never picks on its own). Pure; undefined when the
+ * privileged managers cannot run without a password prompt.
+ */
+export function buildTmuxUpgradeArgv(
+  pm: PackageManager,
+  info: PlatformInfo,
+  opts: { aptVersion?: string; condaPrefix?: string; condaBin?: string; minVersion?: string } = {},
+): string[] | undefined {
+  switch (pm) {
+    case 'brew': return ['brew', 'upgrade', 'tmux'];
+    case 'conda': return [
+      opts.condaBin ?? 'conda', 'install', '-y',
+      ...(opts.condaPrefix ? ['-p', opts.condaPrefix] : []),
+      '-c', 'conda-forge',
+      opts.minVersion ? `tmux>=${opts.minVersion}` : 'tmux',
+    ];
+    case 'apt': return nonInteractivePrivilegedArgv(
+      ['apt-get', 'install', '-y', '--no-install-recommends', opts.aptVersion ? `tmux=${opts.aptVersion}` : 'tmux'],
+      info,
+    );
+    case 'dnf': return nonInteractivePrivilegedArgv(['dnf', 'upgrade', '-y', 'tmux'], info);
+    case 'yum': return nonInteractivePrivilegedArgv(['yum', 'update', '-y', 'tmux'], info);
+    case 'pacman': return nonInteractivePrivilegedArgv(['pacman', '-S', '--noconfirm', '--needed', 'tmux'], info);
+    case 'apk': return nonInteractivePrivilegedArgv(['apk', 'add', '--upgrade', 'tmux'], info);
+    case 'zypper': return nonInteractivePrivilegedArgv(['zypper', '--non-interactive', 'update', 'tmux'], info);
+    case 'unknown': return undefined;
+  }
+}
+
 /** apt-get specifically needs an updated package list on minimal images
  *  before the install will find tmux. This is NOT part of buildInstallArgv
  *  (which is pure) — it runs once just before the apt install attempt.
  *  Failure here is non-fatal; the actual install will fail loudly if it
  *  can't find the package. */
-export function aptUpdateBeforeInstall(info: PlatformInfo): void {
+export interface EnsureTmuxOptions {
+  /** Suppress stdout logs and child installer stdio inheritance (required for `--json` CLI callers). */
+  quiet?: boolean;
+  installTimeoutMs?: number;
+  aptUpdateTimeoutMs?: number;
+}
+
+export function aptUpdateBeforeInstall(
+  info: PlatformInfo,
+  opts?: { quiet?: boolean; timeoutMs?: number },
+): void {
   const argv = sudoPrefix(['apt-get', 'update'], info);
   if (!argv) return;
   try {
-    spawnSync(argv[0]!, argv.slice(1), { stdio: 'inherit', timeout: 120_000 });
+    spawnSync(argv[0]!, argv.slice(1), {
+      stdio: opts?.quiet ? 'ignore' : 'inherit',
+      timeout: opts?.timeoutMs ?? 120_000,
+    });
   } catch { /* best-effort */ }
 }
 
@@ -719,18 +884,21 @@ export function suggestManualCommand(pm: PackageManager, pkg: string): string {
   }
 }
 
-export function runInstall(argv: string[]): boolean {
+export function runInstall(
+  argv: string[],
+  opts?: { quiet?: boolean; timeoutMs?: number; env?: NodeJS.ProcessEnv },
+): boolean {
   const result = spawnSync(argv[0]!, argv.slice(1), {
-    stdio: 'inherit',
-    timeout: 10 * 60_000, // 10 min — apt-get on slow networks
+    stdio: opts?.quiet ? 'ignore' : 'inherit',
+    timeout: opts?.timeoutMs ?? 10 * 60_000, // 10 min — apt-get on slow networks
+    ...(opts?.env ? { env: opts.env } : {}),
   });
   return result.status === 0;
 }
 
-export async function ensureTmux(info?: PlatformInfo): Promise<TmuxResult> {
-  const platform = info ?? detectPlatform();
-
+export async function ensureTmux(info?: PlatformInfo, opts?: EnsureTmuxOptions): Promise<TmuxResult> {
   // Step 1: already installed AND functional?
+  // Run BEFORE detectPlatform() so healthy hosts skip command-v / sudo -n probing.
   // `tmux -V` alone is not enough — see probeTmuxFunctional jsdoc for the
   // failure modes (broken /tmp perms / bad ~/.tmux.conf / mismatched libs)
   // that pass -V but fail every actual tmux command.
@@ -755,7 +923,9 @@ export async function ensureTmux(info?: PlatformInfo): Promise<TmuxResult> {
     };
   }
 
-  console.log('⚠️  tmux 未检测到，正在安装...');
+  const platform = info ?? detectPlatform();
+  const quiet = opts?.quiet === true;
+  if (!quiet) console.log('⚠️  tmux 未检测到，正在安装...');
 
   // Step 2..4: walk the package-manager preference list.
   const tried: string[] = [];
@@ -766,12 +936,17 @@ export async function ensureTmux(info?: PlatformInfo): Promise<TmuxResult> {
       tried.push(`${pm}（跳过：当前用户无 sudo 且无 TTY）`);
       continue;
     }
-    if (pm === 'apt') aptUpdateBeforeInstall(platform);
-    console.log(`   尝试 ${pm}: ${argv.join(' ')}`);
-    if (runInstall(argv)) {
+    if (pm === 'apt') {
+      aptUpdateBeforeInstall(platform, { quiet, timeoutMs: opts?.aptUpdateTimeoutMs });
+    }
+    if (!quiet) console.log(`   尝试 ${pm}: ${argv.join(' ')}`);
+    const installEnv = pm === 'brew'
+      ? { ...process.env, HOMEBREW_NO_AUTO_UPDATE: '1', HOMEBREW_NO_INSTALL_CLEANUP: '1' }
+      : undefined;
+    if (runInstall(argv, { quiet, timeoutMs: opts?.installTimeoutMs, env: installEnv })) {
       const postInstall = probeTmuxFunctional();
       if (postInstall.ok) {
-        console.log(`✅ tmux ${postInstall.version} 安装完成 (via ${pm})`);
+        if (!quiet) console.log(`✅ tmux ${postInstall.version} 安装完成 (via ${pm})`);
         return { installed: true, version: postInstall.version, freshInstall: true, strategy: pm, binaryPresent: true };
       }
       tried.push(`${pm}（装上了但 server 起不来：${postInstall.reason}）`);

@@ -1,10 +1,11 @@
+import { isRemoteBackendId, resolvePairedBackendId } from '../core/remote-cli-ids.js';
 import { parseSandboxNetworkPolicy } from '../core/sandbox-network-policy.js';
 // 直接依赖叶子模块，勿改从 core/reply-delivery 取：reply-delivery import
 // bot-registry，而 bot-registry 经 turn-reply-card → card-handler →
 // bot-config-store → config-store 回到本文件，取道 reply-delivery 会闭合环，
 // bun 在模块链接期报 "Export named 'resolveReplyDelivery' not found"
 // （CI bun-test test/summary-command-window.test.ts 实测）。
-import { supportsTranscriptReplyDeliveryForBot, zeroPromptInjectionUnsupportedReason } from '../core/zero-prompt-support.js';
+import { scratchRefusesExplicitTranscript, zeroPromptInjectionUnsupportedReason } from '../core/zero-prompt-support.js';
 import { supportsTranscriptReplyDelivery } from '../services/structured-bridge-clis.js';
 export type BotConfigInvariantError =
   | 'codex_browser_requires_codex_app'
@@ -24,6 +25,28 @@ function codexBrowserEnabled(entry: any): boolean {
  *  oncall/scratch strings — a false/"off" string is not active). */
 function sandboxEngaged(entry: any): boolean {
   return entry?.sandbox === true || entry?.sandbox === 'oncall' || entry?.sandbox === 'scratch';
+}
+
+/** A Dashboard change can replace both sides of the spawn pairing. Check the
+ * effective pair inside the bots.json mutation, while leaving an unchanged
+ * legacy pair editable. Machine-level defaults may also change after saving;
+ * the worker still checks the actual backend on every launch. */
+export function zeroPromptBackendChangeError(
+  entry: { cliId?: string; backendType?: string; promptInjection?: string },
+  nextCliId: string | undefined,
+  nextOverride: string | null | undefined,
+  daemonDefault: string,
+): 'zero_prompt_remote_unsupported' | 'zero_prompt_zmx_unsupported' | undefined {
+  if (entry.promptInjection !== 'none') return undefined;
+  const nextBackend = resolvePairedBackendId(nextCliId, nextOverride, daemonDefault);
+  if (!nextBackend) return undefined;
+  const currentBackend = resolvePairedBackendId(entry.cliId, entry.backendType, daemonDefault);
+  if (nextCliId === entry.cliId && nextBackend === currentBackend) return undefined;
+  if (isRemoteBackendId(nextBackend)) return 'zero_prompt_remote_unsupported';
+  if (zeroPromptInjectionUnsupportedReason(nextCliId, { backendType: nextBackend }) === 'zmx_unsupported_for_antigravity') {
+    return 'zero_prompt_zmx_unsupported';
+  }
+  return undefined;
 }
 
 /** Cross-field invariants shared by every bots.json writer. */
@@ -57,25 +80,25 @@ export function botConfigInvariantError(entry: any): BotConfigInvariantError | u
   //  失效。master 上 {codex,scratch,transcript} 切 cliId 到它们不拦，存量 bots.json
   //  可能有此形状；把它们也算进来会让该 bot 的任何字段编辑都被
   //  reply_delivery_unsupported 锁死（与静默无关，无收益）。
-  // 判据复用 core/reply-delivery 的两个谓词，CLI 名单只有那一份。
+  // CLI 名单只在 core/zero-prompt-support（supportsTranscriptReplyDelivery 与 scratchRefusesExplicitTranscript）。
   // 注意：未配置的缺省值（如 doubao 缺省 transcript）不在 entry.replyDelivery 里，
   // 缺省组合由运行时回落 send 处理；机器级 BOTMUX_SANDBOX 不 materialize 进 entry，
   // 那条边由运行时回落与 worker spawnCli 的 resolved-mode 复核负责。
+  // 只拦 cursor / doubao（#2828 起的口径）：grok / pi 等在 scratch 下同样采集不到，
+  // 但由运行时回落 send 兜住；写盘时也拦会把存量 {grok, scratch, transcript} 条目的
+  // 任何字段编辑锁死（见 scratchRefusesExplicitTranscript）。
   if (entry.replyDelivery === 'transcript'
       && entry.sandbox === 'scratch'
       && supportsTranscriptReplyDelivery(entry.cliId)
-      && !supportsTranscriptReplyDeliveryForBot(entry.cliId, { sandbox: 'scratch' })) {
+      && scratchRefusesExplicitTranscript(entry.cliId)) {
     return 'reply_delivery_unsupported';
   }
   // promptInjection=none × scratch × 「scratch 使零注入失效」的 CLI（cursor/doubao/antigravity）：
   // worker spawnCli 会拒绝启动。同上，sandbox 切换与 cliId 切换经 rmwBotEntry 落盘、不过
   // applyConfigField 的零注入门禁。只拦 scratch 致因：切回非 scratch 或关掉零注入即可修复；
   // CLI 本身不支持零注入的存量 entry 不在此锁。
-  // 后端维度同样有写盘缺口、不在此锁：PUT /api/bot-backend-type（zmx 在可编辑后端名单）
-  // 与 PUT /api/bot-agent（entry 已带 backendType 覆盖时切到 antigravity）也直走
-  // rmwBotEntry、不过 applyConfigField，可落盘 antigravity × zmx（远端后端同形）；单看
-  // entry 解析不出生效后端（daemon 默认 + CLI 配对），由 worker spawnCli 权威闸
-  // fail-closed 拒启动。跟踪 issue #3064。
+  // Backend and CLI selections use zeroPromptBackendChangeError under the write
+  // lock, with the daemon default that this raw-file invariant cannot know.
   if (entry.promptInjection === 'none'
       && entry.sandbox === 'scratch'
       && zeroPromptInjectionUnsupportedReason(entry.cliId, { sandbox: 'scratch' }) === 'scratch_unsupported_for_cli') {

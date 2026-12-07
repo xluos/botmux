@@ -39,6 +39,20 @@ function makeRow(overrides: Partial<RawSessionRow>): RawSessionRow {
 }
 
 describe('session-observe normalizer', () => {
+  it('keeps the live background task count independently of an idle main turn', () => {
+    const row = makeRow({ status: 'idle', backgroundTaskCount: 2 });
+    expect(normalizeSessionRow(row, { observedAt: OBSERVED_AT })).toMatchObject({ turn: 'idle', backgroundTaskCount: 2 });
+    expect(normalizeSessionRow({ ...row, backgroundTaskCount: 0 }, { observedAt: OBSERVED_AT }).backgroundTaskCount).toBe(0);
+    for (const count of [undefined, -1, 1.5, NaN, '2']) {
+      expect(normalizeSessionRow({ ...row, backgroundTaskCount: count }, { observedAt: OBSERVED_AT }).backgroundTaskCount).toBeUndefined();
+    }
+    for (const status of ['dormant', 'closed']) {
+      expect(normalizeSessionRow({ ...row, status }, { observedAt: OBSERVED_AT }).backgroundTaskCount).toBeUndefined();
+    }
+    expect(normalizeSessionRow(row, { observedAt: OBSERVED_AT,
+      probe: { status: 'unreachable', source: 'daemon-ipc' } }).backgroundTaskCount).toBeUndefined();
+  });
+
   it('maps a working active row to alive/working, queued=false', () => {
     const observe = normalizeSessionRow(
       makeRow({ status: 'working', queued: false, backendType: 'tmux', workerPid: 42 }),
@@ -59,6 +73,18 @@ describe('session-observe normalizer', () => {
     expect(observe.rawStatus).toBe('working');
     expect(observe.raw).toBeUndefined();
   });
+
+  it.each([undefined, { kind: 'blocked', reason: 'CLI startup failed (exit code 1)', at: OBSERVED_AT }])(
+    'does not call a dead CLI working while its diagnostic worker remains alive: %j', attention => {
+      const observe = normalizeSessionRow(makeRow({ status: 'interrupted', agentAttention: attention }), {
+        observedAt: OBSERVED_AT, includeTask: true,
+      });
+      expect(observe.schemaVersion).toBe(1);
+      expect(observe.turn).toBe('interrupted');
+      expect(observe.task).toMatchObject({ kind: 'needs_you', reason: 'interrupted' });
+      if (attention) expect(observe.task?.detail).toBe(attention.reason);
+    },
+  );
 
   it('maps an idle row to alive/idle', () => {
     const observe = normalizeSessionRow(
@@ -346,6 +372,80 @@ describe('session-observe context block', () => {
     expect(observe.context).toEqual({ ...measurement, windowTokens: null, compactions: null });
   });
 
+  it('preserves ratio-only context (usedTokens=0 with valid percentUsed) for Qoder hosted models', () => {
+    const ratioOnly = {
+      usedTokens: 0,
+      windowTokens: null,
+      percentUsed: 12,
+      compactions: null,
+      measuredAt: OBSERVED_AT - 2_000,
+      source: 'qoder-jsonl',
+    };
+    expect(normalizeSessionRow(makeRow({ contextUsage: ratioOnly }), { observedAt: OBSERVED_AT }).context)
+      .toEqual(ratioOnly);
+    expect(normalizeSessionRow(makeRow({ contextUsage: { ...ratioOnly, percentUsed: 0 } }), { observedAt: OBSERVED_AT }).context)
+      .toEqual({ ...ratioOnly, percentUsed: 0 });
+    expect(normalizeSessionRow(makeRow({ contextUsage: { ...ratioOnly, percentUsed: 100 } }), { observedAt: OBSERVED_AT }).context)
+      .toEqual({ ...ratioOnly, percentUsed: 100 });
+  });
+
+  it('strips percentUsed from positive-token observations at the IPC boundary', () => {
+    // normalizeContext is the independent daemon-IPC validation boundary: it
+    // must enforce the same ratio-only contract as buildContextUsage even when
+    // a wire row carries both a positive token count and a valid percent.
+    const tokenWithPercent = {
+      usedTokens: 32_000,
+      windowTokens: 200_000,
+      percentUsed: 16,
+      compactions: null,
+      measuredAt: OBSERVED_AT - 2_000,
+      source: 'qoder-jsonl',
+    };
+    expect(normalizeSessionRow(makeRow({ contextUsage: tokenWithPercent }), { observedAt: OBSERVED_AT }).context)
+      .toEqual({
+        usedTokens: 32_000,
+        windowTokens: 200_000,
+        compactions: null,
+        measuredAt: OBSERVED_AT - 2_000,
+        source: 'qoder-jsonl',
+      });
+
+    const claudeTokenWithPercent = { ...measurement, percentUsed: 16 };
+    expect(normalizeSessionRow(makeRow({ contextUsage: claudeTokenWithPercent }), { observedAt: OBSERVED_AT }).context)
+      .toEqual(measurement);
+  });
+
+  it.each([
+    ['zero used tokens with negative percentUsed', { usedTokens: 0, percentUsed: -1, source: 'qoder-jsonl' }],
+    ['zero used tokens with >100 percentUsed', { usedTokens: 0, percentUsed: 101, source: 'qoder-jsonl' }],
+    ['zero used tokens with NaN percentUsed', { usedTokens: 0, percentUsed: Number.NaN, source: 'qoder-jsonl' }],
+    ['zero used tokens with Infinity percentUsed', { usedTokens: 0, percentUsed: Number.POSITIVE_INFINITY, source: 'qoder-jsonl' }],
+    ['zero used tokens with string percentUsed', { usedTokens: 0, percentUsed: '12', source: 'qoder-jsonl' }],
+    ['negative used tokens with valid percentUsed', { usedTokens: -5, percentUsed: 12, source: 'qoder-jsonl' }],
+  ])('drops invalid ratio-only context: %s', (_name, patch) => {
+    const observe = normalizeSessionRow(
+      makeRow({ contextUsage: { ...measurement, ...patch } }),
+      { observedAt: OBSERVED_AT },
+    );
+    expect('context' in observe).toBe(false);
+  });
+
+  it('surfaces positive finite credits on ok probes and omits absent, zero, invalid, or failed-probe credits', () => {
+    const withCredits = normalizeSessionRow(makeRow({ credits: 2.81 }), { observedAt: OBSERVED_AT });
+    expect(withCredits.credits).toBe(2.81);
+
+    for (const invalid of [undefined, null, 0, -1, Number.NaN, Number.POSITIVE_INFINITY, '2.81']) {
+      const observe = normalizeSessionRow(makeRow({ credits: invalid }), { observedAt: OBSERVED_AT });
+      expect('credits' in observe).toBe(false);
+    }
+
+    const failedProbe = normalizeSessionRow(
+      makeRow({ credits: 2.81 }),
+      { observedAt: OBSERVED_AT, probe: { status: 'unreachable', source: 'daemon-ipc' } },
+    );
+    expect('credits' in failedProbe).toBe(false);
+  });
+
   it('is a realtime fact: a failed probe never carries it', () => {
     const observe = normalizeSessionRow(
       makeRow({ contextUsage: measurement }),
@@ -382,6 +482,16 @@ describe('session-observe task block', () => {
       lastMessageAt: OBSERVED_AT - 10_000,
       lastTurn: { turnId: 't1', outcome: 'delivered', at: OBSERVED_AT - 30_000, summary: '旧结果' },
     })).toEqual({ kind: 'idle' });
+  });
+
+  it('keeps delivered after a physical CLI exit, but reports interrupted for a new undelivered input', () => {
+    const row: Partial<RawSessionRow> = { status: 'interrupted', lastMessageAt: OBSERVED_AT - 60_000,
+      lastTurn: { turnId: 't1', outcome: 'delivered', at: OBSERVED_AT - 30_000 } };
+    expect(task(row)).toEqual({ kind: 'delivered', at: OBSERVED_AT - 30_000 });
+    expect(task({ ...row, lastMessageAt: OBSERVED_AT - 10_000 }))
+      .toEqual({ kind: 'needs_you', reason: 'interrupted' });
+    expect(task({ ...row, agentAttention: { kind: 'blocked', reason: 'delivery needs intervention', at: OBSERVED_AT } }))
+      .toMatchObject({ kind: 'needs_you', reason: 'interrupted', detail: 'delivery needs intervention' });
   });
 
   it('never infers delivered for a session without a recorded turn', () => {
@@ -423,5 +533,76 @@ describe('session-observe task block', () => {
       includeTask: true,
       probe: { status: 'unreachable', source: 'daemon-ipc' },
     }).task).toBeUndefined();
+  });
+});
+
+describe('normalizeSessionRow queued activation visibility (#3748)', () => {
+  it('surfaces queuedActivationPending and queuedActivationTailCount on live idle and dormant rows without changing queued semantics', () => {
+    const idleBlocked = normalizeSessionRow(
+      makeRow({
+        status: 'idle',
+        queued: false,
+        queuedActivationPending: true,
+        queuedActivationTailCount: 3,
+      }),
+      { observedAt: OBSERVED_AT },
+    );
+    expect(idleBlocked.liveness).toBe('alive');
+    expect(idleBlocked.turn).toBe('idle');
+    expect(idleBlocked.queued).toBe(false);
+    expect(idleBlocked.queuedActivationPending).toBe(true);
+    expect(idleBlocked.queuedActivationTailCount).toBe(3);
+
+    const dormantBlocked = normalizeSessionRow(
+      makeRow({
+        status: 'dormant',
+        queued: false,
+        queuedActivationPending: true,
+        queuedActivationTailCount: 2,
+      }),
+      { observedAt: OBSERVED_AT },
+    );
+    expect(dormantBlocked.liveness).toBe('not_running');
+    expect(dormantBlocked.queuedActivationPending).toBe(true);
+    expect(dormantBlocked.queuedActivationTailCount).toBe(2);
+  });
+
+  it('omits queuedActivationPending and queuedActivationTailCount when settled, zero, closed, or probe failed', () => {
+    const settled = normalizeSessionRow(
+      makeRow({
+        status: 'idle',
+        queued: false,
+        queuedActivationPending: false,
+        queuedActivationTailCount: 0,
+      }),
+      { observedAt: OBSERVED_AT },
+    );
+    expect('queuedActivationPending' in settled).toBe(false);
+    expect('queuedActivationTailCount' in settled).toBe(false);
+
+    const closed = normalizeSessionRow(
+      makeRow({
+        status: 'closed',
+        queuedActivationPending: true,
+        queuedActivationTailCount: 3,
+      }),
+      { observedAt: OBSERVED_AT },
+    );
+    expect('queuedActivationPending' in closed).toBe(false);
+    expect('queuedActivationTailCount' in closed).toBe(false);
+
+    const failedProbe = normalizeSessionRow(
+      makeRow({
+        status: 'idle',
+        queuedActivationPending: true,
+        queuedActivationTailCount: 3,
+      }),
+      {
+        observedAt: OBSERVED_AT,
+        probe: { status: 'unreachable', source: 'daemon-ipc' },
+      },
+    );
+    expect('queuedActivationPending' in failedProbe).toBe(false);
+    expect('queuedActivationTailCount' in failedProbe).toBe(false);
   });
 });

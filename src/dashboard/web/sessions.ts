@@ -1,4 +1,5 @@
 // Sessions page shared helpers: pure display helpers and small API utilities.
+import { isWecomSource, providerBotKey, sessionSupports } from './providers/registry.js';
 import {
   botDisplayName,
   chatDisplayTitle,
@@ -11,7 +12,7 @@ import { sessionTerminalHref } from './session-terminal.js';
 import { copyText } from './clipboard.js';
 import { toast } from './toast.js';
 import { sessionMutationBlockedText } from './session-mutation-blocked.js';
-import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
+import { deriveDisplayTaskStatus } from '../../core/session-task-status.js';
 import { matchesStatusFilter, SESSION_STATUS_FILTERS } from './session-task-view.js';
 import { hasManualSessionTitle, isBootstrapDisplayTitle } from '../../core/session-title-content.js';
 
@@ -55,6 +56,35 @@ export function restartErrorMessage(body: any, status: number, translate: typeof
   return `${translate('sessions.restartFailed')}: ${reason}`;
 }
 
+export interface SessionRowTokenUsage {
+  in?: number | null;
+  out?: number | null;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheCreateTokens?: number;
+  turns?: number;
+  model?: string;
+}
+
+export interface SessionRowContextUsage {
+  usedTokens: number;
+  windowTokens: number | null;
+  percentUsed?: number;
+  compactions: number | null;
+  measuredAt: number;
+  source: string;
+}
+
+export interface SessionRowUsageDisplay {
+  tokenInText: string;
+  tokenOutText: string;
+  contextPercentText: string | null;
+  creditsText: string | null;
+  summaryText: string | null;
+  isRatioOrCreditsOnly: boolean;
+}
+
 export function tokenCount(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
@@ -62,6 +92,67 @@ export function tokenCount(value: unknown): number | null {
 export function formatTokenCount(value: unknown): string {
   const n = tokenCount(value);
   return n === null ? '-' : n.toLocaleString('en-US');
+}
+
+export function formatContextPercentUsed(value: unknown): string | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 100) return null;
+  return `ctx ${Math.round(value)}%`;
+}
+
+export function formatCredits(value: unknown): string | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
+  const formatted = value.toFixed(2);
+  return Number(formatted) > 0 ? `${formatted} credits` : null;
+}
+
+export function formatSessionRowUsage(
+  row: {
+    tokenUsage?: SessionRowTokenUsage | null;
+    contextUsage?: Partial<SessionRowContextUsage> | null;
+    credits?: unknown;
+  } | null | undefined,
+): SessionRowUsageDisplay {
+  const inCount = tokenCount(row?.tokenUsage?.in);
+  const outCount = tokenCount(row?.tokenUsage?.out);
+  const contextPercentText = formatContextPercentUsed(row?.contextUsage?.percentUsed);
+  const creditsText = formatCredits(row?.credits);
+
+  const hasPositiveTokens = (inCount !== null && inCount > 0) || (outCount !== null && outCount > 0);
+  const hasAnyTokenCount = inCount !== null || outCount !== null;
+  const hasRatioOrCredits = contextPercentText !== null || creditsText !== null;
+  const isRatioOrCreditsOnly = !hasPositiveTokens && hasRatioOrCredits;
+
+  if (isRatioOrCreditsOnly) {
+    const parts = [contextPercentText, creditsText].filter((part): part is string => part !== null);
+    return {
+      tokenInText: contextPercentText ?? '-',
+      tokenOutText: creditsText ?? '-',
+      contextPercentText,
+      creditsText,
+      summaryText: parts.length > 0 ? parts.join(' · ') : null,
+      isRatioOrCreditsOnly: true,
+    };
+  }
+
+  const tokenInText = formatTokenCount(inCount);
+  const baseTokenOutText = formatTokenCount(outCount);
+  const tokenOutText = creditsText
+    ? (outCount !== null ? `${baseTokenOutText} · ${creditsText}` : creditsText)
+    : baseTokenOutText;
+  const summaryParts = hasAnyTokenCount
+    ? [`${tokenInText} / ${baseTokenOutText}`, contextPercentText, creditsText].filter(
+      (part): part is string => part !== null,
+    )
+    : [];
+
+  return {
+    tokenInText,
+    tokenOutText,
+    contextPercentText,
+    creditsText,
+    summaryText: summaryParts.length > 0 ? summaryParts.join(' · ') : null,
+    isRatioOrCreditsOnly: false,
+  };
 }
 
 export interface SessionExchangePreview {
@@ -124,7 +215,7 @@ export function cssToken(value: unknown): string {
   return String(value ?? 'unknown').toLowerCase().replace(/[^a-z0-9_-]/g, '-');
 }
 
-export const SESSION_STATUS_OPTIONS: readonly string[] = SESSION_STATUS_FILTERS;
+export const SESSION_STATUS_OPTIONS: readonly string[] = SESSION_STATUS_FILTERS.filter(status => status !== 'dormant' && status !== 'closed');
 
 export function sessionStatusText(status: unknown): string {
   const raw = String(status ?? 'unknown');
@@ -142,10 +233,9 @@ export function sessionRuntimeCounts(rows: Iterable<any>): {
   let resident = 0;
   let dormant = 0;
   for (const row of rows) {
-    if (row?.status === 'closed') continue;
-    logical++;
-    if (typeof row?.workerPid === 'number') resident++;
-    if (row?.status === 'dormant') dormant++;
+    if (matchesSessionRuntimeFilter(row, SESSION_SCOPE_OPEN)) logical++;
+    if (matchesSessionRuntimeFilter(row, SESSION_SCOPE_RESIDENT)) resident++;
+    if (matchesSessionRuntimeFilter(row, 'dormant')) dormant++;
   }
   return { logical, resident, dormant };
 }
@@ -174,6 +264,13 @@ export function sessionDirectChatText(s: any): string {
 }
 
 export function sessionLocationText(s: any): string {
+  if (isWecomSource(s)) {
+    const kind = s.chatType === 'single' || s.chatType === 'p2p' ? t('sessions.wecomDirectChat') : t('sessions.wecomGroupChat');
+    const name = String(s.chatDisplayName ?? '').trim();
+    // 服务端给没取到群名的会话填的是「企微私聊」这类占位名，不重复显示。
+    const showName = name && !/^(?:企微|企业微信)?(?:私聊|单聊|群聊)$/.test(name);
+    return `${t('provider.wecom')} · ${kind}${showName ? ` · ${name}` : ''}`;
+  }
   const chatId = String(s?.chatId ?? '').trim();
   if (s?.chatType === 'p2p') return sessionDirectChatText(s);
   const name = chatDisplayTitle(s);
@@ -227,12 +324,29 @@ export function sessionLocationTitle(s: any): string {
   return chatId && !label.includes(chatId) ? `${label} · ${chatId}` : label;
 }
 
-/** 状态筛选里「全部（含已关闭）」的取值；空串表示「未关闭的全部」。 */
-export const SESSION_STATUS_ANY = '__any';
+/** 会话范围与任务状态独立；空串表示当前视图的默认范围。 */
+export const SESSION_SCOPE_ANY = '__any';
+/** 显式范围不随视图变化：看板默认含已关闭，但点击「可继续」后只看未关闭。 */
+export const SESSION_SCOPE_OPEN = '__open';
+export const SESSION_SCOPE_RESIDENT = '__resident';
+
+export function resolveSessionScope(scope: string, keepClosed: boolean): string {
+  return scope || (keepClosed ? SESSION_SCOPE_ANY : SESSION_SCOPE_OPEN);
+}
+
+export function matchesSessionRuntimeFilter(row: Record<string, any>, status: string): boolean {
+  if (status === 'closed') return row?.status === 'closed';
+  if (row?.status === 'closed') return false;
+  if (status === SESSION_SCOPE_OPEN) return true;
+  if (status === SESSION_SCOPE_RESIDENT) return typeof row?.workerPid === 'number';
+  return status === 'dormant' && row?.status === 'dormant';
+}
 
 export interface SessionRowFilters {
   q: string;
-  /** '' = 未关闭的全部；SESSION_STATUS_ANY = 含已关闭；其它 = 精确状态。 */
+  /** '' = 当前视图默认；__any / __open / __resident / dormant / closed = 会话范围。 */
+  scope: string;
+  /** '' = 全部任务状态；其它 = 任务状态（与会话范围取交集）。 */
   status: string;
   /** '' | 'yes'（/adopt 接入）| 'no'（飞书原生） */
   adopt: string;
@@ -243,23 +357,23 @@ export interface SessionRowFilters {
   showUnknownChats: boolean;
 }
 
-/** 会话页的行筛选。keepClosed：看板要把已关闭会话留给「已完成」列，状态为空时也不剔除。 */
+/** 会话范围与任务状态取交集；keepClosed 只决定未显式选择范围时的默认值。 */
 export function filterSessionRows<T extends Record<string, any>>(
   rows: readonly T[],
   filters: SessionRowFilters,
   options: { keepClosed: boolean },
 ): T[] {
   const q = filters.q.trim().toLowerCase();
+  const scope = resolveSessionScope(filters.scope, options.keepClosed);
   return rows.filter(s => {
     if (filters.cli && String(s.cliId ?? 'unknown') !== filters.cli) return false;
     if (!filters.showUnknownChats && isUnknownChatSession(s)) return false;
-    if (filters.status === '') {
-      if (!options.keepClosed && s.status === 'closed') return false;
-    } else if (filters.status !== SESSION_STATUS_ANY && !matchesStatusFilter(s, filters.status)) {
-      return false;
-    }
-    if (filters.adopt && (filters.adopt === 'yes') !== !!s.adopt) return false;
-    if (filters.bot && String(s.larkAppId ?? '') !== filters.bot) return false;
+    if (scope !== SESSION_SCOPE_ANY && !matchesSessionRuntimeFilter(s, scope)) return false;
+    if (filters.status && !matchesStatusFilter(s, filters.status)) return false;
+    if (filters.adopt === 'wecom') { if (!isWecomSource(s)) return false; }
+    else if (filters.adopt === 'lark') { if (isWecomSource(s)) return false; }
+    else if (filters.adopt && (filters.adopt === 'yes') !== !!s.adopt) return false;
+    if (filters.bot && providerBotKey(s) !== filters.bot) return false;
     if (filters.chat && String(s.chatId ?? '') !== filters.chat) return false;
     if (q && !sessionSearchText(s).includes(q)) return false;
     return true;
@@ -269,14 +383,15 @@ export function filterSessionRows<T extends Record<string, any>>(
 /** 用户是否施加了真正收窄结果的筛选维度。「显示未知聊天」是独立显示设置（有自己的
  *  开关、默认开启），不算筛选——把它计入会让全新页面在零操作时就出现「清除筛选」。 */
 export function hasActiveSessionFilters(filters: SessionRowFilters): boolean {
-  return !!(filters.status || filters.bot || filters.chat || filters.cli || filters.adopt);
+  return !!(filters.scope || filters.status || filters.bot || filters.chat || filters.cli || filters.adopt);
 }
 
-/** 清除筛选：只清空五个筛选维度，搜索词与「显示未知聊天」显示设置原样保留
+/** 清除筛选：清空范围、任务状态及其它筛选维度，搜索词与「显示未知聊天」显示设置原样保留
  *  （清除筛选不应反过来隐藏一批会话，也不该改写用户的显示偏好）。 */
 export function clearSessionFilters(filters: SessionRowFilters): SessionRowFilters {
   return {
     q: filters.q,
+    scope: '',
     status: '',
     adopt: '',
     bot: '',
@@ -284,12 +399,6 @@ export function clearSessionFilters(filters: SessionRowFilters): SessionRowFilte
     cli: '',
     showUnknownChats: filters.showUnknownChats,
   };
-}
-
-/** 切到看板时，状态下拉里的「全部（含已关闭）」与默认项等价（看板恒保留已关闭给
- *  「已完成」列），该取值没有对应选项，归一化成默认项，避免芯片停在无选项的悬空值。 */
-export function normalizeStatusFilterForView(status: string, keepClosed: boolean): string {
-  return keepClosed && status === SESSION_STATUS_ANY ? '' : status;
 }
 
 export function sessionSearchText(s: any): string {
@@ -387,7 +496,7 @@ export function historySenderKey(message: any): string {
 }
 
 export function deriveSessionBoardColumn(s: any): BoardColumnId | null {
-  switch (deriveSessionTaskStatus(s).kind) {
+  switch (deriveDisplayTaskStatus(s).kind) {
     case 'closed': return null;
     case 'needs_you': return 'needs-you';
     case 'working': return 'working';
@@ -421,7 +530,22 @@ export function canRestartSession(s: any): boolean {
   // No restart for ANY remote CLI, matching the Feishu card render surface and
   // the server's 409 (remote_restart_unsupported): a riff worker refuses the
   // IPC, and a mojo worker executes it — cancelling the remote session.
-  return s.status !== 'closed' && !s.adopt && !s.pendingRepo && !isRemoteCliId(s.cliId);
+  return sessionSupports(s, 'restart') && s.status !== 'closed' && !s.adopt && !s.pendingRepo && !isRemoteCliId(s.cliId);
+}
+
+/**
+ * 会话详情抽屉底部的主操作组：'resume' 只放「恢复」，'live' 放接管 / 重启 / 关闭等
+ * 运行中操作，'none' 两组都不放。
+ *
+ * 飞书（不带 provider 的 legacy 行）只有 closed 才是「恢复」：dormant 只是 worker 退出后
+ * 的展示状态，底层会话没有关闭，对它发 resume 会被服务端以 not_closed 拒绝，所以它仍然
+ * 走运行中操作。企业微信行按服务端下发的能力：dormant 且声明可恢复时只放「恢复」。
+ */
+export function drawerFootActions(s: any): 'resume' | 'live' | 'none' {
+  const closed = s.status === 'closed';
+  if (!isWecomSource(s)) return closed ? 'resume' : 'live';
+  if ((closed || s.status === 'dormant') && sessionSupports(s, 'resume')) return 'resume';
+  return closed ? 'none' : 'live';
 }
 
 export interface PickerBot { larkAppId: string; botName: string; }

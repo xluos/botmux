@@ -51,10 +51,12 @@ const TIME_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
 const TOGGLE_FIELDS: ReadonlySet<string> = new Set([
   'publicReadOnly',
   'openTerminalInFeishu',
+  'taskProgressInCard',
   'enableLocalCliOpen',
   'modelQueueNotify',
   'autoUpdate',
   'autoRestart',
+  'notifyOnNewVersion',
 ]);
 
 /** Builder opts intentionally exclude sender union identity. */
@@ -373,8 +375,11 @@ export function buildPatchFromAction(
         return { ok: false, error: 'invalid_value' };
       }
       const next = raw === 'true';
-      if (field === 'publicReadOnly' || field === 'openTerminalInFeishu' || field === 'enableLocalCliOpen' || field === 'modelQueueNotify') {
+      if (field === 'publicReadOnly' || field === 'openTerminalInFeishu' || field === 'taskProgressInCard' || field === 'enableLocalCliOpen' || field === 'modelQueueNotify') {
         return { ok: true, value: { [field]: next } };
+      }
+      if (field === 'notifyOnNewVersion') {
+        return { ok: true, value: { maintenance: { notifyOnNewVersion: next } } };
       }
       return { ok: true, value: { maintenance: { [field]: { enabled: next } } } };
     }

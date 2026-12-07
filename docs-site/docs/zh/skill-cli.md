@@ -28,7 +28,7 @@
 | 查群里有哪些机器人和它们的 open_id（给 `--mention` 用） | `botmux bots list` |
 | 做成按钮卡片让人选 | `botmux ask buttons --options "a,b" "<问题>"` |
 | 建 / 改 / 删定时任务 | `botmux schedule ...`，见[定时任务](/schedule) |
-| 看本会话有哪些 Skill、读某个 Skill 全文 | `botmux skill list` / `botmux skill show <名称>` |
+| 看本会话有哪些 Skill（可输出 JSON）、读某个 Skill 全文 | `botmux skill list [--json]` / `botmux skill show <名称>` |
 
 完整清单见 [CLI 命令](/cli-commands)，或在会话里执行 `botmux --help`。大多数子命令都支持 `botmux <子命令> --help`。
 
@@ -63,7 +63,7 @@ EOF
 | 情况 | 说明 |
 |------|------|
 | `codex-app`（Codex App 协议） | 最终回复自动转发。中途推进度、发附件、@ 别的机器人时才用 `botmux send` |
-| `replyDelivery: "transcript"` | botmux 从 CLI 的会话记录里取本轮最后的回答发出去，提示词里也不再提 `botmux send` |
+| `replyDelivery: "transcript"`（自动转发最终回复，按需开启） | botmux 从 CLI 的会话记录里取本轮最后的回答发出去，常驻提示不再要求模型自己 `botmux send`（仅在多 bot 协作提示里保留 `--mention` / `--mention-back`） |
 | `promptInjection: "none"`（零注入） | botmux 不往提示词里加任何东西，也不注入 Skill，最终回答自动发回 |
 
 后两项只对支持读取会话记录的 CLI 有效，配置方法见 [bots.json 配置](/bots-json)。

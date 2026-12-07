@@ -14,8 +14,10 @@ import {
   drainTraexRollout,
   findTraexRolloutSetByPid,
   findTraexRolloutBySessionId,
+  findTraexSessionIdByBotmuxSessionId,
   findTraexThreadByPid,
   readLatestTraexRuntime,
+  readTraexRolloutEvents,
   traexHistoryMatchDelta,
   traexHistorySize,
   traexHistorySidIsOwned,
@@ -649,6 +651,11 @@ describe('drainTraexRollout', () => {
     appendFileSync(path, line(canonicalCompletion(input.payload.item, input.timestamp))
       + line({ ...taskComplete('alerts are clear'), timestamp: '2000-01-01T00:05:00.000Z' }));
     queue.ingest(drainTraexRollout(path, started.newOffset).events);
+    expect(queue.peek()[0]).toMatchObject({
+      provisionalTaskStartedAtMs: undefined,
+      nativeUserProof: { timestampMs: Date.parse(input.timestamp) },
+    });
+    expect(queue.peek()[0]?.nativeUserProof?.uuid).toEqual(expect.any(String));
     expect(queue.drainEmittable()).toEqual([
       expect.objectContaining({ turnId: 'remote-turn', finalText: 'alerts are clear' }),
     ]);
@@ -2429,6 +2436,24 @@ describe('drainTraexRollout', () => {
     ]);
   });
 
+  it.each([
+    { message: 'The model is experiencing high traffic, please try again later (3004)', codex_error_info: 'other' },
+    { error: { message: 'The model is experiencing high traffic, please try again later (3004)' } },
+  ])('classifies native 3004 failures as capacity refusals rather than generic failures', error => {
+    writeFileSync(path, line(user('original task')) + line(taskCompleteWithError(error)));
+    expect(drainTraexRollout(path, 0).events.at(-1)).toMatchObject({
+      terminalStatus: 'failed', terminalErrorCode: 'traex_capacity_exceeded',
+    });
+  });
+
+  it.each([
+    'high traffic', 'Unrelated error (3004)', 'The model is experiencing high traffic (3005)',
+    '401 Unauthorized', '429 Too Many Requests', 'upstream 503',
+  ])('does not turn unrelated native failures into capacity refusals: %s', message => {
+    writeFileSync(path, line(user('original task')) + line(taskCompleteWithError({ message })));
+    expect(drainTraexRollout(path, 0).events.at(-1)?.terminalErrorCode).not.toBe('traex_capacity_exceeded');
+  });
+
   it('maps a task_complete error payload to a failed terminal (path A: endpoint failure)', () => {
     // Real shape from rollout-…01a0098a….jsonl: traecli writes task_complete
     // with last_agent_message=null AND error when the model endpoint fails.
@@ -2481,6 +2506,23 @@ describe('drainTraexRollout', () => {
     expect(drainTraexRollout(path, 0).events.at(-1)).toMatchObject({
       terminalStatus: 'failed', terminalErrorCode: 'traex_usage_limit_exceeded',
     });
+  });
+
+  it('reconstructs the same final on repeated history reads without consuming the live turn', () => {
+    const nativeTurnId = '00000000-0000-7000-8000-000000000010';
+    writeFileSync(path, line(user('check the deployment', undefined, nativeTurnId))
+      + line(agentMessage('deployment matches', 'final_answer')));
+    const active = drainTraexRollout(path, 0);
+    appendFileSync(path, line(taskComplete()));
+
+    const expected = [
+      { kind: 'user', text: 'check the deployment' },
+      { kind: 'assistant_final', text: 'deployment matches' },
+    ];
+    for (const read of [readTraexRolloutEvents(path, 0), readTraexRolloutEvents(path, 0)]) {
+      expect(read).toMatchObject(expected);
+    }
+    expect(drainTraexRollout(path, active.newOffset).events).toMatchObject([expected[1]]);
   });
 
   it('synthesises the bare sentinel when the last commentary ends with BOTMUX_NO_REPLY (path B: deliberate silence)', () => {
@@ -3039,7 +3081,7 @@ describe('TraeX native thread metadata', () => {
    *  TraeX auto-naming), `title` only mirrors the first prompt (0.209) or stays
    *  empty (0.210, which fills `preview` instead of `first_user_message`). */
   function writeModernThreads(dbPath: string, rows: Array<{
-    id: string; name: string | null; title: string; firstUserMessage: string; preview: string;
+    id: string; name: string | null; title: string; firstUserMessage: string; preview: string; createdAt?: number;
   }>): void {
     const db = openDatabaseSyncNow(dbPath)!;
     db.exec([
@@ -3051,10 +3093,10 @@ describe('TraeX native thread metadata', () => {
     ].join('\n'));
     const insert = db.prepare(
       'INSERT INTO threads (id, rollout_path, created_at, updated_at, cwd, title, first_user_message, preview, name) '
-      + 'VALUES (?, ?, 1792249700, 1792249771, ?, ?, ?, ?, ?)',
+      + 'VALUES (?, ?, ?, 1792249771, ?, ?, ?, ?, ?)',
     );
     for (const row of rows) {
-      insert.run(row.id, `/root/.trae/cli/sessions/rollout-${row.id}.jsonl`, '/root/project', row.title, row.firstUserMessage, row.preview, row.name);
+      insert.run(row.id, `/root/.trae/cli/sessions/rollout-${row.id}.jsonl`, row.createdAt ?? 1792249700, '/root/project', row.title, row.firstUserMessage, row.preview, row.name);
     }
     db.close();
   }
@@ -3151,6 +3193,31 @@ describe('TraeX native thread metadata', () => {
     expect(readTraexThreadTitle('external-renamed', dbPath)).toBe('Release checklist');
     expect(readTraexThreadDetails(['botmux-laundered'], dbPath).get('botmux-laundered')?.botmuxOrigin).toBe(true);
     expect(readTraexThreadTitle('botmux-laundered', dbPath)).toBeUndefined();
+  });
+
+  it('falls back to immutable preview when TraeX 0.210 rewrites first_user_message without a session id', () => {
+    const dbPath = join(dir, 'state_5.sqlite');
+    writeModernThreads(dbPath, [
+      { id: 'botmux-laundered', name: 'Totally normal name', title: 'plain follow-up', firstUserMessage: 'plain follow-up', preview: BOTMUX_ENVELOPE },
+    ]);
+
+    expect(findTraexSessionIdByBotmuxSessionId('4f6c2e1a-1111-4222-8333-944455556666', dbPath))
+      .toBe('botmux-laundered');
+  });
+
+  it('keeps newest-first when an older preview and a newer first message share the same botmux id', () => {
+    const dbPath = join(dir, 'state_5.sqlite');
+    writeModernThreads(dbPath, [
+      {
+        id: 'older-preview', createdAt: 100, name: null, title: '', firstUserMessage: '', preview: BOTMUX_ENVELOPE,
+      },
+      {
+        id: 'newer-first-message', createdAt: 200, name: null, title: '', firstUserMessage: BOTMUX_ENVELOPE, preview: 'external opening',
+      },
+    ]);
+
+    expect(findTraexSessionIdByBotmuxSessionId('4f6c2e1a-1111-4222-8333-944455556666', dbPath))
+      .toBe('newer-first-message');
   });
 
   it('marks a botmux v3 goal worker as botmux-origin but keeps a user-run goal session', () => {

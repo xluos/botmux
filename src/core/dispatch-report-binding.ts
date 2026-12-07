@@ -1,12 +1,14 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { lstatSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { readSecureHostFileSync, withSecureHostParentSync } from '../platform/secure-host-file.js';
+import { isCoreOnlyProcess } from './runtime-mode.js';
 
 const DOMAIN = 'botmux.dispatch-report-binding.v1';
 
 export const DISPATCH_REPORT_REGISTER_ROUTE = '/api/report-relay/register';
 export const DISPATCH_REPORT_REGISTER_MAX_BYTES = 64 * 1024;
+export const DISPATCH_REPORT_CONTINUE_ROUTE = '/api/report-relay/continue';
 
 /** Imported workstreams bind reporting authority to one observed source
  * lifetime. These fields must be signed, never taken from the mutable registry
@@ -32,6 +34,8 @@ export interface DispatchReportBindingPayload {
   issuedAt: string;
   /** 单项目直投范围由来源宿主签发，执行端不能改写落点。 */
   reply?: { rootMessageId: string; sourceTurnId: string; reporterLarkAppId: string };
+  /** Owner of the dedicated cross-chat workstream, frozen at seed creation. */
+  taskOwner?: { openId: string; receivingAppId: string; receivingChatId: string; consentMessageId?: string };
   attachment?: DispatchReportAttachment;
 }
 
@@ -53,7 +57,7 @@ export function dispatchReportBindingSecretPath(
   dataDir: string,
   options: { coreOnly?: boolean } = {},
 ): string {
-  const coreOnly = options.coreOnly ?? process.env.BOTMUX_CORE_ONLY === '1';
+  const coreOnly = options.coreOnly ?? isCoreOnlyProcess();
   return coreOnly
     ? join(dataDir, '.dashboard-secret.report-binding')
     : join(dirname(dataDir), '.dashboard-secret.report-binding');
@@ -71,7 +75,7 @@ export function loadOrCreateDispatchReportBindingSecret(
   dataDir: string,
   options: { coreOnly?: boolean } = {},
 ): string {
-  const coreOnly = options.coreOnly ?? process.env.BOTMUX_CORE_ONLY === '1';
+  const coreOnly = options.coreOnly ?? isCoreOnlyProcess();
   const currentPath = dispatchReportBindingSecretPath(dataDir, { coreOnly });
   return withSecureHostParentSync(currentPath, (parent) => parent.withLeafLock(() => {
     const current = parent.readLeaf(256)?.trim();
@@ -118,7 +122,7 @@ export function loadOrCreateDispatchReportBindingSecret(
  * credentials. Returns undefined when absent or unreadable.
  */
 export function readDispatchReportBindingSecret(dataDir: string): string | undefined {
-  const coreOnly = process.env.BOTMUX_CORE_ONLY === '1';
+  const coreOnly = isCoreOnlyProcess();
   try {
     const secret = readSecureHostFileSync(
       dispatchReportBindingSecretPath(dataDir, { coreOnly }),
@@ -176,6 +180,7 @@ function canonicalPayload(input: {
   sourceName?: string;
   issuedAt?: string;
   reply?: DispatchReportBindingPayload['reply'];
+  taskOwner?: DispatchReportBindingPayload['taskOwner'];
   attachment?: DispatchReportAttachment;
 }): DispatchReportBindingPayload {
   const dispatchRoot = input.dispatchRoot.trim();
@@ -198,6 +203,14 @@ function canonicalPayload(input: {
   if (input.reply && (!validDispatchRoot(input.reply.rootMessageId)
     || !validDispatchRoot(input.reply.sourceTurnId) || !/^cli_[A-Za-z0-9_]+$/.test(input.reply.reporterLarkAppId)
     || !targetChatId || input.targetScope !== 'thread')) throw new Error('invalid dispatch reply target');
+  const owner = input.taskOwner;
+  if (owner !== undefined && (!owner || !/^ou_[A-Za-z0-9_-]{1,128}$/.test(owner.openId)
+      || !/^cli_[A-Za-z0-9_-]{1,128}$/.test(owner.receivingAppId)
+      || !/^oc_[A-Za-z0-9_-]{1,128}$/.test(owner.receivingChatId)
+      || (owner.consentMessageId !== undefined && !validDispatchRoot(owner.consentMessageId))
+      || !targetChatId || owner.receivingChatId === targetChatId || input.targetScope !== 'thread')) {
+    throw new Error('invalid dispatch task owner');
+  }
   return {
     domain: DOMAIN,
     dispatchRoot,
@@ -209,6 +222,8 @@ function canonicalPayload(input: {
     issuedAt,
     ...(input.reply ? { reply: { rootMessageId: input.reply.rootMessageId,
       sourceTurnId: input.reply.sourceTurnId, reporterLarkAppId: input.reply.reporterLarkAppId } } : {}),
+    ...(owner ? { taskOwner: { openId: owner.openId, receivingAppId: owner.receivingAppId, receivingChatId: owner.receivingChatId,
+      ...(owner.consentMessageId ? { consentMessageId: owner.consentMessageId } : {}) } } : {}),
     ...(input.attachment !== undefined ? { attachment: canonicalAttachment(input.attachment) } : {}),
   };
 }
@@ -254,6 +269,7 @@ export function verifyDispatchReportBinding(
       sourceName: typeof candidate.sourceName === 'string' ? candidate.sourceName : '',
       issuedAt: typeof candidate.issuedAt === 'string' ? candidate.issuedAt : '',
       ...(candidate.reply !== undefined ? { reply: candidate.reply as DispatchReportBindingPayload['reply'] } : {}),
+      ...(candidate.taskOwner !== undefined ? { taskOwner: candidate.taskOwner as DispatchReportBindingPayload['taskOwner'] } : {}),
       ...(candidate.attachment !== undefined
         ? { attachment: candidate.attachment as DispatchReportAttachment } : {}),
     });
@@ -289,4 +305,163 @@ export function resolveVerifiedDispatchReportTarget(input: {
     return { ok: false, error: 'dispatch_attachment_inactive' };
   }
   return { ok: true, binding };
+}
+
+/** 校验派单根是否持有指向当前调用方的有效回报绑定（含同 app 同群的 chat-scope 会话续接） */
+export function hasVerifiedDispatchReportBindingForCaller(input: {
+  registry: Record<string, unknown>;
+  secret: string;
+  dispatchRoot: string;
+  callerAppId: string;
+  callerSessionId: string;
+  callerChatId?: string;
+  callerScope?: 'thread' | 'chat';
+}): boolean {
+  const resolved = resolveVerifiedDispatchReportTarget({
+    registry: input.registry,
+    dispatchRoot: input.dispatchRoot,
+    secret: input.secret,
+  });
+  if (!resolved.ok) return false;
+  const { binding } = resolved;
+  if (binding.targetLarkAppId !== input.callerAppId) return false;
+  if (binding.targetSessionId === input.callerSessionId) return true;
+  return binding.targetScope === 'chat'
+    && input.callerScope === 'chat'
+    && !!binding.targetChatId
+    && binding.targetChatId === input.callerChatId;
+}
+
+export interface DispatchReportContinuationParty {
+  sessionId: string;
+  larkAppId: string;
+  chatId?: string;
+  scope?: 'thread' | 'chat';
+  status?: string;
+  rootMessageId?: string;
+}
+
+export type DispatchReportContinuationDecision =
+  | { ok: true; binding: DispatchReportBindingPayload; next: SignedDispatchReportBinding | null }
+  | { ok: false; error: 'dispatch_target_unavailable' | 'dispatch_binding_unproven' | 'dispatch_attachment_inactive'
+      | 'continuation_authority_unsupported' | 'continuation_scope_unsupported' | 'continuation_app_mismatch'
+      | 'continuation_chat_mismatch' | 'continuation_thread_unproven' | 'original_session_not_closed'
+      | 'continuation_ambiguous' };
+
+/** Decide whether a thread-scoped binding whose signed source session closed may be
+ * re-issued to the caller. Pure: returns the re-signed binding, writes nothing.
+ *
+ * The signed payload carries app, chat and scope but not the thread root, so the
+ * thread is proven through the daemon's own session rows: the original session's
+ * root must be the caller's root, the original must be closed, and no other live
+ * session may share that thread. Bindings with their own authority model
+ * (attachment, taskOwner, reply) and chat-scope bindings keep their existing paths. */
+export function resolveDispatchReportContinuation(input: {
+  registry: Record<string, unknown>;
+  secret: string;
+  dispatchRoot: string;
+  caller: DispatchReportContinuationParty;
+  sessions: readonly DispatchReportContinuationParty[];
+}): DispatchReportContinuationDecision {
+  const resolved = resolveVerifiedDispatchReportTarget({
+    registry: input.registry,
+    dispatchRoot: input.dispatchRoot,
+    secret: input.secret,
+  });
+  if (!resolved.ok) return resolved;
+  const { binding } = resolved;
+  if (binding.attachment || binding.taskOwner || binding.reply) {
+    return { ok: false, error: 'continuation_authority_unsupported' };
+  }
+  if (binding.targetScope !== 'thread' || input.caller.scope !== 'thread') {
+    return { ok: false, error: 'continuation_scope_unsupported' };
+  }
+  if (binding.targetLarkAppId !== input.caller.larkAppId) {
+    return { ok: false, error: 'continuation_app_mismatch' };
+  }
+  if (binding.targetSessionId === input.caller.sessionId) return { ok: true, binding, next: null };
+  if (!binding.targetChatId || binding.targetChatId !== input.caller.chatId) {
+    return { ok: false, error: 'continuation_chat_mismatch' };
+  }
+  const original = input.sessions.find(session => session.sessionId === binding.targetSessionId
+    && session.larkAppId === binding.targetLarkAppId);
+  if (original && original.status !== 'closed') return { ok: false, error: 'original_session_not_closed' };
+  const threadRoot = original?.rootMessageId;
+  if (!threadRoot || !validDispatchRoot(threadRoot) || threadRoot !== input.caller.rootMessageId) {
+    return { ok: false, error: 'continuation_thread_unproven' };
+  }
+  const rivals = input.sessions.filter(session => session.sessionId !== binding.targetSessionId
+    && session.sessionId !== input.caller.sessionId
+    && session.larkAppId === binding.targetLarkAppId
+    && session.chatId === binding.targetChatId
+    // Legacy persisted thread rows omit scope and the restore path treats them
+    // as 'thread'; a missing scope must count as a thread rival, not be ignored.
+    && (session.scope ?? 'thread') === 'thread'
+    && session.rootMessageId === threadRoot
+    && session.status !== 'closed' && session.status !== 'dormant' && session.status !== undefined);
+  if (rivals.length > 0) return { ok: false, error: 'continuation_ambiguous' };
+  const { domain: _domain, ...payload } = binding;
+  return { ok: true, binding, next: createDispatchReportBinding(input.secret,
+    { ...payload, targetSessionId: input.caller.sessionId }) };
+}
+
+/**
+ * 派发交回落点：`dispatchRoot` 的回报绑定属于**同 app 的另一会话**时，调用方不能代派
+ * （代派会把结果写进别人的报告链）。此处只做归属判断，不改写绑定；实际注入由 daemon
+ * 按同一绑定复核后投给持有绑定的会话。
+ */
+export function resolveDispatchHandoffTarget(input: {
+  registry: Record<string, unknown>;
+  secret: string;
+  dispatchRoot: string;
+  callerAppId: string;
+  callerSessionId: string;
+}):
+  | { ok: true; target: { sessionId: string; larkAppId: string; chatId?: string; scope?: 'thread' | 'chat' } }
+  | { ok: false; error: 'dispatch_handoff_unavailable' } {
+  const resolved = resolveVerifiedDispatchReportTarget({
+    registry: input.registry,
+    dispatchRoot: input.dispatchRoot,
+    secret: input.secret,
+  });
+  if (!resolved.ok) return { ok: false, error: 'dispatch_handoff_unavailable' };
+  const { binding } = resolved;
+  if (binding.targetLarkAppId !== input.callerAppId) return { ok: false, error: 'dispatch_handoff_unavailable' };
+  if (binding.targetSessionId === input.callerSessionId) return { ok: false, error: 'dispatch_handoff_unavailable' };
+  return {
+    ok: true,
+    target: {
+      sessionId: binding.targetSessionId,
+      larkAppId: binding.targetLarkAppId,
+      ...(binding.targetChatId ? { chatId: binding.targetChatId } : {}),
+      ...(binding.targetScope ? { scope: binding.targetScope } : {}),
+    },
+  };
+}
+
+/**
+ * Whether `dispatchRoot` is a registered dispatch in `<dataDir>/orchestrate-dispatch.json`.
+ *
+ * - `registered`: a binding signed with the fleet secret exists.
+ * - `unregistered`: the registry was read and has no entry for this root, or
+ *   only an unverifiable one (a forged/foreign entry does not make it a dispatch).
+ * - `unknown`: the registry exists but could not be read or parsed. Callers
+ *   deciding whether to keep a report protocol treat this like `registered`
+ *   so a real dispatch never loses its instructions.
+ */
+export function dispatchRootRegistration(input: {
+  dataDir: string;
+  dispatchRoot: string;
+  secret: string;
+}): 'registered' | 'unregistered' | 'unknown' {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(join(input.dataDir, 'orchestrate-dispatch.json'), 'utf8'));
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'unregistered' : 'unknown';
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 'unknown';
+  return resolveVerifiedDispatchReportTarget({
+    registry: parsed as Record<string, unknown>, dispatchRoot: input.dispatchRoot, secret: input.secret,
+  }).ok ? 'registered' : 'unregistered';
 }

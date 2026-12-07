@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../src/services/sqlite-compat.js';
@@ -66,9 +66,25 @@ describe('Antigravity native runtime model', () => {
   it('reports an initial model and DB-only changes even before a transcript exists', async () => {
     const db = database('native-a', 'model-first'); const onRuntime = vi.fn(); const onEntries = vi.fn();
     startAntigravityCot('native-a', onEntries, { brainDir, onRuntime, pollIntervalMs: 10 });
-    expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-first' }); expect(onEntries).not.toHaveBeenCalled();
+    expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-first' }, { seeded: true }); expect(onEntries).not.toHaveBeenCalled();
     insert(db, 2, 'model-next'); await vi.advanceTimersByTimeAsync(20);
     expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-next' }); expect(onEntries).not.toHaveBeenCalled();
+  });
+
+  it('keeps the historical model seeded when a DB-only write adds no metadata row', async () => {
+    const db = database('native-a', 'model-first');
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;');
+    const onRuntime = vi.fn();
+    startAntigravityCot('native-a', () => {}, { brainDir, onRuntime, pollIntervalMs: 10 });
+    expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-first' }, { seeded: true });
+
+    db.exec('PRAGMA user_version=1');
+    await vi.advanceTimersByTimeAsync(20);
+    expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-first' }, { seeded: true });
+
+    insert(db, 2, 'model-next');
+    await vi.advanceTimersByTimeAsync(20);
+    expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-next' });
   });
 
   it('does not reopen SQLite for an unchanged model, but sees WAL-only commits', async () => {
@@ -85,8 +101,14 @@ describe('Antigravity native runtime model', () => {
   it('retries a transient failed read without requiring another file change', async () => {
     const db = database('native-a', 'model-first'); const opened = vi.spyOn(sqliteCompat, 'openDatabaseSyncNow'); const onRuntime = vi.fn();
     startAntigravityCot('native-a', () => {}, { brainDir, onRuntime, pollIntervalMs: 10 });
-    insert(db, 2, 'model-next'); opened.mockReturnValueOnce(null);
-    await vi.advanceTimersByTimeAsync(10); expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-first' });
+    // Fake timers do not advance the real filesystem signature.
+    const databasePath = join(conversationsDir, 'native-a.db');
+    const mtimeAnchor = statSync(databasePath).mtimeMs;
+    insert(db, 2, 'model-next');
+    const atimeAfterInsert = statSync(databasePath).atimeMs;
+    utimesSync(databasePath, atimeAfterInsert / 1_000, (mtimeAnchor + 1_000) / 1_000);
+    opened.mockReturnValueOnce(null);
+    await vi.advanceTimersByTimeAsync(10); expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-first' }, { seeded: true });
     await vi.advanceTimersByTimeAsync(10); expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-next' });
   });
 

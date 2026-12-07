@@ -355,6 +355,13 @@ describe('command palette sources', () => {
       .toBe('#/settings?section=settings-maintenance&field=settings.httpProxy');
   });
 
+  it('indexes the built-in Codex update source field and its settings deep link', () => {
+    const item = buildSettingItems().find(it =>
+      it.key === 'setting:settings-maintenance:settings.builtinCodexUpdateSource');
+    expect(item?.primary.href)
+      .toBe('#/settings?section=settings-maintenance&field=settings.builtinCodexUpdateSource');
+  });
+
   // 源码结构护栏(K4)：搜索索引的区块 id 要落到 settings-page.tsx 里 SettingsBlock 的 DOM id 上，
   // 深链才滚得过去；区块 JSX 是页面组件内部结构、import 不出来，只能读文本比对。
   it('every indexed settings section is a real block id on the settings page', () => {
@@ -521,7 +528,7 @@ describe('CommandPalette interaction', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(CLOSED_HISTORY_SEARCH_DEBOUNCE_MS - 50); });
       expect(fetchMock.mock.calls.filter(([url]) => String(url).startsWith('/api/sessions'))).toEqual([]);
       await act(async () => { await vi.advanceTimersByTimeAsync(50); });
-      expect(fetchMock.mock.calls.filter(([url]) => String(url).startsWith('/api/sessions'))).toEqual([['/api/sessions?view=closed&q=ledger']]);
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).startsWith('/api/sessions'))).toEqual([['/api/sessions?view=closed&q=ledger'], ['/api/sessions?view=content&q=ledger']]);
       expect(titles()).toContain('Archived ledger migration');
     } finally {
       vi.useRealTimers();

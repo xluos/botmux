@@ -117,7 +117,10 @@ export interface RestartLaunchSettings extends TraexAutoModelSettings {
   traexAutoModel?: TraexAutoModelConfig;
   model?: string;
   larkToolBinding?: boolean;
+  triggerUserAuth?: import('../services/trigger-user-auth.js').TriggerUserAuthConfig;
   codexRpcInput?: boolean;
+  /** One explicit native-thread model application; ordinary resumes omit it. */
+  codexModelPinApply?: import('../services/codex-model-selection.js').CodexModelPinApply | null;
   /** Read by spawnCli when the replacement is built (shell wrapper). */
   launchShell?: string;
   /** Raw list as stored on the config; only `hasStartupCommands` is compared. */
@@ -135,7 +138,9 @@ export function restartLaunchSettings(cfg: RestartLaunchSettings | null | undefi
     modelBackendVariant: cfg?.modelBackendVariant,
     model: cfg?.model,
     larkToolBinding: cfg?.larkToolBinding,
+    triggerUserAuth: cfg?.triggerUserAuth,
     codexRpcInput: cfg?.codexRpcInput,
+    codexModelPinApply: cfg?.codexModelPinApply,
     launchShell: cfg?.launchShell,
     ...(cfg?.startupCommands?.length ? { startupCommands: cfg.startupCommands } : {}),
   };
@@ -148,6 +153,16 @@ export function sameRestartEnv(a: Record<string, string> | undefined, b: Record<
   const other = Object.keys(b).sort();
   return keys.length === other.length
     && keys.every((key, index) => key === other[index] && a[key] === b[key]);
+}
+
+/** Pin generations are one-shot launch intent, not another model preference. */
+function sameCodexModelPinApply(
+  a: RestartLaunchSettings['codexModelPinApply'],
+  b: RestartLaunchSettings['codexModelPinApply'],
+): boolean {
+  if (!a || !b) return !a && !b;
+  return a.model === b.model && a.setAt === b.setAt
+    && (a.reasoningEffort ?? null) === (b.reasoningEffort ?? null);
 }
 
 /** Value equality of restart launch settings. */
@@ -163,7 +178,9 @@ export function sameRestartLaunchSettings(a: RestartLaunchSettings, b: RestartLa
     && a.modelBackendVariant === b.modelBackendVariant
     && (a.model ?? undefined) === (b.model ?? undefined)
     && (a.larkToolBinding ?? undefined) === (b.larkToolBinding ?? undefined)
+    && JSON.stringify(a.triggerUserAuth) === JSON.stringify(b.triggerUserAuth)
     && a.codexRpcInput === b.codexRpcInput
+    && sameCodexModelPinApply(a.codexModelPinApply, b.codexModelPinApply)
     && (a.launchShell || undefined) === (b.launchShell || undefined)
     && !!a.startupCommands?.length === !!b.startupCommands?.length;
 }

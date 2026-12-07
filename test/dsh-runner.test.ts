@@ -6,12 +6,13 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { mkdtempSync, readFileSync, existsSync, writeFileSync, mkdirSync, realpathSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readlinkSync, existsSync, writeFileSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJsonLines } from './helpers/read-json-lines.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
+import { captureDshProcessIdentity } from '../src/services/dsh-process-attestation.js';
 
 const RUNNER_PATH = resolve('src/dsh-runner.ts');
 const FAKE_SERVER = resolve('test/fixtures/fake-dsh-server.mjs');
@@ -152,9 +153,202 @@ describe('dsh-runner', () => {
     liveChildren.clear();
   });
 
+  it('restores the exact native session in another process without replaying old output', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-resume-'));
+    const env = { FAKE_DSH_STORE: join(home, 'native-store') };
+    const first = spawnRunner('happy', [], env, home);
+    await waitFor(() => first.stdout.includes('›'));
+    first.child.stdin.write(makeFrame('MEMORY_TOPIC_A'));
+    await waitFor(() => parseMarkers(first.stdout).some(m => m.kind === 'final'));
+    const nativeId = parseMarkers(first.stdout).find(m => m.kind === 'thread')!.payload.threadId;
+    first.child.stdin.end();
+    await waitFor(() => first.child.exitCode !== null);
+
+    h = spawnRunner('happy', ['--resume', '--resume-session-id', nativeId], env, home);
+    await waitFor(() => h!.stdout.includes('›'));
+    expect(parseMarkers(h.stdout).filter(m => m.kind === 'final')).toEqual([]);
+    h.child.stdin.write(makeFrame('recall'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'));
+    expect(parseMarkers(h.stdout).find(m => m.kind === 'final')!.payload.content).toContain('MEMORY_TOPIC_A');
+    expect(readPrompts(h).at(-1).prompt).toEqual({ sessionId: nativeId, contentBlocks: [{ type: 'text', text: 'recall' }] });
+    expect(h.stdout).not.toContain('STALE RESUME OUTPUT');
+  });
+
+  it.each([false, true])('recovers native creation before the prompt ACK only in the same store (store changed: %s)', async storeChanged => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-partial-'));
+    const env = { FAKE_DSH_STORE: join(home, 'native-store') };
+    const first = spawnRunner('durable-before-ack', [], env, home);
+    await waitFor(() => first.stdout.includes('›'));
+    first.child.stdin.write(makeFrame('DURABLE_BEFORE_ACK'));
+    await waitFor(() => existsSync(join(env.FAKE_DSH_STORE, 'session-test-session.json')));
+    expect(parseMarkers(first.stdout).some(m => m.kind === 'thread')).toBe(false);
+    first.child.kill('SIGTERM');
+    await waitFor(() => first.child.exitCode !== null);
+    const startOfRetry = readLog(first).length;
+    h = spawnRunner('happy', ['--resume'], storeChanged ? { FAKE_DSH_STORE: join(home, 'different-store') } : env, home);
+    if (storeChanged) {
+      h.child.stdin.write(makeFrame('must not create another conversation'));
+      await waitFor(() => h!.child.exitCode !== null);
+      expect(h.child.exitCode).toBe(1);
+      expect(h.stderr).toContain('Cannot resume exact DSH session');
+      expect(readLog(h).slice(startOfRetry).filter(row => row.prompt)).toEqual([]);
+      expect(existsSync(join(env.FAKE_DSH_STORE, 'session-test-session.json'))).toBe(true);
+      return;
+    }
+    await waitFor(() => h!.stdout.includes('›'));
+    h.child.stdin.write(makeFrame('recall'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'));
+    expect(parseMarkers(h.stdout).find(m => m.kind === 'final')!.payload.content).toContain('DURABLE_BEFORE_ACK');
+  });
+
+  it.each(['missing history', 'session is locked', 'method not found', 'corrupt transcript'])(
+    'fails closed on resume error: %s', async reason => {
+      h = spawnRunner('happy', ['--resume', '--resume-session-id', 'session-original'], { FAKE_DSH_RESUME_ERROR: reason });
+      h.child.stdin.write(makeFrame('must never reach the model'));
+      await waitFor(() => h!.child.exitCode !== null);
+      expect(h.child.exitCode).toBe(1);
+      expect(readPrompts(h)).toEqual([]);
+      expect(h.stderr).toContain(reason);
+      expect(h.stdout).not.toContain('›');
+      expect(readLog(h).find(r => r.resume)?.resume.sessionId).toBe('session-original');
+    },
+  );
+
+  it('cancels a pending restore before admitting queued input', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-cancel-'));
+    const store = join(home, 'native-store');
+    mkdirSync(store);
+    writeFileSync(join(store, 'session-test-session.json'), JSON.stringify({ memory: 'keep' }));
+    h = spawnRunner('happy', ['--resume'], {
+      FAKE_DSH_STORE: store, FAKE_DSH_RESUME_DELAY_MS: '300', FAKE_DSH_SHUTDOWN_DELAY_MS: '800',
+    }, home);
+    h.child.stdin.write(makeFrame('do not execute'));
+    await waitFor(() => readLog(h!).some(r => r.resume));
+    h.child.kill('SIGTERM');
+    await waitFor(() => h!.child.exitCode !== null);
+    expect(readPrompts(h)).toEqual([]);
+    expect(h.stdout).not.toContain('›');
+    expect(JSON.parse(readFileSync(join(store, 'session-test-session.json'), 'utf8')).memory).toBe('keep');
+  });
+
+  it('isolates concurrent Topic sessions in the same native home and cwd', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-isolation-'));
+    const env = { FAKE_DSH_STORE: join(home, 'native-store') };
+    const a = spawnRunner('happy', ['--session-id', 'topic-a'], env, home);
+    const b = spawnRunner('happy', ['--session-id', 'topic-b'], env, home);
+    await waitFor(() => a.stdout.includes('›') && b.stdout.includes('›'));
+    a.child.stdin.write(makeFrame('ONLY_A'));
+    b.child.stdin.write(makeFrame('ONLY_B'));
+    await waitFor(() => [a, b].every(r => parseMarkers(r.stdout).some(m => m.kind === 'final')));
+    const ids = [a, b].map(r => parseMarkers(r.stdout).find(m => m.kind === 'thread')!.payload.threadId);
+    expect(new Set(ids).size).toBe(2);
+    for (const r of [a, b]) r.child.stdin.end();
+    await waitFor(() => [a, b].every(r => r.child.exitCode !== null));
+    const ar = spawnRunner('happy', ['--session-id', 'topic-a', '--resume'], env, home);
+    const br = spawnRunner('happy', ['--session-id', 'topic-b', '--resume'], env, home);
+    await waitFor(() => ar.stdout.includes('›') && br.stdout.includes('›'));
+    for (const r of [ar, br]) r.child.stdin.write(makeFrame('recall'));
+    await waitFor(() => [ar, br].every(r => parseMarkers(r.stdout).some(m => m.kind === 'final')));
+    const text = (r: Harness) => parseMarkers(r.stdout).find(m => m.kind === 'final')!.payload.content;
+    expect(text(ar)).toContain('ONLY_A'); expect(text(ar)).not.toContain('ONLY_B');
+    expect(text(br)).toContain('ONLY_B'); expect(text(br)).not.toContain('ONLY_A');
+  });
+
+  it('does not deliver a final reply or readiness when a turn settles during shutdown', async () => {
+    h = spawnRunner('hang', [], { FAKE_DSH_SHUTDOWN_COMPLETES_TURN: '1', FAKE_DSH_SHUTDOWN_DELAY_MS: '200' });
+    await waitFor(() => h!.stdout.includes('›'));
+    h.child.stdin.write(makeFrame('pending turn'));
+    await waitFor(() => readPrompts(h!).length === 1);
+    h.child.kill('SIGTERM');
+    await waitFor(() => h!.child.exitCode !== null);
+    expect(parseMarkers(h.stdout).filter(m => m.kind === 'final')).toEqual([]);
+    expect(h.stdout.match(/›/g)).toHaveLength(1);
+  });
+
+  it.each([false, true])('applies the selected workspace before readiness, or fails closed (set failure=%s)', async fail => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-cwd-'));
+    const oldCwd = join(home, 'previous-workspace');
+    const store = join(home, 'native-store');
+    mkdirSync(oldCwd); mkdirSync(store);
+    const native = join(store, 'session-test-session.json');
+    writeFileSync(native, JSON.stringify({ memory: 'keep history', cwd: oldCwd }));
+    h = spawnRunner('happy', ['--resume'], { FAKE_DSH_STORE: store, ...(fail ? { FAKE_DSH_CWD_ERROR: 'permission denied' } : {}) }, home);
+    h.child.stdin.write(makeFrame('run in selected workspace'));
+    if (fail) {
+      await waitFor(() => h!.child.exitCode !== null);
+      expect(h.child.exitCode).toBe(1);
+      expect(readPrompts(h)).toEqual([]);
+      expect(h.stdout).not.toContain('›');
+      expect(JSON.parse(readFileSync(native, 'utf8')).cwd).toBe(oldCwd);
+    } else {
+      await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'));
+      expect(JSON.parse(readFileSync(native, 'utf8'))).toEqual({ memory: 'keep history', cwd: home });
+      const entries = readLog(h);
+      expect(entries.findIndex(r => r.setCwd)).toBeLessThan(entries.findIndex(r => r.prompt));
+    }
+  });
+
+  it('syncs the selected workspace when the native stored cwd was deleted', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-cwd-deleted-'));
+    const oldCwd = join(home, 'removed-workspace');
+    const store = join(home, 'native-store');
+    mkdirSync(oldCwd, { recursive: true });
+    mkdirSync(store, { recursive: true });
+    const native = join(store, 'session-test-session.json');
+    writeFileSync(native, JSON.stringify({ memory: 'keep history', cwd: oldCwd }));
+    // The previous workspace (e.g. a removed worktree) is gone before restart.
+    rmSync(oldCwd, { recursive: true, force: true });
+    h = spawnRunner('happy', ['--resume'], { FAKE_DSH_STORE: store }, home);
+    h.child.stdin.write(makeFrame('recall history'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'));
+    expect(JSON.parse(readFileSync(native, 'utf8'))).toEqual({ memory: 'keep history', cwd: home });
+    const entries = readLog(h);
+    expect(entries.findIndex(r => r.setCwd)).toBeLessThan(entries.findIndex(r => r.prompt));
+    expect(parseMarkers(h.stdout).find(m => m.kind === 'final')!.payload.content).toContain('keep history');
+  });
+
+  it('fails closed when the post-set working directory still cannot be verified', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-cwd-bad-result-'));
+    const oldCwd = join(home, 'previous-workspace');
+    const store = join(home, 'native-store');
+    mkdirSync(oldCwd, { recursive: true });
+    mkdirSync(store, { recursive: true });
+    const native = join(store, 'session-test-session.json');
+    writeFileSync(native, JSON.stringify({ memory: 'keep history', cwd: oldCwd }));
+    h = spawnRunner('happy', ['--resume'], { FAKE_DSH_STORE: store, FAKE_DSH_CWD_BAD_RESULT: '1' }, home);
+    h.child.stdin.write(makeFrame('must never reach the model'));
+    await waitFor(() => h!.child.exitCode !== null);
+    expect(h.child.exitCode).toBe(1);
+    expect(readPrompts(h)).toEqual([]);
+    expect(h.stdout).not.toContain('›');
+  });
+
+  it('uses an official bundled SDK profile without installing legacy plugins or rewriting files', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-bundled-'));
+    const profile = join(home, '.dsh', 'profiles', 'sdk');
+    mkdirSync(profile, { recursive: true });
+    const pkg = JSON.stringify({ dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-sdk-app'] } } });
+    writeFileSync(join(profile, 'package.json'), pkg);
+    h = spawnRunner('happy', ['--dsh-profile', 'sdk'], {}, home);
+    await waitFor(() => h!.stdout.includes('›'));
+    expect(readLog(h).filter(r => r.plugin)).toEqual([]);
+    expect(readFileSync(join(profile, 'package.json'), 'utf8')).toBe(pkg);
+    expect(existsSync(join(profile, 'cordis.patch.yml'))).toBe(false);
+  });
+
   it('boots, runs a turn, and delivers the final text with usage', async () => {
     h = spawnRunner('happy');
     await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
+
+    expect(parseMarkers(h.stdout).find(m => m.kind === 'process_ready')?.payload).toEqual({});
+    if (process.platform === 'linux') {
+      const pid = h.child.pid!;
+      const runnerArgs = readFileSync(`/proc/${pid}/cmdline`, 'utf8').slice(0, -1).split('\0').slice(1);
+      const proof = captureDshProcessIdentity(pid, readlinkSync(`/proc/${pid}/exe`), runnerArgs);
+      expect(proof).toMatchObject({ runnerPid: pid });
+      expect(proof?.enginePid).not.toBe(pid);
+      expect(readFileSync(`/proc/${proof!.enginePid}/cmdline`, 'utf8')).toContain(FAKE_SERVER);
+    }
 
     h.child.stdin.write(makeFrame('你好'));
     await waitFor(() => parseMarkers(h.stdout).some(m => m.kind === 'final'), { label: 'final marker' });
@@ -177,6 +371,27 @@ describe('dsh-runner', () => {
     expect(existsSync(join(h.home, '.dsh', 'profiles', 'botmux'))).toBe(true);
     // The legacy ~/.botmux/dsh path must not be created anymore.
     expect(existsSync(join(h.home, '.botmux', 'dsh'))).toBe(false);
+  });
+
+  it.skipIf(process.platform !== 'linux')('keeps the SDK usable without engine attestation when proof setup is unavailable', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-no-proof-'));
+    const blocker = join(home, 'not-a-directory');
+    writeFileSync(blocker, 'x');
+    // tsx also writes a cache under TMPDIR; disable only the loader cache so
+    // the real runner can reach the deliberately unavailable proof setup.
+    h = spawnRunner('happy', [], { TMPDIR: blocker, TSX_DISABLE_CACHE: '1' }, home);
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready without proof' }).catch(error => {
+      throw new Error(`${error}\nstdout:\n${h!.stdout}\nstderr:\n${h!.stderr}`);
+    });
+
+    const pid = h.child.pid!;
+    const runnerArgs = readFileSync(`/proc/${pid}/cmdline`, 'utf8').slice(0, -1).split('\0').slice(1);
+    expect(captureDshProcessIdentity(pid, readlinkSync(`/proc/${pid}/exe`), runnerArgs)).toBeUndefined();
+
+    h.child.stdin.write(makeFrame('无证明也要完成这一轮'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'), { label: 'final without proof' });
+    expect(parseMarkers(h.stdout).find(m => m.kind === 'final')?.payload.content).toContain('你好，我是 dsh。');
+    expect(h.child.exitCode).toBeNull();
   });
 
   it('emits ordered CoT entries for reasoning without duplicating the final reply', async () => {

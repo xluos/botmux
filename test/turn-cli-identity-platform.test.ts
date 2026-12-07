@@ -16,6 +16,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 vi.mock('../src/utils/user-token.js', () => ({
+  // im/lark/client.ts imports this (attachment download); bun rejects a mock
+  // missing an imported export at link time.
+  resolveUserTokenWithScopes: vi.fn(async () => null),
   resolveUserToken: vi.fn(async () => null),
   lookupAuthorizedUserName: vi.fn(() => undefined),
   // cli-identity.ts imports this. vitest tolerates a missing mock export; bun
@@ -29,6 +32,11 @@ vi.mock('../src/services/bytedcli-auth.js', () => ({
   renewBytedcliJwts: vi.fn(async () => null),
   mintBytedcliJwts: vi.fn(async (openId: string) => bytedcliJwts.get(openId) ?? null),
   beginBytedcliLogin: (openId: string) => beginBytedcliLogin(openId),
+  bytedcliHomeFor: (openId: string) => join(tmpdir(), 'mock-bytedcli-home', openId),
+  bytedcliLoginFingerprint: () => undefined,
+  bytedcliAccountBindingFingerprint: () => undefined,
+  parseEnvelope: () => null,
+  serializedCredentialWork: async (_openId: string, run: () => Promise<unknown>) => run(),
 }));
 const larkHomes = new Map<string, string>();
 const resolveLarkCliHomeForTurn = vi.fn(async (openId: string) => larkHomes.get(openId) ?? null);
@@ -122,6 +130,37 @@ describe('credentialSource = local', () => {
     expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('user');
     expect(grantCalls).toHaveLength(0);
     expect(read('lark-cli')).toContain("BOTMUX_IDENTITY_MODE='user-home'");
+  });
+});
+
+describe('credentialSource by capability on a bound host', () => {
+  it('uses local Lark and platform ByteCloud in the same turn', async () => {
+    larkHomes.set(ALICE, '/homes/alice');
+    bytedcliJwts.set(ALICE, { cloudJwt: 'local-cloud' });
+    grantResponse = granted('bytedcli');
+    const out = await publish(botConfig({
+      enabled: true, capabilities: ['lark-user', 'bytecloud'],
+      credentialSource: { 'lark-user': 'local', bytecloud: 'platform' },
+    }), ALICE);
+    expect(out).toEqual([{ tool: 'lark-cli', state: 'user' }, { tool: 'bytedcli', state: 'user' }]);
+    expect(grantCalls.map(req => req.tool)).toEqual(['bytedcli']);
+    expect(read('lark-cli')).toContain("BOTMUX_IDENTITY_MODE='user-home'");
+    expect(read('bytedcli')).toContain("BYTEDCLI_USER_CLOUD_JWT='cloud-jwt'");
+  });
+
+  it('uses local ByteCloud and refuses a missing platform Lark grant even with a local login', async () => {
+    larkHomes.set(ALICE, '/homes/alice');
+    bytedcliJwts.set(ALICE, { cloudJwt: 'local-cloud' });
+    const out = await publish(botConfig({
+      enabled: true, capabilities: ['lark-user', 'bytecloud'],
+      credentialSource: { default: 'platform', bytecloud: 'local' },
+    }), ALICE);
+    expect(out).toEqual([{ tool: 'lark-cli', state: 'needs-authorization' }, { tool: 'bytedcli', state: 'user' }]);
+    expect(grantCalls.map(req => req.tool)).toEqual(['lark-cli']);
+    expect(resolveLarkCliHomeForTurn).not.toHaveBeenCalled();
+    expect(beginLarkCliLogin).not.toHaveBeenCalled();
+    expect(read('lark-cli')).toContain('[reason=platform_not_authorized]');
+    expect(read('bytedcli')).toContain("BYTEDCLI_USER_CLOUD_JWT='local-cloud'");
   });
 });
 
@@ -498,5 +537,25 @@ describe('union_id lookup sharing', () => {
     const out = await publish(config, ALICE, 'om_fresh');
     expect(fresh).toEqual([ALICE]);
     expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('unavailable');
+  });
+});
+
+
+describe('machine authorization revocation during publication', () => {
+  it.each(['proven', undefined] as const)('does not publish an in-flight credential after its person epoch changes (%s)', async storageModel => {
+    const { recordPerson } = await import('../src/services/person-directory.js');
+    const { bumpCliAuthEpoch } = await import('../src/services/cli-auth-epoch.js');
+    const { recallProvenIdentityContent } = await import('../src/core/cli-identity.js');
+    const sender = 'ou_machine_revoke_overlap', union = 'on_machine_revoke_overlap';
+    unionIds.set(sender, union);
+    recordPerson(APP, sender, union);
+    grantResponse = async () => { bumpCliAuthEpoch(union); return granted('bytedcli'); };
+    const outcomes = await publishTurnCliIdentity({
+      botConfig: botConfig({ enabled: true, tools: ['bytedcli'], credentialSource: 'platform' }),
+      sessionDataDir: dir, sessionId: SESSION, senderOpenId: sender, turnId: 'revoke-overlap', storageModel,
+    });
+    expect(outcomes.every(outcome => outcome.state === 'off')).toBe(true);
+    expect(recallProvenIdentityContent(dir, SESSION, 'revoke-overlap', 'bytedcli')).toBeUndefined();
+    expect(existsSync(sessionIdentityPath(dir, SESSION, 'bytedcli'))).toBe(false);
   });
 });

@@ -68,6 +68,37 @@ beforeEach(() => {
 });
 
 describe('freezeSessionSandboxDecision', () => {
+  it.each(['claude-code', 'codex'])('deeply freezes protected tool maps and does not replace them on restore (%s)', cliId => {
+    const ds = makeSession(); ds.session.cliId = cliId;
+    const cfg = botCfg({ sandbox: true, protectedResults: true,
+      protectedResultTools: { 'data-plugin': ['query', 'export'] } });
+    freezeSessionSandboxDecision(ds, cfg);
+    const expected = { 'data-plugin': ['query', 'export'] };
+    expect(mocks.updateSession).toHaveBeenCalledWith(expect.objectContaining({ protectedResultTools: expected }));
+    cfg.protectedResultTools!['data-plugin'].push('unapproved_live_tool');
+    cfg.protectedResultTools!['new-plugin'] = ['new_tool'];
+    expect(ds.session.protectedResultTools).toEqual(expected);
+    freezeSessionSandboxDecision(ds, cfg, { resume: true });
+    expect(ds.session.protectedResultTools).toEqual(expected);
+    expect(mocks.updateSession).toHaveBeenCalledTimes(1);
+    ds.session.protectedResultTools!['data-plugin'].push('session_only');
+    expect(cfg.protectedResultTools!['data-plugin']).not.toContain('session_only');
+  });
+  it.each(['claude-code', 'codex'])('freezes protected result isolation before live configuration changes (%s)', cliId => {
+    const ds = makeSession();
+    ds.session.cliId = cliId;
+    const cfg = botCfg({ sandbox: true, protectedResults: true });
+    freezeSessionSandboxDecision(ds, cfg);
+    expect(ds.session.protectedResults).toBe(true);
+    expect(ds.session.sandboxWithholdBotSecret).toBeUndefined();
+    cfg.protectedResults = false;
+    cfg.sandbox = false;
+    freezeSessionSandboxDecision(ds, cfg);
+    expect(ds.session.protectedResults).toBe(true);
+    expect(ds.session.sandboxWithholdBotSecret).toBeUndefined();
+    expect(ds.session.sandbox).toBe(true);
+  });
+
   it('records the live bot config on the session at freeze time and persists it', () => {
     const ds = makeSession();
     freezeSessionSandboxDecision(ds, botCfg({
@@ -80,6 +111,54 @@ describe('freezeSessionSandboxDecision', () => {
     expect(ds.session.sandboxReadonlyPaths).toEqual(['/ro']);
     expect(mocks.updateSession).toHaveBeenCalledTimes(1);
     expect(mocks.updateSession).toHaveBeenCalledWith(ds.session);
+  });
+
+  it('does not clear withholding already frozen on a protected session', () => {
+    const ds = makeSession();
+    ds.session.sandbox = true;
+    ds.session.protectedResults = true;
+    ds.session.sandboxWithholdBotSecret = true;
+    freezeSessionSandboxDecision(ds, botCfg({ sandbox: true, protectedResults: true }), { resume: true });
+    expect(ds.session.sandboxWithholdBotSecret).toBe(true);
+    expect(mocks.updateSession).not.toHaveBeenCalled();
+  });
+
+  it('records sandboxWithholdBotSecret for the file sandbox only, and keeps it frozen', () => {
+    const ds = makeSession();
+    const cfg = botCfg({ sandbox: true, sandboxWithholdBotSecret: true });
+    freezeSessionSandboxDecision(ds, cfg);
+    expect(ds.session.sandboxWithholdBotSecret).toBe(true);
+    cfg.sandboxWithholdBotSecret = false;
+    freezeSessionSandboxDecision(ds, cfg);
+    expect(ds.session.sandboxWithholdBotSecret).toBe(true);
+    // Scratch / off sessions never carry it: only the file-sandbox arm builds
+    // the outbox-only pane.
+    for (const sandbox of ['scratch', false] as const) {
+      const other = makeSession();
+      freezeSessionSandboxDecision(other, botCfg({ sandbox, sandboxWithholdBotSecret: true } as Partial<BotConfig>));
+      expect(other.session.sandboxWithholdBotSecret).toBeUndefined();
+    }
+  });
+
+  it('BOTMUX_SANDBOX=1 forcing oncall on a sandbox-off bot still freezes sandboxWithholdBotSecret', () => {
+    const prev = process.env.BOTMUX_SANDBOX;
+    try {
+      process.env.BOTMUX_SANDBOX = '1';
+      const forced = makeSession();
+      freezeSessionSandboxDecision(forced, botCfg({ sandboxWithholdBotSecret: true }));
+      expect(forced.session.sandbox).toBe(false);
+      expect(forced.session.sandboxWithholdBotSecret).toBe(true);
+      process.env.BOTMUX_SANDBOX = 'scratch';
+      const scratch = makeSession();
+      freezeSessionSandboxDecision(scratch, botCfg({ sandboxWithholdBotSecret: true }));
+      expect(scratch.session.sandboxWithholdBotSecret).toBeUndefined();
+      delete process.env.BOTMUX_SANDBOX;
+      const plain = makeSession();
+      freezeSessionSandboxDecision(plain, botCfg({ sandboxWithholdBotSecret: true }));
+      expect(plain.session.sandboxWithholdBotSecret).toBeUndefined();
+    } finally {
+      if (prev === undefined) delete process.env.BOTMUX_SANDBOX; else process.env.BOTMUX_SANDBOX = prev;
+    }
   });
 
   it('folds legacy readIsolation into the frozen tri-state as oncall', () => {

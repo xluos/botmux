@@ -36,7 +36,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { logger } from '../utils/logger.js';
-import { isUsableOpenId } from '../utils/user-token.js';
+import { isUsableOpenId } from '../utils/open-id.js';
 import { scrubSessionTurnMarkerEnv } from '../utils/child-env.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import { cliAuthEpochAllows, readCliAuthEpoch, stampCliAuthEpoch } from './cli-auth-epoch.js';
@@ -95,13 +95,13 @@ interface LoginObservation {
   fingerprint?: string;
 }
 
-async function readLoginState(openId: string): Promise<LoginObservation> {
+async function readLoginState(openId: string, signal?: AbortSignal): Promise<LoginObservation> {
   const home = bytedcliHomeFor(openId);
   if (!existsSync(home)) return { authenticated: false };
   // A HOME rewritten after revoke has no matching stamp. Do not ask the CLI —
   // its own session files are not authority once the epoch has moved.
   if (!cliAuthEpochAllows(openId, home)) return { authenticated: false };
-  const result = await runAsUser(openId, ['auth', 'status', '--json']);
+  const result = await runAsUser(openId, ['auth', 'status', '--json'], signal);
   const envelope = parseEnvelope(result.stdout);
   const data = envelope?.data as Record<string, unknown> | undefined;
   if (!result.ok || envelope?.status !== 'success' || typeof data?.authenticated !== 'boolean') {
@@ -115,7 +115,7 @@ async function readLoginState(openId: string): Promise<LoginObservation> {
     throw new BytedcliAuthUnavailableError('provider not ready');
   }
   const expiresAt = providerExpiry(data, sdk);
-  const fingerprint = data.authenticated ? loginFingerprint(data, sdk) : undefined;
+  const fingerprint = data.authenticated ? bytedcliLoginFingerprint(data, sdk) : undefined;
   return {
     authenticated: data.authenticated,
     ...(expiresAt ? { expiresAt } : {}),
@@ -125,7 +125,7 @@ async function readLoginState(openId: string): Promise<LoginObservation> {
 
 /** See {@link LoginObservation.fingerprint}. Only identity and expiry fields
  *  are read; credential fields in the same payload are ignored. */
-function loginFingerprint(
+export function bytedcliLoginFingerprint(
   data: Record<string, unknown>,
   sdk: Record<string, unknown> | undefined,
 ): string | undefined {
@@ -136,6 +136,27 @@ function loginFingerprint(
   const marks = [sdk?.expiresAt, sdk?.expires_at, sdk?.refreshTokenExpiresAt, data.token_expires_at, data.login_expires_at].map(text);
   if (!marks.some(Boolean)) return undefined;
   return JSON.stringify([text(sdk?.site), text(sdk?.authSource), ...account, ...marks]);
+}
+
+/** SDK-backed broker leases bind an account/provider, not token expiry.
+ * Alternate sources expose only the SDK account in status, so retain their
+ * existing expiry-sensitive checks. Personal token caches also stay unchanged. */
+export function bytedcliAccountBindingFingerprint(
+  data: Record<string, unknown>,
+  sdk: Record<string, unknown> | undefined,
+): string | undefined {
+  const text = (v: unknown) => (typeof v === 'string' || typeof v === 'number') ? String(v) : '';
+  const identity = (sdk?.identity ?? null) as Record<string, unknown> | null;
+  const account = [text(identity?.username), text(identity?.email)];
+  if (!account.some(Boolean)) return undefined;
+  const source = text(data.auth_source);
+  // Only the explicit SDK source binds account/provider without expiry marks:
+  // its normal refresh rotates expiry. Any other or absent/unknown source keeps
+  // the legacy expiry-sensitive fingerprint and its fail-closed undefined.
+  const legacy = source !== 'bytecloud_auth' ? bytedcliLoginFingerprint(data, sdk) : undefined;
+  if (source !== 'bytecloud_auth' && !legacy) return undefined;
+  return JSON.stringify([source, text(data.auth_as), text(sdk?.authType), text(sdk?.site), text(sdk?.authSource), ...account,
+    ...(legacy ? [legacy] : [])]);
 }
 
 /** ISO expiry from the status payload. Only the named expiry fields are read;
@@ -185,12 +206,12 @@ export async function hasBytedcliHome(openId: string): Promise<boolean> {
  * provider could not be asked (down, malformed, or a non-personal identity);
  * an existing login is left untouched. No credential material is returned.
  */
-export async function describeBytedcliAuth(openId: string): Promise<{
+export async function describeBytedcliAuth(openId: string, signal?: AbortSignal): Promise<{
   state: 'authorized' | 'needs-login' | 'unknown';
   expiresAt?: string;
 }> {
   try {
-    const login = await readLoginState(openId);
+    const login = await readLoginState(openId, signal);
     return {
       state: login.authenticated ? 'authorized' : 'needs-login',
       ...(login.expiresAt ? { expiresAt: login.expiresAt } : {}),
@@ -244,8 +265,8 @@ export interface BytedcliResult {
  * Keep transport settings, but remove session wrappers and caller credentials.
  * The provider must read only this person's isolated HOME.
  */
-async function runAsUser(openId: string, args: string[]): Promise<BytedcliResult> {
-  return await runBytedcliInHome(bytedcliHomeFor(openId), args);
+async function runAsUser(openId: string, args: string[], signal?: AbortSignal): Promise<BytedcliResult> {
+  return await runBytedcliInHome(bytedcliHomeFor(openId), args, {}, signal);
 }
 
 /** {@link runAsUser} for any per-person HOME (the Meego store uses its own). */
@@ -253,7 +274,9 @@ export async function runBytedcliInHome(
   home: string,
   args: string[],
   extraEnv: Record<string, string> = {},
+  signal?: AbortSignal,
 ): Promise<BytedcliResult> {
+  if (signal?.aborted) return { ok: false, stdout: '', stderr: '' };
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const env = { ...process.env };
   scrubSessionTurnMarkerEnv(env);
@@ -278,7 +301,13 @@ export async function runBytedcliInHome(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
       resolve({ ok, stdout, stderr });
+    };
+    const abort = () => {
+      child.kill('SIGKILL');
+      child.stdout.destroy(); child.stderr.destroy();
+      finish(false);
     };
     const timer = setTimeout(() => {
       timedOut = true;
@@ -294,6 +323,8 @@ export async function runBytedcliInHome(
     // A missing binary lands here, not on a non-zero exit.
     child.on('error', err => { stderr += `\n${err.message}`; finish(false); });
     child.on('close', code => finish(!timedOut && code === 0));
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) abort();
   });
 }
 
@@ -697,10 +728,11 @@ const authEpochs = new Map<string, number>();
 // Epoch invalidation must not release the HOME's operation lock while an old
 // provider child can still write its SDK cache.
 const credentialWork = new Map<string, Promise<unknown>>();
-function serializedCredentialWork<T>(openId: string, run: () => Promise<T>): Promise<T> {
+export function serializedCredentialWork<T>(openId: string, run: () => Promise<T>): Promise<T> {
   const previous = credentialWork.get(openId);
   const work = (async () => { await previous?.catch(() => null); return await run(); })();
   credentialWork.set(openId, work);
+  void work.finally(() => { if (credentialWork.get(openId) === work) credentialWork.delete(openId); }).catch(() => undefined);
   return work;
 }
 

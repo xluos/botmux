@@ -115,8 +115,11 @@ const LARK_CLI_TIMEOUT_MS = 30_000;
 const AUTO_POLL_COOLDOWN_MS = 60_000;
 
 /** Scopes the CLI needs to do the document/drive/wiki/sheets/IM reads a
- *  triggered task performs. Kept level with the old bot-OAuth DEFAULT_SCOPES so
- *  switching the issuing app does not silently narrow what works. */
+ *  triggered task performs. This is lark-cli's own issuer app, not the bot app:
+ *  the bot-OAuth DEFAULT_SCOPES no longer bundles the user-identity
+ *  `im:resource` (it needs enterprise-admin approval there, see
+ *  lark-scope-catalog.ts ON_DEMAND_USER_SCOPES), but this list keeps it so a
+ *  switch of issuer does not narrow what already works. */
 export const LARK_CLI_DEVICE_SCOPES = [
   'offline_access',
   'docx:document:readonly',
@@ -142,6 +145,18 @@ export function larkCliHomeFor(openId: string): string {
     throw new Error(`[lark-cli-auth] unusable open_id: ${JSON.stringify(openId)}`);
   }
   return join(larkCliHomeRootOverride ?? LARK_CLI_HOME_ROOT_DEFAULT, openId);
+}
+
+/** Local inventory only: a HOME is a candidate, not proof of authorization. */
+export function listLarkCliAuthOpenIds(): string[] {
+  try {
+    return readdirSync(larkCliHomeRootOverride ?? LARK_CLI_HOME_ROOT_DEFAULT, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && isUsableOpenId(entry.name) && entry.name.startsWith('ou_'))
+      .map(entry => entry.name);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
 }
 
 function larkCliConfigPath(home: string): string {

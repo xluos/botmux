@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { resolveCommand } from './registry.js';
 import { buildBotmuxSystemPromptText } from './shared-hints.js';
+import { GOAL_ENV } from '../../workflows/v3/contract.js';
 import { wrapBracketedPaste } from './tui-input.js';
 import { GROK_TMUX_INITIAL_PROMPT_ARG_BUDGET, type CliAdapter, type PtyHandle, type StructuredBridgeSpec } from './types.js';
 import { sessionReadyHookCommand } from '../hook-command.js';
@@ -200,6 +201,7 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
       sessionId,
       resume,
       resumeSessionId,
+      onResumeTarget,
       forkSession,
       workingDir,
       model,
@@ -211,10 +213,13 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
       locale,
       larkAppId,
       noTransport,
+      attentionSendSupported,
       triggerUserAuth,
       larkToolAppId,
-      hideLocalAddresses,
       promptInjection,
+      replyDelivery,
+      solo,
+      readIsolation,
     }) {
       const args: string[] = [];
       if (!disableCliBypass) {
@@ -238,6 +243,7 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
           // `--session-id <botmux-uuid>` (below), so the botmux id IS the
           // grok session id.
           args.push('--resume', sid);
+          onResumeTarget?.(sid);
         }
         // No --continue fallback (#927): it would resume the globally most
         // recent grok session, which is shared across every botmux session of
@@ -268,14 +274,22 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
           locale,
           botName,
           botOpenId,
+          larkAppId,
           noTransport,
+          attentionSendSupported,
           triggerUserAuth,
           larkToolAppId,
           builtinSkillBlock: builtinSkillBlockForInjectsSessionContext(larkAppId, locale, {
             asksViaHook: false,
             whiteboardEnabled: whiteboardEnabled(),
+            launch: { cliId: 'grok', redirected: readIsolation === true },
           }),
-          hideLocalAddresses,
+          // replyDelivery / solo frozen by the daemon for this session, like the
+          // claude / pi / omp system prompts: without them a transcript-default
+          // grok session would be told to `botmux send` every answer while the
+          // daemon also forwards its final. v3 workflow nodes keep send wording.
+          replyDelivery: process.env[GOAL_ENV.V3_MARKER] === '1' ? 'send' : replyDelivery,
+          solo,
           cliId: 'grok',
         }),
       );

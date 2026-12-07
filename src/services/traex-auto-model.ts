@@ -3,6 +3,7 @@ import {
   reasoningEffortsForCliModel,
   type CodexReasoningEffort,
 } from './codex-reasoning-effort.js';
+import { parseTestMsEnv } from '../utils/timing.js';
 
 export const TRAEX_AUTO_MODEL_ID = 'auto';
 export const TRAEX_AUTO_MODEL_DEFAULT_QUEUE_TIMEOUT_MS = 30_000;
@@ -337,6 +338,10 @@ export type TraexAutoModelAction =
       queuePosition?: number;
       loadPercent?: number;
       restrictionRecovery?: true;
+      /** This switch is driven by a confirmed native 3004 capacity refusal.
+       *  It selects the dedicated 3004 notice in the worker; the `reason` stays
+       *  the scheduling decision so commitSwitch's final-wait latch is intact. */
+      capacityFailure?: true;
     }
   | {
       kind: 'exhausted';
@@ -785,6 +790,18 @@ export class TraexAutoModelController {
     return this.selectModelAccessCandidate(turnId, loads);
   }
 
+  /** A failed 3004 terminal cannot wait in its old queue. Exclude that model
+   * for this recovery sequence, sharing the persisted bounded candidate set.
+   * The scheduling reason (available_model / shortest_queue / lowest_load …)
+   * is preserved so commitSwitch derives the correct final-wait latch; the
+   * capacityFailure marker only selects the dedicated 3004 notice in the worker. */
+  observeCapacityFailure(turnId: string, loads: ReadonlyMap<string, number> | null): TraexAutoModelAction {
+    const action = this.observeModelAccessFailure(turnId, loads);
+    return action.kind === 'switch'
+      ? { ...action, capacityFailure: true }
+      : action;
+  }
+
   private selectModelAccessCandidate(turnId: string, loads: ReadonlyMap<string, number> | null): TraexAutoModelAction {
     const loadAt = (index: number): number | undefined => {
       const value = loads?.get(this.config.models[index]!.toLowerCase());
@@ -984,12 +1001,16 @@ export class TraexAutoModelController {
       this.queueSinceMs = input.nowMs;
       return { kind: 'none' };
     }
-    const confirmationMs = this.searchingBackups ? 1_000 : this.config.queueTimeoutMs;
+    const confirmationMs = this.searchingBackups
+      ? (parseTestMsEnv('BOTMUX_TEST_TRAEX_BACKUP_CONFIRM_MS') ?? 1_000)
+      : (parseTestMsEnv('BOTMUX_TEST_TRAEX_QUEUE_TIMEOUT_MS') ?? this.config.queueTimeoutMs);
     if (input.nowMs - this.queueSinceMs < confirmationMs) {
       return { kind: 'none' };
     }
+    const switchCooldownMs = parseTestMsEnv('BOTMUX_TEST_TRAEX_SWITCH_COOLDOWN_MS')
+      ?? (this.config.switchCooldownMs ?? TRAEX_AUTO_MODEL_DEFAULT_SWITCH_COOLDOWN_MS);
     if (!this.searchingBackups && this.lastSwitchAtMs !== undefined && input.nowMs - this.lastSwitchAtMs
-      < (this.config.switchCooldownMs ?? TRAEX_AUTO_MODEL_DEFAULT_SWITCH_COOLDOWN_MS)) {
+      < switchCooldownMs) {
       return { kind: 'none' };
     }
     if (!this.loadCheckDone) {

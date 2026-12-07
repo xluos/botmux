@@ -10,19 +10,18 @@ import { WorkerSessionEventScope } from '../src/services/session-event-scope.js'
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { sameWorker, type WorkerRef } from '../src/services/session-contract.js';
 import { RestartCoordinator } from '../src/core/restart-coordinator.js';
+import { decideAutoRestart } from '../src/core/restart-policy.js';
+import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import type { DaemonSession } from '../src/core/types.js';
-
-const fixtureConfig = vi.hoisted(() => ({ dataDir: '' }));
-vi.mock('../src/config.js', () => ({ config: { session: { get dataDir() { return fixtureConfig.dataDir; } } } }));
 
 const directories: string[] = [];
 const handles: Array<{ close(): void }> = [];
 const identity = { backend: 'tmux', physicalId: '111:start1', nativeSessionId: 'native-1', proof: 'process_start' as const };
 function fixture() {
   const data = mkdtempSync(join(tmpdir(), 'contract-recovery-')); directories.push(data);
-  fixtureConfig.dataDir = data;
+  vi.stubEnv('SESSION_DATA_DIR', data);
   const appId = 'cli_recovery_test'; const ref = { appId, sessionId: 'session-recovery' };
   const store = new SessionContractStore(data, appId); handles.push(store);
   const ds = { larkAppId: appId, chatId: 'oc_test', session: { sessionId: ref.sessionId, larkAppId: appId, status: 'active' }, cliReadyGeneration: 0 } as DaemonSession;
@@ -46,7 +45,7 @@ function inputScope(controller: SessionController) {
     getBot: () => ({ config: {} }), sessionCliId: () => 'claude-code', codexCapacityRecoveryCli: () => false,
     cancelOrdinaryRecoveryForUserInput: vi.fn(), cancelOrdinaryTurnRecoveryForStop: vi.fn(),
     withTurnCaller: (_ds: unknown, message: unknown) => message, bufferTransferInput: () => false,
-    afterWorkerIpcBootstrap: (_worker: unknown, send: () => boolean) => send(),
+    afterWorkerIpcBootstrap: (_worker: unknown, send: () => void) => { send(); return true; },
   };
 }
 function restartHarness(s: ReturnType<typeof fixture>) {
@@ -55,7 +54,8 @@ function restartHarness(s: ReturnType<typeof fixture>) {
     isSessionTransferring: () => false, sessionContractPrimary: () => false, isSessionRestartInFlight: () => false,
     topicEffortRestartReadiness: new Map(), restartIpcReason: () => ({}), restartSessionEnvFields: () => ({}),
     latestModelForRespawn: () => undefined, latestTraexAutoModelForRespawn: () => undefined,
-    latestCodexRpcInputForRespawn: () => undefined, latestLarkToolBindingForRespawn: () => undefined,
+    latestCodexRpcInputForRespawn: () => undefined, latestLarkToolBindingForRespawn: () => undefined, latestReplyDeliveryForRespawn: () => undefined,
+    latestTriggerUserAuthForRespawn: () => undefined,
     latestPinEffortForRespawn: () => ({}), latestLaunchCommandsForRespawn: () => ({}),
     destroyLivePaneBeforeRestart: vi.fn(), forkWorker: vi.fn(), logger: { warn: vi.fn(), info: vi.fn() }, tag: () => 'test' };
   scope.restartCoordinator = loadWorkerPoolClosure('restartCoordinator', scope);
@@ -85,7 +85,7 @@ function workerHostPair(s: ReturnType<typeof fixture>, spawnCliBody: () => Promi
   return { workerScope, previous, worker, legacy, host, metadata, drain, spawn, env };
 }
 afterEach(() => {
-  vi.useRealTimers(); vi.restoreAllMocks();
+  vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllEnvs();
   for (const handle of handles.splice(0)) try { handle.close(); } catch { /* already closed */ }
   for (const data of directories.splice(0)) rmSync(data, { recursive: true, force: true });
 });
@@ -381,6 +381,115 @@ describe('hook signals from a CLI launched without a binding ID', () => {
     const { operation } = s.controller.beginControl('restart'); s.controller.controlStarted(operation.operationId);
     expect(s.controller.nativeSignal(undefined, 'native-1')).toBeUndefined();
   });
+  it('accepts a signal that names the binding its CLI was spawned under, mid-restart', () => {
+    // Transport counterpart of the refusal above. The worker hands every CLI the
+    // binding it was spawned under (BOTMUX_RUNTIME_BINDING_ID — on the child-env
+    // allowlist so tmux panes receive it too) and the SessionStart hook sends it
+    // back, so a restart no longer has to look SETTLED for its own readiness
+    // signal to land. Until 2026-11-23 that key never reached a tmux pane: every
+    // hook arrived unbound, the branch above refused it mid-restart, and
+    // `/restart` reported a timeout after the worker sat out its whole 45s
+    // ready-gate fallback — for a CLI that was already at its prompt.
+    const s = fixture();
+    const { operation } = s.controller.beginControl('restart'); s.controller.controlStarted(operation.operationId);
+    const replacement = s.controller.reserveBinding('binding-restarted', s.worker);
+    expect(s.controller.nativeSignal(undefined, 'native-1')).toBeUndefined();
+    expect(s.controller.nativeSignal('binding-restarted', 'native-1')).toEqual({ version: 2, runtime: replacement });
+  });
+});
+
+describe('hook signals across a native /clear boundary', () => {
+  it('rejects a delayed pre-clear hook on the same-worker continuation', () => {
+    const s = fixture();
+    s.controller.reserveBinding('binding-launcher', s.worker);
+    s.controller.bindRuntime('binding-launcher', s.worker, { ...identity, physicalId: '900:launcher' });
+    const real = s.controller.bindRuntime('binding-real', s.worker,
+      { ...identity, physicalId: '901:cli' }, undefined, 'binding-launcher');
+    // The new session's hook may win the race with its runtime rebind.
+    expect(s.controller.nativeSignal('binding-launcher', 'native-2')).toEqual({ version: 2, runtime: real.ref });
+    const cleared = s.controller.bindRuntime('binding-after-clear', s.worker,
+      { ...identity, physicalId: '901:cli', nativeSessionId: 'native-2' }, undefined, 'binding-real');
+
+    expect(s.controller.nativeSignal('binding-launcher', 'native-1')).toBeUndefined();
+    expect(s.controller.nativeSignal('binding-launcher', 'native-2')).toEqual({ version: 2, runtime: cleared.ref });
+  });
+});
+
+describe('hook signals from a CLI a later worker generation re-attached', () => {
+  // The pane's env carries the binding its CLI was LAUNCHED under and is written
+  // once per launch, so after a daemon restart the hooks of a re-attached CLI
+  // still name the generation that spawned it. Continuations are recorded per
+  // generation, so the live worker's own walk finds nothing: without following
+  // the producer's chain, a re-attached CLI loses every SessionStart signal
+  // (including source=compact) that the unbound path used to adopt.
+  function reattachedByNextGeneration(beforeHandover?: (s: ReturnType<typeof fixture>) => void) {
+    const s = fixture();
+    s.controller.reserveBinding('binding-launcher', s.worker);
+    s.controller.bindRuntime('binding-launcher', s.worker, { ...identity, physicalId: '900:launcher' });
+    const real = s.controller.bindRuntime('binding-real', s.worker,
+      { ...identity, physicalId: '901:cli' }, undefined, 'binding-launcher');
+    beforeHandover?.(s);
+    const next = s.controller.bindWorker(2).worker;
+    s.controller.reserveBinding('binding-reattach', next);
+    const adopted = s.controller.bindRuntime('binding-reattach', next, { ...identity, physicalId: '901:cli' });
+    return { s, next, real, adopted };
+  }
+
+  it('adopts a hook that names the launcher binding of the generation that spawned the CLI', () => {
+    const { s, real, adopted } = reattachedByNextGeneration();
+    expect(adopted.ref).toEqual(real.ref);
+    expect(s.controller.nativeSignal('binding-launcher', 'native-1')).toEqual({ version: 2, runtime: real.ref });
+  });
+
+  it('refuses a binding whose chain does not reach the runtime the live worker owns', () => {
+    // A sibling CLI of the same generation: proven, but nothing continues it
+    // into the runtime generation 2 re-attached.
+    const { s } = reattachedByNextGeneration(fix => {
+      fix.controller.reserveBinding('binding-elsewhere', fix.worker);
+      fix.controller.bindRuntime('binding-elsewhere', fix.worker,
+        { ...identity, physicalId: '902:other', nativeSessionId: 'native-other' });
+    });
+    expect(s.controller.nativeSignal('binding-elsewhere', 'native-other')).toBeUndefined();
+  });
+
+  it('splices the chain when /clear after the handover adds a hop of its own', () => {
+    // `/clear` keeps the pid and rotates the native session id, so generation 2
+    // records that hop while the launcher hop belongs to generation 1. Walking
+    // either side alone stops at the handoff point.
+    const { s, next, adopted } = reattachedByNextGeneration();
+    // Same ordering race across a worker handoff: native-2 is not stale yet.
+    expect(s.controller.nativeSignal('binding-launcher', 'native-2')).toEqual({ version: 2, runtime: adopted.ref });
+    const cleared = s.controller.bindRuntime('binding-after-clear', next,
+      { ...identity, physicalId: '901:cli', nativeSessionId: 'native-2' }, undefined, 'binding-reattach');
+    expect(s.controller.nativeSignal('binding-launcher', 'native-1')).toBeUndefined();
+    expect(s.controller.nativeSignal('binding-launcher', 'native-2')).toEqual({ version: 2, runtime: cleared.ref });
+  });
+
+  it('follows continuation handoffs through a third worker generation', () => {
+    const { s, next } = reattachedByNextGeneration();
+    const cleared = s.controller.bindRuntime('binding-after-clear', next,
+      { ...identity, physicalId: '901:cli', nativeSessionId: 'native-2' }, undefined, 'binding-reattach');
+    const third = s.controller.bindWorker(3).worker;
+    s.controller.reserveBinding('binding-reattach-3', third);
+    const adopted = s.controller.bindRuntime('binding-reattach-3', third,
+      { ...identity, physicalId: '901:cli', nativeSessionId: 'native-2' });
+    expect(adopted.ref).toEqual(cleared.ref);
+
+    expect(s.controller.nativeSignal('binding-launcher', 'native-1')).toBeUndefined();
+    expect(s.controller.nativeSignal('binding-launcher', 'native-2')).toEqual({ version: 2, runtime: adopted.ref });
+  });
+
+  it('does not follow a producer chain into a different current process', () => {
+    const { s, next } = reattachedByNextGeneration();
+    s.controller.bindRuntime('binding-after-clear', next,
+      { ...identity, physicalId: '901:cli', nativeSessionId: 'native-2' }, undefined, 'binding-reattach');
+    const third = s.controller.bindWorker(3).worker;
+    s.controller.reserveBinding('binding-new-process-3', third);
+    s.controller.bindRuntime('binding-new-process-3', third,
+      { ...identity, physicalId: '999:new-process', nativeSessionId: 'native-2' });
+
+    expect(s.controller.nativeSignal('binding-launcher', 'native-2')).toBeUndefined();
+  });
 });
 
 describe('contract history stays bounded', () => {
@@ -553,5 +662,68 @@ describe('restored transcript terminal delivery', () => {
     expect(send.mock.calls.map(([message]) => message.turnId)).toEqual(owned ? ['old', 'successor'] : ['successor']);
     expect(terminal.mock.calls.map(([turnId]) => turnId)).toEqual(owned ? ['old', 'successor'] : ['successor']);
     expect(queue.size()).toBe(0);
+  });
+
+  it('admits a queued-turn cli_frozen through the full contract host into the real pool recovery branch', async () => {
+    const s = fixture();
+    const pair = workerHostPair(s);
+    s.ds.workerGeneration = 1;
+    s.ds.session.workerGeneration = 1;
+    const requestSessionRestart = vi.fn(() => ({ attemptId: 'restart-frozen', joined: false }));
+    const scopedReply = vi.fn(async () => 'notice');
+    const poolScope: any = {
+      ds: s.ds, worker: pair.worker, workerGeneration: 1, t: 'frozen-contract', botCfg: {},
+      sessionCliDisplayName: () => 'Claude', logger: { warn: vi.fn(), info: vi.fn() },
+      isSharedAdoptSession: () => false, isRemoteBackendSession: () => false,
+      isSessionTransferring: () => false, hasProtectedSessionMutationOwnership: () => false,
+      isSessionRestartInFlight: () => false, requestSessionRestart, scopedReply,
+      decideAutoRestart, restartCounts: new Map(), tr: (key: string) => key, loc: 'zh',
+    };
+    const pool = loadWorkerPoolMessageHandlers(['cli_frozen'], poolScope, true);
+    pair.legacy.mockImplementation(pool);
+
+    const execution = s.controller.admitInput('om_frozen_queued', 1);
+    pair.workerScope.rememberExecution(execution, pair.previous);
+    const directAdmission = s.controller.ingest(pair.metadata({
+      type: 'cli_frozen', reason: 'stale_busy_unresponsive', screenRevision: 7,
+      autoRestartEligible: true, turnId: execution.turnId, dispatchAttempt: 1,
+    }), s.worker);
+    if (directAdmission.kind !== 'current' && directAdmission.kind !== 'worker') {
+      throw new Error(`frozen admission rejected: ${JSON.stringify(directAdmission)}`);
+    }
+    expect(directAdmission.context.scope.execution).toBeUndefined();
+
+    pair.env.send({
+      type: 'cli_frozen', reason: 'stale_busy_unresponsive', screenRevision: 7,
+      autoRestartEligible: true, turnId: execution.turnId, dispatchAttempt: 1,
+    });
+    await pair.drain();
+
+    expect(pair.legacy).toHaveBeenCalledWith(expect.objectContaining({ type: 'cli_frozen' }));
+    expect(requestSessionRestart).toHaveBeenCalledExactlyOnceWith(s.ds, {
+      source: 'cli_crash', notify: expect.any(Function),
+    });
+    expect(s.store.execution(s.ref, execution.executionId)?.phase).toBe('queued');
+
+    // An unknown display turn must not be minted into a new execution either.
+    pair.env.send({
+      type: 'cli_frozen', reason: 'stale_busy_unresponsive', screenRevision: 7,
+      autoRestartEligible: true, turnId: 'om_frozen_unknown', dispatchAttempt: 1,
+    });
+    await pair.drain();
+    expect(s.store.executions(s.ref, 'om_frozen_unknown', 1)).toHaveLength(0);
+    expect(requestSessionRestart).toHaveBeenCalledTimes(2);
+
+    // The same physical observation is also a worker event before any runtime
+    // binding exists; it never depends on execution reconstruction.
+    const unboundScope = new WorkerSessionEventScope(s.ref, s.worker);
+    unboundScope.envelope(); unboundScope.envelope();
+    const stamp = loadWorkerFunction('sessionEventMetadata', { workerSessionEventScope: unboundScope });
+    const unbound = stamp({
+      type: 'cli_frozen', reason: 'stale_busy_unresponsive', screenRevision: 7,
+      autoRestartEligible: false,
+    });
+    expect(unbound.sessionContract.scope.runtime).toBeUndefined();
+    expect(s.controller.ingest(unbound, s.worker).kind).toBe('worker');
   });
 });

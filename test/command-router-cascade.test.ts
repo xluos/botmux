@@ -70,13 +70,49 @@ describe('classifySlash 的级联接入条件', () => {
   it('bot 门先于一切', () => {
     expect(classifySlash({ ...base, senderIsBot: true, acceptSlashFromBots: false })).toEqual({ kind: 'forward', reason: 'bot_gated' });
   });
+  it('keeps all lines of an Antigravity side question out of the main turn', () => {
+    const text = '/btw Which setting applies?\nCompare it with the previous setup.';
+    expect(classifySlash({ ...base, cliId: 'antigravity', text }))
+      .toEqual({ kind: 'passthrough', cmd: '/btw', delivery: 'to_session', content: text });
+    expect(classifySlash({ ...base, cliId: 'codex', text }).kind).toBe('cascade');
+  });
 });
 
 describe('MULTILINE_COMMANDS 豁免（§9 补测）', () => {
+  it('claims Codex App side questions without opening a conversation or cascading into the main turn', () => {
+    const text = '/btw What is <ref>?\n/compact is part of my question.';
+    const common = { cliId: 'codex-app', text, passthrough: new Set<string>(),
+      coldStartPassthrough: new Set<string>(), senderIsBot: false, acceptSlashFromBots: false };
+    const expected = { kind: 'daemon', cmd: '/btw', content: text, sessionPolicy: 'existing_only' };
+    expect(classifySlash({ ...common, context: 'thread', phase: 'running' })).toEqual(expected);
+    expect(classifySlash({ ...common, context: 'new-topic', phase: 'none' })).toEqual(expected);
+    expect(classifySlash({ ...common, context: 'thread', phase: 'running', cliId: 'codex' })).toEqual({
+      kind: 'forward', reason: 'discussion',
+    });
+  });
+
   it('/role set 的多行 Markdown 正文仍被当成一条命令（不是讨论文本）', async () => {
     const { parseSlashCommandInvocation } = await import('../src/core/command-router.js');
     expect(parseSlashCommandInvocation('/role set\n# 角色\n你是一个 reviewer')).toEqual({ cmd: '/role', content: '/role set\n# 角色\n你是一个 reviewer' });
     expect(parseSlashCommandInvocation('/role set\n/清单')).toBeNull();
+  });
+});
+
+describe('/g 多行只在本条带任务开工时成立（入口按条放行）', () => {
+  const base: SlashRouteInput = {
+    text: '', context: 'new-topic', phase: 'none',
+    passthrough: PT, coldStartPassthrough: new Set(['/goal']), senderIsBot: false, acceptSlashFromBots: true,
+  };
+  it('缺省仍是讨论文本，入口放进 multilineCommands 后才是一条 /g', async () => {
+    const { parseSlashCommandInvocation } = await import('../src/core/command-router.js');
+    const text = '/g 修复价格\n第二行细节';
+    expect(parseSlashCommandInvocation(text)).toBeNull();
+    expect(classifySlash({ ...base, text })).toEqual({ kind: 'forward', reason: 'discussion' });
+    const groupNames = new Set(['/group', '/g']);
+    expect(parseSlashCommandInvocation(text, undefined, groupNames)).toEqual({ cmd: '/g', content: text });
+    expect(classifySlash({ ...base, text, multilineCommands: groupNames })).toMatchObject({ kind: 'daemon', cmd: '/g', content: text });
+    // 命令清单形状照旧是讨论文本，按条放行也不改这一点。
+    expect(parseSlashCommandInvocation('/g 任务\n/清单', undefined, groupNames)).toBeNull();
   });
 });
 
