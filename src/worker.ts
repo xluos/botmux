@@ -674,7 +674,7 @@ import type { AskQuestion, AskResult } from './core/ask-types.js';
 import { traexQuestionFlowVisible, traexPendingAsyncQuestionCount, traexPendingAsyncQuestionVisible, parseTraexQuestionPage, traexQuestionSignature, traexQuestionState, type TraexQuestionPage } from './utils/traex-question-page.js';
 import { antigravityBlockingPageTail } from './utils/antigravity-blocking-page.js';
 import { cocoEventsPathForSession, drainCocoEvents, findCocoSessionByPid, resolveCocoSpawnTranscript } from './services/coco-transcript.js';
-import { doubaoTrajectoryPathForSession, doubaoLiveUser } from './services/doubao-transcript.js';
+import { doubaoTrajectoryPathForSession, doubaoLiveUser, stripDoubaoExportToolStatus } from './services/doubao-transcript.js';
 import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery, exportDoubaoSession, type DoubaoRecoveryView } from './services/doubao-export-recovery.js';
 import { currentHermesStateOffset, drainHermesStateDb, resolveHermesStateDbPath, restoreFilteredHermesUserEvents } from './services/hermes-transcript.js';
 import { filterHermesEventsForBotmuxSession } from './services/hermes-session-filter.js';
@@ -2963,7 +2963,7 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   // too: they may name a queued execution, but never assert that it has started.
   // The PTY log also belongs to the worker and can fill while its CLI is closing.
   // Side-question results also belong to the worker, without a main-session execution.
-  if (msg.type === 'codex_app_btw_result' || (msg.type === 'error' && msg.workflowLogLimit) || msg.type === 'cli_input_backlog' || msg.type === 'protected_mcp_call_hold' || msg.type === 'failed_turn_rewind'
+  if (msg.type === 'codex_app_btw_result' || (msg.type === 'error' && msg.workflowLogLimit) || msg.type === 'cli_input_backlog' || msg.type === 'worker_queue_state' || msg.type === 'protected_mcp_call_hold' || msg.type === 'failed_turn_rewind'
     || msg.type === 'type_ahead_queued' || msg.type === 'type_ahead_delivered' || msg.type === 'type_ahead_turn_dropped'
     || msg.type === 'type_ahead_queue_snapshot' || msg.type === 'queued_activation_submitted'
     || msg.type === 'turn_input_superseded') {
@@ -5377,6 +5377,11 @@ let cliSubmissionInFlight: {
 } | null = null;
 /** Last `cli_input_backlog` sent; undefined until module init completes. */
 let publishedCliInputBacklog: string | undefined;
+/** Last `worker_queue_state` sent; undefined until module init completes. */
+let publishedWorkerQueueState: string | undefined;
+/** Last daemon queue handoff whose message/raw handler has fully completed.
+ *  Included in reports and dedupe keys so even an unchanged 0 can acknowledge it. */
+let lastCompletedQueueHandoffId: string | undefined;
 /** An init prompt exists but spawn/RPC policy has not yet established whether
  * it is argv-baked, RPC-owned, or queued. Concurrent follow-ups may enter the
  * queue during async init, but must not flush ahead of this first turn. */
@@ -9611,6 +9616,9 @@ function settlePendingLocalPassthroughTurns(): void {
 }
 
 async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' }>, requeueAtHead = false): Promise<void> {
+  if (!(typeof msg.enqueuedAt === 'number' && Number.isFinite(msg.enqueuedAt) && msg.enqueuedAt >= 0)) {
+    msg.enqueuedAt = Date.now();
+  }
   if (effectiveBackendType === 'remote-runner') {
     const cmd = msg.content.trim().split(/\s+/)[0] || msg.content.trim();
     log(`Refused raw_input on remote-runner session: ${cmd}`);
@@ -9926,6 +9934,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         ? () => {
             sendToPty(msg.followUpContent!, msg.followUpTurnId, {
               codexAppInput: msg.followUpCodexAppInput,
+              ...(msg.followUpEnqueuedAt !== undefined ? { enqueuedAt: msg.followUpEnqueuedAt } : {}),
               ...(msg.followUpLocalImages?.length ? { localImages: msg.followUpLocalImages } : {}),
               ...(msg.turnCallerOpenId ? { turnCallerOpenId: msg.turnCallerOpenId } : {}),
             });
@@ -10800,6 +10809,7 @@ function enqueueTraexAutoModelRecovery(turnId: string): boolean {
     traexAutoModelRecovery: true,
     // A continuation must not become an ordinary crash-replay input.
     noReplay: true,
+    enqueuedAt: Date.now(),
   });
   return true;
 }
@@ -16534,6 +16544,9 @@ function deliverRestartInterruptionNote(promptConfirmed = true): void {
     // A type-ahead timeout permits existing input, but cannot initiate a new turn.
     const input = promptConfirmed ? restartNoteInput(lastWrittenCliInput, note) : undefined;
     if (input) {
+      if (!(typeof input.enqueuedAt === 'number' && Number.isFinite(input.enqueuedAt) && input.enqueuedAt >= 0)) {
+        input.enqueuedAt = Date.now();
+      }
       pendingMessages.push(input);
       delivered = true;
     }
@@ -17530,12 +17543,26 @@ let activeRuntimePublished = false;
 let publishedAutoModelVariant: 'standard' | 'max' | null | undefined;
 let publishedAutoModelStateKey: string | undefined;
 const codexBridgeQueue = new CodexBridgeQueue(Date.now, notifyTerminalTurnStarted, recordDroppedCursorHcTurn);
+// Tool calls the Doubao trajectory attributed to each turn, by call id. An
+// export-recovered answer carries one status paragraph per call in front of
+// the final text (#5225); this count is what lets the export recovery strip
+// exactly those. Memory only: after a worker restart the count is gone and the
+// export answer is forwarded as before.
+const doubaoTurnToolCallIds = new WeakMap<CodexPendingTurn, Set<string>>();
 // Structured rollout CoT: Codex/Pi messages and TraeX history mutations emit
 // rollout reasoning/tool events attributed to the collecting turn, feeding
 // the same thinking channel as Claude's transcript attribution. The observer
 // is inert for bridges without 'cot' events. Local (adopt) turns are skipped for the same reason as
 // Claude's: no Lark turn to anchor the bubble to.
 codexBridgeQueue.setCotObserver((entries, turn) => {
+  if (lastInitConfig?.cliId === 'doubao') {
+    for (const entry of entries) {
+      if (entry?.kind !== 'tool_call' || typeof entry.id !== 'string' || !entry.id) continue;
+      let ids = doubaoTurnToolCallIds.get(turn);
+      if (!ids) doubaoTurnToolCallIds.set(turn, ids = new Set());
+      ids.add(entry.id);
+    }
+  }
   if (turn.isLocal) return;
   observeCotEntries(entries, turn);
 });
@@ -24386,7 +24413,9 @@ const doubaoExportRecovery = new DoubaoExportRecovery({
     throw error;
   }),
   commitMode: path => commitDoubaoExportMode(config.session.dataDir, path),
-  settle: settleDoubaoExportTurn,
+  // Status lines are removed before the answer reaches the shared settlement.
+  settle: (turn, answer) => settleDoubaoExportTurn(turn, answer === undefined
+    ? undefined : stripDoubaoExportToolStatus(answer, doubaoTurnToolCallIds.get(turn)?.size ?? 0)),
   expire: expireDoubaoExportTurn,
 });
 
@@ -30734,6 +30763,9 @@ async function runAdoptMessageForCapturedGeneration(
  * available; writing it directly would adopt its envelope over the busy turn
  * while retaining that turn's caller. */
 async function admitAdoptMessage(item: PendingCliInput): Promise<void> {
+  if (!(typeof item.enqueuedAt === 'number' && Number.isFinite(item.enqueuedAt) && item.enqueuedAt >= 0)) {
+    item.enqueuedAt = Date.now();
+  }
   // A callerless follow-up must not adopt a live continuation's authority when
   // cross-principal isolation is off. Freeze the serial marker onto the durable
   // queue item before any await so the eventual write starts its own turn.
@@ -30748,6 +30780,7 @@ async function admitAdoptMessage(item: PendingCliInput): Promise<void> {
   if (alreadyHeld || adoptInputBlocked) {
     pendingAdoptMessages.push(item);
     coalescePendingScheduledInputs(pendingAdoptMessages);
+    if (typeof publishWorkerQueueState === 'function' && publishedWorkerQueueState !== undefined) publishWorkerQueueState();
     if (adoptInputBlocked) holdNativeInputForHardBlock();
     log(item.queueAfterActiveTurn
       ? `Queued serial adopt message until the active turn reaches a real prompt boundary (${item.content.length} chars)`
@@ -30761,6 +30794,7 @@ async function admitAdoptMessage(item: PendingCliInput): Promise<void> {
   await runAdoptMessageForCapturedGeneration(item, () => {
     pendingAdoptMessages.push(item);
     coalescePendingScheduledInputs(pendingAdoptMessages);
+    if (typeof publishWorkerQueueState === 'function' && publishedWorkerQueueState !== undefined) publishWorkerQueueState();
     log(`Re-queued stale adopt message for the replacement CLI generation (${item.content.length} chars)`);
   });
 }
@@ -39297,6 +39331,7 @@ function acknowledgeQueuedActivationToken(
     activationToken: token,
   });
   if (typeof publishCliInputBacklog === 'function') publishCliInputBacklog();
+  if (typeof publishWorkerQueueState === 'function' && publishedWorkerQueueState !== undefined) publishWorkerQueueState();
   return true;
 }
 
@@ -40318,6 +40353,7 @@ async function flushPending(): Promise<void> {
     // A report still naming the written turn would make a suspend right now
     // announce it as lost.
     if (publishedCliInputBacklog !== undefined) publishCliInputBacklog();
+    if (typeof publishWorkerQueueState === 'function' && publishedWorkerQueueState !== undefined) publishWorkerQueueState();
   };
   const codexAppPromptReplay = new CodexAppFlushPromptReplay();
   // Raw input and native rename own their explicit command-line/session gates;
@@ -42881,6 +42917,7 @@ function sendToPty(
      *  worker via `type: 'message'` (codex #776 round-8; turn-level PR #71). */
     atMostOnce?: true;
     taskContinuation?: import('./types.js').TaskContinuationDispatchMarker;
+    enqueuedAt?: number;
   } = {},
 ): boolean {
   if (fatalWorkerErrorPending) return false;
@@ -42930,6 +42967,9 @@ function sendToPty(
       ? { vcMeetingImTurnOrigin: opts.vcMeetingImTurnOrigin }
       : {}),
     ...(opts.turnCallerOpenId ? { turnCallerOpenId: opts.turnCallerOpenId } : {}),
+    enqueuedAt: typeof opts.enqueuedAt === 'number' && Number.isFinite(opts.enqueuedAt) && opts.enqueuedAt >= 0
+      ? opts.enqueuedAt
+      : Date.now(),
   };
   if (next.turnId && cancelledQueuedTurnIds.has(next.turnId)) return true;
   if (!initPromptMaterialized) {
@@ -42938,6 +42978,7 @@ function sendToPty(
     turnInputCommitDeferredForMaterialization.add(next);
     pendingMessages.push(next);
     coalescePendingScheduledInputs();
+    if (typeof publishWorkerQueueState === 'function' && publishedWorkerQueueState !== undefined) publishWorkerQueueState();
     log(`Queued message behind async init materialization (${pendingMessages.length} pending)`);
     return true;
   }
@@ -42948,12 +42989,14 @@ function sendToPty(
   if (cliRestartInProgress) {
     freshnessInputQueue.enqueueNormal(next);
     coalescePendingScheduledInputs();
+    if (typeof publishWorkerQueueState === 'function' && publishedWorkerQueueState !== undefined) publishWorkerQueueState();
     log(`Queued message while CLI backend is restarting (${pendingMessages.length} pending)`);
     return true;
   }
   if (!backend) {
     freshnessInputQueue.enqueueNormal(next);
     coalescePendingScheduledInputs();
+    if (typeof publishWorkerQueueState === 'function' && publishedWorkerQueueState !== undefined) publishWorkerQueueState();
     log(`Queued message while CLI backend is unavailable (${pendingMessages.length} pending)`);
     requestMissingBackendRecovery();
     return true;
@@ -43001,6 +43044,7 @@ function sendToPty(
     freshnessInputQueue.enqueueNormal(next);
   }
   coalescePendingScheduledInputs();
+  if (typeof publishWorkerQueueState === 'function' && publishedWorkerQueueState !== undefined) publishWorkerQueueState();
   // A new user message can REPLACE the running turn on CLIs with no usable
   // steer channel (see CliAdapter.preemptsOnNewMessage). Queue first, then
   // interrupt: the interrupt's async completion must never race the enqueue, or
@@ -59424,6 +59468,47 @@ function publishCliInputBacklog(): void {
   send({ type: 'cli_input_backlog', ...backlog });
 }
 
+type WorkerQueueState = Omit<Extract<WorkerToDaemon, { type: 'worker_queue_state' }>, 'type'>;
+
+function workerQueueStateKey(state: WorkerQueueState): string {
+  return `${state.pendingCount}:${state.oldestEnqueuedAt ?? 'null'}:${state.queueHandoffId ?? ''}`;
+}
+
+function workerQueueState(): WorkerQueueState {
+  let pendingCount = 0;
+  let oldestEnqueuedAt: number | null = null;
+  const scan = (items: ReadonlyArray<{ enqueuedAt?: number }> | undefined): void => {
+    if (!Array.isArray(items)) return;
+    pendingCount += items.length;
+    for (const item of items) {
+      const ts = item?.enqueuedAt;
+      if (typeof ts !== 'number' || !Number.isFinite(ts) || ts < 0) continue;
+      if (oldestEnqueuedAt === null || ts < oldestEnqueuedAt) oldestEnqueuedAt = ts;
+    }
+  };
+  scan(pendingMessages);
+  scan(pendingAdoptMessages);
+  scan(pendingRawInputs);
+  return {
+    pendingCount,
+    oldestEnqueuedAt: pendingCount > 0 ? oldestEnqueuedAt : null,
+    ...(lastCompletedQueueHandoffId ? { queueHandoffId: lastCompletedQueueHandoffId } : {}),
+  };
+}
+
+function publishWorkerQueueState(): void {
+  // Until init has materialized its opening/recovered/predecessor inputs, the
+  // three arrays are not authoritative. Stay silent so observe reports unknown
+  // instead of a false known-empty queue throughout a slow spawn. The 1s timer
+  // remains the fallback and starts publishing as soon as materialization ends.
+  if (!sessionId || !initPromptMaterialized) return;
+  const state = workerQueueState();
+  const key = workerQueueStateKey(state);
+  if (key === publishedWorkerQueueState) return;
+  publishedWorkerQueueState = key;
+  send({ type: 'worker_queue_state', ...state });
+}
+
 function frozenImReplyTurn(turnId: string): boolean {
   const appId = lastInitConfig?.larkAppId;
   const dataDir = process.env.SESSION_DATA_DIR;
@@ -59454,7 +59539,8 @@ function send(msg: WorkerToDaemon, origin?: CapturedSessionOrigin): void {
     return;
   }
   // Once init is done, every message goes out behind the backlog it was sent under.
-  if (publishedCliInputBacklog !== undefined && msg.type !== 'cli_input_backlog') publishCliInputBacklog();
+  if (publishedCliInputBacklog !== undefined && msg.type !== 'cli_input_backlog' && msg.type !== 'worker_queue_state') publishCliInputBacklog();
+  if (publishedWorkerQueueState !== undefined && msg.type !== 'worker_queue_state' && msg.type !== 'cli_input_backlog') publishWorkerQueueState();
   if (closeRequested && msg.type === 'final_output') {
     log('Dropped final_output after close fence');
     return;
@@ -61364,6 +61450,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         const recoveredAcceptedInputs = recoveredAcceptedEntries
           .map(entry => ({
             content: entry.content,
+            ...(typeof entry.enqueuedAt === 'number' && Number.isFinite(entry.enqueuedAt) && entry.enqueuedAt >= 0
+              ? { enqueuedAt: entry.enqueuedAt }
+              : {}),
             turnId: entry.turnId,
             replyTurnId: entry.replyTurnId,
             dispatchAttempt: entry.dispatchAttempt,
@@ -61519,6 +61608,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             // turn of a codex-app session could never absorb a follow-up steer.
             ...(msg.codexAppSteerable ? { codexAppSteerable: true } : {}),
             ...(initialNativeSessionTitle ? { nativeSessionTitle: initialNativeSessionTitle } : {}),
+            enqueuedAt: typeof msg.enqueuedAt === 'number' && Number.isFinite(msg.enqueuedAt) && msg.enqueuedAt >= 0
+              ? msg.enqueuedAt
+              : Date.now(),
             ...(initialNativeSessionTitlePrompt ? { nativeSessionTitlePrompt: initialNativeSessionTitlePrompt } : {}),
             // At-most-once (idempotency lease): tag the KEYED init prompt so a CLI
             // exit never replays it onto the auto-restarted CLI — while leaving a
@@ -61783,6 +61875,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         if (!initialTurnCancelled && msg.reconcileQueuedActivation?.evidenceRequired && msg.queuedActivationToken) {
           const item: PendingCliInput = {
             content: msg.reconcileQueuedActivation.submittedText ?? '',
+            ...(msg.enqueuedAt !== undefined ? { enqueuedAt: msg.enqueuedAt } : {}),
             turnId: msg.reconcileQueuedActivation.turnId,
             ...(msg.reconcileQueuedActivation.dispatchAttempt !== undefined
               ? { dispatchAttempt: msg.reconcileQueuedActivation.dispatchAttempt }
@@ -62260,6 +62353,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           codexAppInput,
           ...(msg.localImages?.length ? { localImages: msg.localImages } : {}),
           nativeSessionTitle: postSubmitNativeSessionTitle,
+          enqueuedAt: typeof msg.enqueuedAt === 'number' && Number.isFinite(msg.enqueuedAt) && msg.enqueuedAt >= 0
+            ? msg.enqueuedAt
+            : Date.now(),
         };
         // process.on('message') does not serialize async listeners. Hold the
         // per-worker queue across transcript mark + complete adapter write so
@@ -62298,6 +62394,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             ...(postSubmitNativeSessionTitle ? { nativeSessionTitle: postSubmitNativeSessionTitle } : {}),
             ...(msg.nativeSessionTitlePrompt ? { nativeSessionTitlePrompt: msg.nativeSessionTitlePrompt } : {}),
             ...(msg.turnCallerOpenId ? { turnCallerOpenId: msg.turnCallerOpenId } : {}),
+            ...(msg.enqueuedAt !== undefined ? { enqueuedAt: msg.enqueuedAt } : {}),
           });
           if (inputCommitted) {
             // Only an actually admitted successor revokes a held repair. A
@@ -62329,6 +62426,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           break;
         }
         enqueueMessage();
+      }
+      if (msg.queueHandoffId) {
+        lastCompletedQueueHandoffId = msg.queueHandoffId;
+        publishWorkerQueueState();
       }
       break;
     }
@@ -62694,6 +62795,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'raw_input': {
+      try {
+      if (!(typeof msg.enqueuedAt === 'number' && Number.isFinite(msg.enqueuedAt) && msg.enqueuedAt >= 0)) {
+        msg.enqueuedAt = Date.now();
+      }
       if (workerSessionEventScope?.currentBinding()?.authorizationPending) {
         freshnessInputQueue.enqueueRaw(msg);
         break;
@@ -62719,6 +62824,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           if (msg.followUpContent) {
             sendToPty(msg.followUpContent, msg.followUpTurnId, {
               codexAppInput: msg.followUpCodexAppInput,
+              ...(msg.followUpEnqueuedAt !== undefined ? { enqueuedAt: msg.followUpEnqueuedAt } : {}),
               ...(msg.followUpLocalImages?.length ? { localImages: msg.followUpLocalImages } : {}),
               trustedController: msg.trustedController,
               ...(msg.mojoLivePatch ? { mojoLivePatch: msg.mojoLivePatch } : {}),
@@ -62727,6 +62833,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         };
         const item: PendingCliInput = {
           content: msg.content,
+          ...(msg.enqueuedAt !== undefined ? { enqueuedAt: msg.enqueuedAt } : {}),
           ...(msg.turnId ? { turnId: msg.turnId } : {}),
           ...(msg.queuedActivationToken ? { queuedActivationToken: msg.queuedActivationToken } : {}),
         };
@@ -62753,6 +62860,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         if (msg.followUpContent) {
           sendToPty(msg.followUpContent, msg.followUpTurnId, {
             codexAppInput: msg.followUpCodexAppInput,
+            ...(msg.followUpEnqueuedAt !== undefined ? { enqueuedAt: msg.followUpEnqueuedAt } : {}),
             ...(msg.followUpLocalImages?.length ? { localImages: msg.followUpLocalImages } : {}),
             trustedController: msg.trustedController,
             ...(msg.mojoLivePatch ? { mojoLivePatch: msg.mojoLivePatch } : {}),
@@ -62846,6 +62954,12 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         if (startupInputGateHolds) void flushPending();
       } else {
         await deliverRawInput(msg);
+      }
+      } finally {
+        if (msg.queueHandoffId) {
+          lastCompletedQueueHandoffId = msg.queueHandoffId;
+          publishWorkerQueueState();
+        }
       }
       break;
     }
@@ -64277,6 +64391,8 @@ process.on('message', dispatchDaemonMessage);
 // The daemon starts every worker with an empty backlog.
 publishedCliInputBacklog = cliInputBacklogKey({ pending: false });
 setInterval(publishCliInputBacklog, 1_000).unref?.();
+publishedWorkerQueueState = '';
+setInterval(publishWorkerQueueState, 1_000).unref?.();
 // Runtime effort reporting cannot depend on a PTY redraw or a new model turn.
 const claudeEffortPollTimer = setInterval(publishClaudeEffortObservation, 1_000);
 claudeEffortPollTimer.unref?.();
