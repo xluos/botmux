@@ -6,6 +6,8 @@ import type { DurableAuxiliaryStateRecord, DurableCoordinationStore, DurableJson
 import {
   createDurableAuxiliaryGc,
   createDefaultAuxiliaryGcNamespaces,
+  DASHBOARD_SESSION_OUTBOX_GC_PREFIX,
+  DASHBOARD_SESSION_OUTBOX_RETENTION_GRACE_MS,
   DASHBOARD_SESSION_SID_GC_PREFIX,
   DASHBOARD_SESSION_TOK_GC_PREFIX,
   DASHBOARD_SESSION_RETENTION_GRACE_MS,
@@ -329,9 +331,9 @@ describe('unified durable auxiliary retention GC', () => {
 
     if (heldLease.kind === 'acquired') await store.releaseSessionLease(heldLease.lease);
 
-    // With maxDeletesPerPass=5 across 6 namespaces, terminal-route cannot starve webhook-idempotency!
+    // With maxDeletesPerPass=5 across 8 namespaces, terminal-route cannot starve webhook-idempotency!
     const fairRes = await gc.sweepOnce({ maxDeletesPerPass: 5 });
-    expect(fairRes.deleted).toBe(3); // 1 from terminal-route (fair share ceil(5/6)=1) + 2 from webhook-idempotency!
+    expect(fairRes.deleted).toBe(3); // 1 from terminal-route (fair share ceil(5/8)=1) + 2 from webhook-idempotency!
     expect(fairRes.byNamespace['terminal-route']?.deleted).toBe(1);
     expect(fairRes.byNamespace['webhook-idempotency']?.deleted).toBe(2);
 
@@ -343,15 +345,16 @@ describe('unified durable auxiliary retention GC', () => {
       ownerId: 'active-writer',
       leaseDurationMs: 10_000,
     });
+    // Fair share with 8 namespaces is ceil(20/8) = 3 attempts: 1 occupied (old-1) + 2 deleted (old-2, old-3).
     const nextRes = await gc.sweepOnce({ maxDeletesPerPass: 20 });
     expect(nextRes.skippedOccupied).toBe(1);
-    expect(nextRes.byNamespace['terminal-route']?.deleted).toBe(3);
+    expect(nextRes.byNamespace['terminal-route']?.deleted).toBe(2);
     expect(deletedKeys.has(remainingKey)).toBe(false);
     if (keyHeld.kind === 'acquired') await store.releaseSessionLease(keyHeld.lease);
 
     // Runtime wrapper drains the remaining rows across cursor wraps and stops
     // without leaking timers. The first pass resumes at the high-water cursor
-    // (old-4) and removes old-5, then wraps the cursor to the prefix start;
+    // (old-3) and removes old-4 and old-5, then wraps the cursor to the prefix start;
     // the released key old-1 (behind the high-water mark) is retried on pass 2.
     const runtime = startDurableAuxiliaryGcRuntime({
       store,
@@ -361,7 +364,8 @@ describe('unified durable auxiliary retention GC', () => {
       now: () => nowMs,
     });
     const runRes = await runtime.runNow();
-    expect(runRes.deleted).toBe(1);
+    expect(runRes.deleted).toBe(2);
+    expect(deletedKeys.has(`${TERMINAL_ROUTE_GC_PREFIX}old-4`)).toBe(true);
     expect(deletedKeys.has(`${TERMINAL_ROUTE_GC_PREFIX}old-5`)).toBe(true);
     expect(deletedKeys.has(remainingKey)).toBe(false);
     const runRes2 = await runtime.runNow();
@@ -579,7 +583,7 @@ describe('unified durable auxiliary retention GC', () => {
   }, 30_000);
 
   it('applies every namespace retention grace as a strict boundary with canonical key identity', async () => {
-    const nowMs = 53_000_000;
+    const nowMs = 200_000_000;
     const { store, deletedKeys } = createDeletableTestStore(() => nowMs);
     const tokHashIn = 'c'.repeat(43);
     const tokHashOut = 'd'.repeat(43);
@@ -620,6 +624,19 @@ describe('unified durable auxiliary retention GC', () => {
         prefix: DASHBOARD_SESSION_SID_GC_PREFIX, grace: DASHBOARD_SESSION_RETENTION_GRACE_MS,
         insideId: sidIdIn, outsideId: sidIdOut,
         value: (id, exp) => validDashboardSid(exp, 'revoked', id),
+      },
+      {
+        prefix: DASHBOARD_SESSION_OUTBOX_GC_PREFIX, grace: DASHBOARD_SESSION_OUTBOX_RETENTION_GRACE_MS,
+        insideId: 'sid-outbox-grace-in', outsideId: 'sid-outbox-grace-out',
+        value: (id, updatedAt) => ({
+          version: 1,
+          type: 'botmux.dashboard-session.revocation-outbox',
+          authSessionId: id,
+          reason: 'logout',
+          status: 'done',
+          createdAt: Math.max(0, updatedAt - 1_000),
+          updatedAt,
+        }),
       },
       {
         prefix: WEBHOOK_IDEMPOTENCY_GC_PREFIX, grace: WEBHOOK_IDEMPOTENCY_RETENTION_GRACE_MS,

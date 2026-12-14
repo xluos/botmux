@@ -8,8 +8,23 @@
  *   - 状态只有 6 个，用于分组；各人的流程词（在审 / 可合 …）写在自由文本 stage 里。
  */
 import type { Locale } from '../../i18n/types.js';
-import { chatAppLink, larkHosts, type Brand } from '../../im/lark/lark-hosts.js';
+import { chatAppLink, larkHosts, threadAppLink, type Brand } from '../../im/lark/lark-hosts.js';
 import { compactNoticeCard, escapeNoticeMarkdown, noticeItemLink, noticeMarkdownLink } from './notice-card.js';
+import type { BoardStep } from './steps.js';
+import { normalizeBoardCardConfig, type BoardCardConfig } from './task-board-config.js';
+
+export {
+  BOARD_STEP_LIMITS,
+  BOARD_STEP_STATUSES,
+  applyBoardStepUpdates,
+  boardStepsFromJson,
+  isBoardStepStatus,
+  normalizeBoardSteps,
+  parseBoardStepSpec,
+  parseBoardStepUpdateSpec,
+  summarizeBoardSteps,
+} from './steps.js';
+export type { BoardStep, BoardStepStatus, BoardStepSummary, BoardStepUpdate } from './steps.js';
 
 export const BOARD_STATES = ['decide', 'accept', 'active', 'waiting', 'done', 'closed'] as const;
 export type BoardState = typeof BOARD_STATES[number];
@@ -137,6 +152,8 @@ export interface BoardItem {
   parentSeq?: number;
   /** 管家写的「在等谁」（`--waiting-on`），如「PR 作者」「评审群双审」「外部团队」；没写时缺省。 */
   waitingOn?: string;
+  /** 显式分步骤进度；没有时 Dashboard 可用直接子任务派生。 */
+  steps?: BoardStep[];
 }
 
 export interface BoardEvent {
@@ -331,6 +348,8 @@ export function parseUnlinkSpec(raw: string): BoardUnlink | { error: string } {
 
 export interface LinkRenderContext {
   brand: Brand;
+  threadJumpMode?: BoardCardConfig['threadJumpMode'];
+  threadPosition?(threadId: string): number | undefined;
   /** Dashboard 对外基址（不含尾斜杠）；没有时 session 链接不渲染。 */
   dashboardBase?: string;
 }
@@ -351,10 +370,7 @@ export function linkUrl(link: BoardLink, ctx: LinkRenderContext): string | undef
       return chatAppLink(link.ref, ctx.brand);
     case 'thread': {
       const [chatId, threadId] = link.ref.split('/');
-      const host = larkHosts(ctx.brand).applink;
-      const chat = encodeURIComponent(chatId);
-      const thread = encodeURIComponent(threadId);
-      return `https://${host}/client/thread/open?open_chat_id=${chat}&open_thread_id=${thread}&openchatid=${chat}&openthreadid=${thread}&thread_position=-1`;
+      return chatId && threadId ? threadAppLink(chatId, threadId, ctx.brand, ctx.threadJumpMode, ctx.threadJumpMode === 'latest' ? ctx.threadPosition?.(threadId) : undefined) : undefined;
     }
     case 'session':
       return ctx.dashboardBase ? `${ctx.dashboardBase}/#/sessions?session=${encodeURIComponent(link.ref)}` : undefined;
@@ -404,9 +420,9 @@ export function effectivePrimaryChat(links: readonly BoardLink[], primaryChat?: 
   return (primaryChat ? chats.find(l => l.ref === primaryChat) : undefined) ?? chats[0];
 }
 
-/** 没有群、也没写无群原因：list / show / 页面据此标「缺群」，提醒管家补。 */
+/** 没有群/话题、也没写无群原因：list / show / 页面据此标「缺群」，提醒管家补。 */
 export function itemMissingChat(item: Pick<BoardItem, 'noChatReason'>, links: readonly BoardLink[]): boolean {
-  return !links.some(l => l.kind === 'chat') && !item.noChatReason?.trim();
+  return !links.some(l => l.kind === 'chat' || l.kind === 'thread') && !item.noChatReason?.trim();
 }
 
 /** 单项详情页的路径入口；Dashboard 收到后 302 到 `/#/board/<app>/<seq>`。 */
@@ -442,9 +458,12 @@ export interface StewardConfig {
   enabled: boolean;
   /** 管家所在群：owner 在这里交代任务，批次也送进这个群的 chat 级会话。 */
   chatId?: string;
+  dispatchChatId?: string;
+  workerBot?: string;
   guideMode?: StewardGuideMode;
   guideText?: string;
   taskBoardCard?: boolean;
+  boardCard?: BoardCardConfig;
   vars?: Record<string, string>;
   /**
    * botmux 拉新群时，新群里有管家的 owner 就把管家一起拉进去（管家只是进群，不发言、不开会话），
@@ -471,6 +490,8 @@ export interface StewardConfig {
    * 并给管家会话发一条合并的短通知。只提示，不改状态。默认关，只在打开时写 `true`。
    */
   taskHints?: boolean;
+  /** Antigravity 回合内同步看板，默认关，只在打开时写 `true`。 */
+  boardSyncHook?: boolean;
 }
 
 export const STEWARD_GUIDE_TEXT_MAX = 20_000;
@@ -488,7 +509,7 @@ export function normalizeStewardConfig(raw: unknown):
   if (raw === null || raw === undefined) return { ok: true, value: null };
   if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'steward 必须是对象' };
   const r = raw as Record<string, unknown>;
-  const known = new Set(['enabled', 'chatId', 'guideMode', 'guideText', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints', 'decisionCards', 'taskHints', 'taskBoardCard', 'vars']);
+  const known = new Set(['enabled', 'chatId', 'dispatchChatId', 'workerBot', 'guideMode', 'guideText', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints', 'decisionCards', 'taskHints', 'taskBoardCard', 'boardCard', 'boardSyncHook', 'vars']);
   const unknown = Object.keys(r).filter(k => !known.has(k));
   if (unknown.length) return { ok: false, reason: `steward 有未知字段：${unknown.join(', ')}` };
   if (r.enabled !== undefined && typeof r.enabled !== 'boolean') return { ok: false, reason: 'steward.enabled 必须是布尔值' };
@@ -510,6 +531,11 @@ export function normalizeStewardConfig(raw: unknown):
   if (r.taskBoardCard !== undefined && r.taskBoardCard !== null && typeof r.taskBoardCard !== 'boolean') {
     return { ok: false, reason: 'steward.taskBoardCard 必须是布尔值' };
   }
+  if (r.boardSyncHook !== undefined && r.boardSyncHook !== null && typeof r.boardSyncHook !== 'boolean') {
+    return { ok: false, reason: 'steward.boardSyncHook 必须是布尔值' };
+  }
+  const boardCard = normalizeBoardCardConfig(r.boardCard);
+  if (!boardCard.ok) return boardCard;
   let vars: Record<string, string> | undefined;
   if (r.vars !== undefined) {
     if (r.vars === null || typeof r.vars !== 'object' || Array.isArray(r.vars)) {
@@ -530,6 +556,20 @@ export function normalizeStewardConfig(raw: unknown):
     }
     chatId = r.chatId;
   }
+  let dispatchChatId: string | undefined;
+  if (r.dispatchChatId !== undefined && r.dispatchChatId !== null && r.dispatchChatId !== '') {
+    if (typeof r.dispatchChatId !== 'string' || !/^oc_[A-Za-z0-9_-]{1,128}$/.test(r.dispatchChatId)) {
+      return { ok: false, reason: 'steward.dispatchChatId 必须是 oc_ 开头的群 ID' };
+    }
+    dispatchChatId = r.dispatchChatId;
+  }
+  let workerBot: string | undefined;
+  if (r.workerBot !== undefined && r.workerBot !== null && r.workerBot !== '') {
+    if (typeof r.workerBot !== 'string' || !/^cli_[A-Za-z0-9_-]{1,128}$/.test(r.workerBot)) {
+      return { ok: false, reason: 'steward.workerBot 必须是 cli_ 开头的 App ID' };
+    }
+    workerBot = r.workerBot;
+  }
   let guideMode: StewardGuideMode | undefined;
   if (r.guideMode !== undefined && r.guideMode !== null) {
     if (r.guideMode !== 'append' && r.guideMode !== 'replace') return { ok: false, reason: 'steward.guideMode 只能是 append 或 replace' };
@@ -548,6 +588,8 @@ export function normalizeStewardConfig(raw: unknown):
   const value: StewardConfig = {
     enabled,
     ...(chatId ? { chatId } : {}),
+    ...(dispatchChatId ? { dispatchChatId } : {}),
+    ...(workerBot ? { workerBot } : {}),
     ...(guideMode && guideMode !== 'append' ? { guideMode } : {}),
     ...(guideText ? { guideText } : {}),
     ...(r.autoJoinNewGroups === false ? { autoJoinNewGroups: false } : {}),
@@ -555,12 +597,15 @@ export function normalizeStewardConfig(raw: unknown):
     ...(r.decisionCards === false ? { decisionCards: false } : {}),
     ...(r.closeHints === true ? { closeHints: true } : {}),
     ...(r.taskHints === true ? { taskHints: true } : {}),
+    ...(r.boardSyncHook === true ? { boardSyncHook: true } : {}),
     ...(r.taskBoardCard === true ? { taskBoardCard: true } : {}),
+    ...(boardCard.value ? { boardCard: boardCard.value } : {}),
     ...(vars ? { vars } : {}),
   };
-  if (!value.enabled && !value.chatId && !value.guideMode && !value.guideText
+  if (!value.enabled && !value.chatId && !value.dispatchChatId && !value.workerBot && !value.guideMode && !value.guideText
     && value.autoJoinNewGroups !== false && value.autoJoinSoloGroups !== true && value.closeHints !== true
-    && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true && !value.vars) {
+    && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true
+    && value.boardSyncHook !== true && !value.boardCard && !value.vars) {
     return { ok: true, value: null };
   }
   return { ok: true, value };
@@ -588,6 +633,11 @@ export function stewardDecisionCardsOn(cfg: StewardConfig | undefined): cfg is S
 /** 私聊任务看板卡片只在管家可用并明确开启时发送。 */
 export function stewardTaskBoardCardOn(cfg: StewardConfig | undefined): cfg is StewardConfig & { chatId: string } {
   return stewardReady(cfg) && cfg.taskBoardCard === true;
+}
+
+/** 回合同步也支持私聊看板，因此无需配置管家群。 */
+export function stewardBoardSyncHookOn(cfg: StewardConfig | undefined): cfg is StewardConfig & { enabled: true; boardSyncHook: true } {
+  return cfg?.enabled === true && cfg.boardSyncHook === true;
 }
 
 /** 后台巡检开着：管家开着、选了管家群（通知要有地方投）、且打开了 closeHints。 */
@@ -622,12 +672,15 @@ const GUIDE_PRESET_ZH = `你是 owner 的管家，帮 owner 推进他交代的�
 - 每次开工先看 \`botmux board pending\`（owner 已提交、你还没标记执行的决定），再看 \`botmux board list\`。
 
 ## 接任务（owner 在管家群里交代事情时）
-- 每件要跟的事建一项，**必须带上这件事所在的飞书群**：\`botmux board add <标题> --key <去重键> --link chat=oc_… --link pr=owner/repo#12\`。
+- 每件要跟的事建一项，**关联这件事所在的飞书群或话题**：\`botmux board add <标题> --key <去重键> --link chat=oc_… --link pr=owner/repo#12\`。
   群名会自动查出来当标签；挂多个群（任务群 + 几个 PR 评审群）时第一个是主群，owner 在看板上点「进群」打开的就是它，要换用 \`--primary-chat oc_…\`。
-  确实没有群（只有 issue、还没开工、你自己处理）：写明原因 \`--no-chat "<原因>"\`，看板上显示「无群：<原因>」。
-  群查不到时会拒绝写入：先核对群 ID；确实要先写上，加 \`--allow-unverified-chat\`（看板上标「未核实」）。
+  有可靠话题 ID（omt_…）时，把 \`--link thread=oc_…/omt_…\` 放在首条关联；派活时再挂执行群和执行话题。
+  只有既没有群也没有话题时才写 \`--no-chat "<原因>"\`。
+- 建项按本轮结果选状态：已派活用 active，已交付待核对用 accept，等人确认或拍板用 waiting 并写 \`--waiting-on\`，本轮已结案且无需跟进用 done 沉入历史。
+- 群查不到时会拒绝写入：先核对群 ID；确实要先写上，加 \`--allow-unverified-chat\`（看板上标「未核实」）。
 - 已经有的用 \`botmux board set\` 更新，不重复建。\`botmux board list\` 里标「缺群」的项，补上群（\`set <编号> --link chat=oc_…\`）或无群原因。交代得不清楚的，先在群里问清楚。
 - 大任务拆成几步时，每一步建一项挂到大任务下面：\`--parent <大任务编号>\`（可以多层，\`--parent none\` 取消）。父子是「它是我的一部分」，依赖（\`--depends-on\`）是「等它先做完」：一项不能依赖自己的上级。子任务都结束后，看板会标出大任务「可以收尾」，核对后把大任务改成 done。
+- 多步骤任务同时维护显式步骤进度，让 owner 在看板一眼看清全局：\`--step "需求确认=done" --step "开发实现=active:正在补齐测试" --step "联调验收"\`（最多 20 步，状态 pending / active / done / blocked / skipped）；局部推进用 \`botmux board set <编号> --step-status "开发实现=done" --step-status "3=active"\`，也可按 id 或 1-based 序号定位，\`--clear-steps\` 清空。没写显式步骤时看板会把直接子任务自动映射成进度条；写了显式步骤就以它为准。
 
 ## 推进
 - 默认用你自己的 bot 身份到相关群发消息推进：\`botmux send --chat-id <群> --top-level --mention <open_id:名字> "…"\`。
@@ -695,12 +748,15 @@ const GUIDE_PRESET_EN = `You are the owner's steward. You push forward the devel
 - Every time you start, check \`botmux board pending\` (decisions the owner submitted that you have not marked handled), then \`botmux board list\`.
 
 ## Taking a task (when the owner asks for something in the steward chat)
-- Create one item per thing to track, and **always link the Feishu chat where the work happens**: \`botmux board add <title> --key <dedupe key> --link chat=oc_… --link pr=owner/repo#12\`.
+- Create one item per thing to track, and **link the Feishu chat or topic where the work happens**: \`botmux board add <title> --key <dedupe key> --link chat=oc_… --link pr=owner/repo#12\`.
   The chat name is looked up and used as the label. With several chats (task chat plus PR review chats) the first one is the main chat, which the owner's "Open chat" button opens; change it with \`--primary-chat oc_…\`.
-  If there really is no chat (only an issue, not started yet, or you handle it yourself), say why: \`--no-chat "<reason>"\`; the board shows "No chat: <reason>".
-  A chat that cannot be found is rejected: check the chat ID first; to write it anyway, add \`--allow-unverified-chat\` (shown as "Unverified").
+  When you have a confirmed topic ID (omt_…), put \`--link thread=oc_…/omt_…\` first; when dispatching, also link the execution chat and topic.
+  Use \`--no-chat "<reason>"\` only when there is neither a chat nor a topic to link.
+- Pick the initial state from the turn's outcome: active for dispatched work, accept for work delivered for review, waiting with \`--waiting-on\` for an outstanding confirmation or decision, and done for work fully resolved this turn. Done items go to history.
+- A chat that cannot be found is rejected: check the chat ID first; to write it anyway, add \`--allow-unverified-chat\` (shown as "Unverified").
 - Update existing items with \`botmux board set\` instead of creating duplicates. For items marked "missing chat" in \`botmux board list\`, add the chat (\`set <n> --link chat=oc_…\`) or a no-chat reason. Ask in the chat first if the request is unclear.
 - When a big task splits into steps, create one item per step under it: \`--parent <big task n>\` (several levels are fine; \`--parent none\` detaches). Parent/child means "it is part of me"; a dependency (\`--depends-on\`) means "wait for it to finish first", so an item cannot depend on its own parent. Once all children have ended, the board marks the parent "ready to wrap up"; verify, then set the parent to done.
+- Maintain explicit steps for multi-step work so the owner can see overall progress at a glance: \`--step "Confirm scope=done" --step "Implement=active:adding tests" --step "Verify"\` (at most 20; statuses pending / active / done / blocked / skipped). Advance one step with \`botmux board set <n> --step-status "Implement=done" --step-status "3=active"\`; targets can be ids, exact labels or 1-based ordinals, and \`--clear-steps\` clears them. Without explicit steps the board derives a progress bar from direct children; explicit steps take precedence.
 
 ## Pushing work forward
 - By default, post as your own bot in the relevant chat: \`botmux send --chat-id <chat> --top-level --mention <open_id:name> "…"\`.
@@ -834,10 +890,36 @@ export function stewardGuidePreset(locale: Locale, cfg?: StewardConfig): string 
 }
 
 /**
+ * 「私聊需求入口」条件段：只有显式配置了派活群/接活 bot（steward 新字段或
+ * vars 同名键）时才出现在默认 guide 中，让 Dashboard 两个选择框的值真正进入
+ * 内置规则。段内 {{派活群}}/{{接活bot}}/{{owner}} 由 composeStewardGuide
+ * 统一替换；未配置入口的旧管家拿不到这段，提示词与以前一致。
+ */
+function stewardEntryFlowSection(locale: Locale, cfg?: StewardConfig): string {
+  const hasDispatch = Boolean(cfg?.dispatchChatId || cfg?.vars?.['派活群']);
+  const hasWorker = Boolean(cfg?.workerBot || cfg?.vars?.['接活bot']);
+  if (!hasDispatch && !hasWorker) return '';
+  if (locale === 'en') {
+    return `## Private-chat request entry (dispatch group and worker bot configured)
+- Requests the owner sends in this private chat are the entry point for new work: do not create the task topic in this DM. First run \`botmux bots list --chat-id {{派活群}}\` and find the row whose \`larkAppId\` is \`{{接活bot}}\`; use that row's observer-scoped \`openId\` (\`ou_…\`) for \`--mention\`, never the \`cli_…\` App ID itself.
+- Send a top-level seed in the dispatch group with \`botmux send --chat-id {{派活群}} --top-level "<request>"\`. Reply into the returned root message id (\`om_…\`) with \`botmux send --into <om_…> --mention <ou_…:WorkerName> "<handoff>"\` to form the task topic and hand it to the worker. Then run \`botmux topic show <om_…> --format json\` and read the native thread id (\`omt_…\`) from the result link's \`open_thread_id\` query parameter.
+- Create the board item with \`--key thread:<omt_…> --link thread={{派活群}}/<omt_…>\` so its title and task state stay bound to that exact topic. Only a group-level task that does not create a topic uses \`--link chat={{派活群}}\`. Report progress and the board link back to the owner in this DM; the unfinished-task card stays in this private chat.
+- To mention the owner, use \`{{owner}}\` (the owner open_id as seen by this bot).
+- If a value remains a literal \`{{...}}\` or is reported as unset, the entry configuration is incomplete: do not guess IDs; ask the owner to set the dispatch group and worker bot in the Dashboard steward section.`;
+  }
+  return `## 私聊需求入口（已配置派活群和接活 bot）
+- owner 在和你的私聊里直接提的需求是新任务入口：不要把任务话题建在这个私聊里。先运行 \`botmux bots list --chat-id {{派活群}}\`，找到 \`larkAppId\` 为 \`{{接活bot}}\` 的那一行；用这一行在本 app 视角下的 \`openId\`（\`ou_…\`）作为 \`--mention\` 的 @ 身份，不要把 \`cli_…\` App ID 直接传给 \`--mention\`。
+- 用 \`botmux send --chat-id {{派活群}} --top-level "<需求>"\` 在派活群发顶层种子消息；再用返回的话题根消息 id（\`om_…\`）执行 \`botmux send --into <om_…> --mention <ou_…:接活bot名字> "<交接内容>"\`，在话题里交接给接活 bot。随后用 \`botmux topic show <om_…> --format json\`，从结果 \`link\` 的 \`open_thread_id\` 参数读取原生话题 id（\`omt_…\`）。
+- 用 \`--key thread:<omt_…> --link thread={{派活群}}/<omt_…>\` 建看板项，让标题链接和任务状态都绑定到这个具体话题；只有不建话题的群级任务才用 \`--link chat={{派活群}}\`。进展和看板链接回到这个私聊向 owner 回执，未完成任务卡片仍常驻本私聊。
+- 需要 @ owner 时用 \`{{owner}}\`（本 bot 视角的 owner open_id）。
+- 某个值仍是字面 \`{{...}}\` 或被列为未设置变量时，说明入口配置不全：不要猜 ID，先请 owner 在 Dashboard 管家分组补全派活群和接活 bot。`;
+}
+
+/**
  * guide 输出 = 预置 +（追加 | 替换）。追加时去掉预置里「owner 没有写推进标准」那一节的
  * 占位正文，让自定义整段接在后面——通常自定义里写的就是推进标准。
  */
-export function composeStewardGuide(cfg: StewardConfig | undefined, locale: Locale): string {
+export function composeStewardGuide(cfg: StewardConfig | undefined, locale: Locale, ownerOpenId?: string): string {
   const preset = stewardGuidePreset(locale, cfg);
   const custom = cfg?.guideText?.trim();
   let text: string;
@@ -848,8 +930,26 @@ export function composeStewardGuide(cfg: StewardConfig | undefined, locale: Loca
     const head = (cut >= 0 ? preset.slice(0, cut) : preset).trimEnd();
     text = `${head}\n\n${CUSTOM_HEADING[locale]}\n${custom}`;
   }
+  // 无自定义规则时，把条件入口段插到预置「接任务 / Taking a task」一节前；
+  // 有自定义文本时规则由用户文本承载（其中同名占位符仍走下面的固定来源替换）。
+  if (!custom) {
+    const entrySection = stewardEntryFlowSection(locale, cfg);
+    if (entrySection) {
+      const anchor = locale === 'en' ? '## Taking a task (' : '## 接任务（';
+      const at = text.indexOf(anchor);
+      text = at >= 0
+        ? `${text.slice(0, at)}${entrySection}\n\n${text.slice(at)}`
+        : `${entrySection}\n\n${text}`;
+    }
+  }
   const missing = new Set<string>();
+  const automatic: Record<string, string | undefined> = {
+    '派活群': cfg?.dispatchChatId,
+    '接活bot': cfg?.workerBot,
+    owner: ownerOpenId,
+  };
   const rendered = text.replace(STEWARD_VAR_PLACEHOLDER, (match, key: string) => {
+    if (Object.hasOwn(automatic, key) && automatic[key]) return automatic[key]!;
     if (cfg?.vars && Object.hasOwn(cfg.vars, key)) return cfg.vars[key]!;
     missing.add(key);
     return match;
@@ -924,7 +1024,7 @@ export interface BatchMessageInput {
   timeZone?: string;
 }
 
-function formatClock(ms: number, timeZone?: string): string {
+export function formatBoardClock(ms: number, timeZone?: string): string {
   try {
     const parts = new Intl.DateTimeFormat('en-CA', {
       timeZone, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
@@ -1007,7 +1107,7 @@ export function formatBatchEntries(
  */
 export function formatBatchMessage(input: BatchMessageInput): string {
   const zh = input.locale !== 'en';
-  const when = formatClock(input.createdAt, input.timeZone);
+  const when = formatBoardClock(input.createdAt, input.timeZone);
   const head = zh
     ? `【决策看板 · 批次 #${input.batchId}】${input.authorName} ${when} 提交了 ${input.entries.length} 项决定。`
       + '按 `botmux board guide` 里「执行一批决定」一节逐项执行，每项做完运行 `botmux board history <编号> --handled "做了什么、结果"`。'

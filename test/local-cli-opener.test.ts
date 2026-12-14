@@ -123,6 +123,40 @@ describe('local-cli-opener', () => {
     });
   });
 
+  it('executes the instance-bound Codex Home when the ambient home is different', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-bound-home-cli-'));
+    try {
+      const bin = join(root, 'codex fixture');
+      writeFileSync(bin, '#!/bin/sh\nprintf "%s|%s" "$CODEX_HOME" "$*"\n', { mode: 0o700 });
+      const home = join(root, "pool home' with quote");
+      const result = buildLocalCliOpenCommand(ds({
+        workingDir: root,
+        session: {
+          ...ds().session,
+          cliPathOverride: bin,
+          cliConfigDir: '/wrong-frozen-home',
+          cliInstanceBinding: {
+            version: 1,
+            source: 'pool',
+            instanceId: 'instance-a',
+            cliId: 'codex',
+            codexHome: home,
+            authMode: 'isolated',
+          },
+        },
+      }), { mode: 'resume' });
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error(result.error);
+      const output = execFileSync('/bin/sh', ['-c', result.command], {
+        encoding: 'utf8',
+        env: { ...process.env, CODEX_HOME: '/wrong-ambient-home' },
+      });
+      expect(output).toBe(`${home}|resume native'id`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('keeps a Pi resume command that points at the session\'s own dir, and nothing looser', () => {
     const session = ds({ session: { ...ds().session, cliId: 'pi', cliSessionId: undefined } });
     const open = (raw: string) => buildLocalCliOpenCommand(session, {
@@ -1018,6 +1052,115 @@ describe('local-cli-opener', () => {
         });
         if (unset.ok) {
           expect(unset.command).not.toContain('/srv/ambient-qoder');
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+  });
+
+  describe('atomcode', () => {
+    it('supports atomcode in LOCAL_CLI_IDS and builds quoted resume commands without acp- prefix', () => {
+      expect(LOCAL_CLI_IDS).toContain('atomcode');
+      expect(supportsLocalCliOpen('atomcode')).toBe(true);
+
+      const canonical = buildLocalCliOpenCommand(ds({
+        session: { ...ds().session, cliId: 'atomcode', cliSessionId: "acp---help'bad" },
+      }), {
+        mode: 'resume',
+        adapterFactory: (id) => createCliAdapterSync(id, '/bin/echo'),
+      });
+      expect(canonical).toEqual({
+        ok: true,
+        command: "cd '/tmp/project'\\''s dir' && atomcode resume '--help'\\''bad'",
+      });
+
+      const spaceForm = buildLocalCliOpenCommand(ds({
+        session: { ...ds().session, cliId: 'atomcode', cliSessionId: "native'id" },
+      }), {
+        mode: 'resume',
+        adapterFactory: () => ({ buildResumeCommand: () => "atomcode resume native'id" }),
+      });
+      expect(spaceForm).toEqual({
+        ok: true,
+        command: "cd '/tmp/project'\\''s dir' && atomcode resume 'native'\\''id'",
+      });
+
+      const bareQuoted = buildLocalCliOpenCommand(ds({
+        session: { ...ds().session, cliId: 'atomcode', cliSessionId: 'uuid-123' },
+      }), {
+        mode: 'resume',
+        adapterFactory: (id) => createCliAdapterSync(id, '/bin/echo'),
+      });
+      expect(bareQuoted).toEqual({
+        ok: true,
+        command: "cd '/tmp/project'\\''s dir' && atomcode resume 'uuid-123'",
+      });
+    });
+
+    it('rejects malformed or shell-injected atomcode resume commands', () => {
+      const session = ds({ session: { ...ds().session, cliId: 'atomcode', cliSessionId: 'acp-uuid-123' } });
+      for (const raw of [
+        "atomcode resume 'uuid-123'; touch /tmp/pwn",
+        "atomcode resume 'uuid-123'\ntouch /tmp/pwn",
+        "atomcode resume 'uuid-123' --extra",
+        "atomcode resume ''",
+        "atomcode resume 'a''b'",
+        'atomcode --resume uuid-123',
+        "atomcode --resume 'uuid-123'",
+        'atomcode://resume/uuid-123',
+      ]) {
+        const result = buildLocalCliOpenCommand(session, {
+          mode: 'resume',
+          adapterFactory: () => ({ buildResumeCommand: () => raw }),
+        });
+        expect(result).toMatchObject({ ok: false, error: 'missing_resume_id' });
+      }
+    });
+
+    it('injects ATOMCODE_HOME and honours envUnset without leaking secrets', () => {
+      vi.stubEnv('ATOMCODE_HOME', '/srv/ambient-atomcode');
+      try {
+        const explicit = buildLocalCliOpenCommand(ds({
+          session: { ...ds().session, cliId: 'atomcode', cliSessionId: 'acp-atom-sess-1' },
+          initConfig: {
+            cliId: 'atomcode',
+            env: {
+              ATOMCODE_HOME: "/srv/atomcode bot's",
+              ATOMCODE_API_KEY: 'key-do-not-leak',
+              SECRET_TOKEN: 'secret-do-not-leak',
+            },
+          } as DaemonSession['initConfig'],
+        }), {
+          mode: 'resume',
+          adapterFactory: (id) => createCliAdapterSync(id, '/bin/echo'),
+        });
+        expect(explicit).toEqual({
+          ok: true,
+          command: "cd '/tmp/project'\\''s dir' && ATOMCODE_HOME='/srv/atomcode bot'\\''s' atomcode resume 'atom-sess-1'",
+        });
+        if (explicit.ok) {
+          expect(explicit.command).not.toContain('key-do-not-leak');
+          expect(explicit.command).not.toContain('secret-do-not-leak');
+        }
+
+        const unset = buildLocalCliOpenCommand(ds({
+          session: { ...ds().session, cliId: 'atomcode', cliSessionId: 'acp-atom-sess-1' },
+          initConfig: {
+            cliId: 'atomcode',
+            env: {},
+            envUnset: ['ATOMCODE_HOME'],
+          } as DaemonSession['initConfig'],
+        }), {
+          mode: 'resume',
+          adapterFactory: (id) => createCliAdapterSync(id, '/bin/echo'),
+        });
+        expect(unset).toEqual({
+          ok: true,
+          command: "cd '/tmp/project'\\''s dir' && env -u ATOMCODE_HOME atomcode resume 'atom-sess-1'",
+        });
+        if (unset.ok) {
+          expect(unset.command).not.toContain('/srv/ambient-atomcode');
         }
       } finally {
         vi.unstubAllEnvs();

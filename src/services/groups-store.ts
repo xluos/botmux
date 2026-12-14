@@ -10,9 +10,15 @@
  * proxy selection happens at the route layer.
  */
 import { getBot, getBotClient, getOwnerOpenId } from '../bot-registry.js';
+import { config } from '../config.js';
+import { fetchDaemonIpc } from '../core/daemon-ipc-auth.js';
+import { extractLarkBusinessCode } from '../im/lark/lark-errors.js';
 import { withLarkCallTimeout } from '../im/lark/lark-get.js';
 import { larkGet, listChatBotMembers, getLarkErrorCode } from '../im/lark/client.js';
+import { listOnlineDaemons, type OnlineDaemonInfo } from '../utils/daemon-discovery.js';
 import { logger } from '../utils/logger.js';
+import { classifyThrownAddOutcome, describeThrownAddError, type InviteAddOutcome } from '../utils/invite-outcome.js';
+import { knownBotAppIds } from './known-bot-app-ids.js';
 
 export interface ChatBrief {
   chatId: string;
@@ -97,8 +103,11 @@ export async function botInChat(larkAppId: string, chatId: string): Promise<bool
       getBotClient(larkAppId),
       `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/is_in_chat`,
     );
-    if (res.code === 0 || res.code === undefined) return !!res.data?.is_in_chat;
-    return BOT_OUT_OF_CHAT_CODES.has(res.code) ? false : undefined;
+    if (res?.code === 0) {
+      const membership = res.data?.is_in_chat;
+      return typeof membership === 'boolean' ? membership : undefined;
+    }
+    return BOT_OUT_OF_CHAT_CODES.has(res?.code) ? false : undefined;
   } catch (error) {
     const code = getLarkErrorCode(error);
     return code !== undefined && BOT_OUT_OF_CHAT_CODES.has(code) ? false : undefined;
@@ -533,6 +542,81 @@ export async function botProvablyOwnsChat(larkAppId: string, chatId: string): Pr
   }
 }
 
+export type LocalBotOnlyChatProof =
+  | { ok: true; multiBot: boolean; onlinePeers: OnlineDaemonInfo[] }
+  | { ok: false; reason: 'not_bot_owned' | 'multi_bot_unverified' };
+
+/**
+ * Prove that every Bot in a group is under this machine's control. The legacy
+ * one-Bot check remains the fast path. For multiple Bots, only an online local
+ * daemon's authenticated membership answer counts as evidence: configured but
+ * offline Bots, observed names and historical sessions are not proof. If any
+ * member Bot cannot be accounted for, the exact-count check fails closed.
+ */
+export async function proveLocalBotOnlyChat(larkAppId: string, chatId: string): Promise<LocalBotOnlyChatProof> {
+  if (await botProvablyOwnsChat(larkAppId, chatId)) {
+    return { ok: true, multiBot: false, onlinePeers: [] };
+  }
+  try {
+    const res: any = await larkGet(
+      getBotClient(larkAppId),
+      `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`,
+      {},
+      { timeoutMs: 10_000 },
+    );
+    const chat = res.code === 0 ? res.data : undefined;
+    const botCount = Number(chat?.bot_count);
+    if (!chat || chat.chat_status !== 'normal' || (chat.chat_mode !== 'group' && chat.chat_mode !== 'topic')
+      || chat.owner_id || chat.owner_id_type || String(chat.agent_count) !== '0'
+      || !Number.isSafeInteger(botCount) || botCount <= 1) {
+      return { ok: false, reason: 'not_bot_owned' };
+    }
+
+    const known = knownBotAppIds({ dataDir: config.session.dataDir, strict: true });
+    known.add(larkAppId);
+    const online = listOnlineDaemons(config.session.dataDir, { strict: true });
+    const relevant = online.filter(daemon => daemon.larkAppId === larkAppId || known.has(daemon.larkAppId));
+    const descriptorsByApp = new Map<string, OnlineDaemonInfo[]>();
+    for (const daemon of relevant) {
+      const rows = descriptorsByApp.get(daemon.larkAppId) ?? [];
+      rows.push(daemon);
+      descriptorsByApp.set(daemon.larkAppId, rows);
+    }
+    // A stale alias or a second live daemon is not another Bot. More
+    // importantly, two different endpoints for one app make ownership and the
+    // later disband executor ambiguous, so never cherry-pick one descriptor.
+    if ([...descriptorsByApp.values()].some(rows => rows.length !== 1)) {
+      return { ok: false, reason: 'multi_bot_unverified' };
+    }
+    const localPeers = relevant.filter(daemon => daemon.larkAppId !== larkAppId);
+    const ownMembership = await botInChat(larkAppId, chatId);
+    if (ownMembership !== true) return { ok: false, reason: 'multi_bot_unverified' };
+
+    const verified = await Promise.all(localPeers.map(async daemon => {
+      try {
+        const response = await fetchDaemonIpc(
+          daemon.ipcPort,
+          `/api/groups/${encodeURIComponent(chatId)}/membership`,
+          { signal: AbortSignal.timeout(10_000) },
+        );
+        const body = await response.json().catch(() => undefined) as { inChat?: unknown } | undefined;
+        return response.ok && body?.inChat === true ? daemon : undefined;
+      } catch {
+        return undefined;
+      }
+    }));
+    const onlinePeers = new Map(
+      verified.filter((daemon): daemon is OnlineDaemonInfo => !!daemon)
+        .map(daemon => [daemon.larkAppId, daemon]),
+    );
+    return onlinePeers.size + 1 === botCount
+      ? { ok: true, multiBot: true, onlinePeers: [...onlinePeers.values()] }
+      : { ok: false, reason: 'multi_bot_unverified' };
+  } catch {
+    return { ok: false, reason: 'multi_bot_unverified' };
+  }
+}
+
 /**
  * Get a shareable join link for a chat — the link others can click to *join*
  * the group, unlike the applink:// "open chat" URL which only works for members
@@ -607,7 +691,13 @@ export async function disbandChat(
     }
     return { ok: true };
   } catch (e: any) {
-    return { ok: false, error: e?.message ?? String(e) };
+    // Axios/SDK HTTP non-2xx throws before the business body is returned; the
+    // code lives on response.data.code (232009/230002 can arrive as HTTP 400)
+    // while e.message is generic. Preserve it so callers can tell "already
+    // gone" from a real failure.
+    const code = extractLarkBusinessCode(e);
+    const message = e?.message ?? String(e);
+    return { ok: false, error: code !== undefined ? `${message} (code: ${code})` : message };
   }
 }
 
@@ -631,7 +721,9 @@ export async function leaveChat(
     }
     return { ok: true };
   } catch (e: any) {
-    return { ok: false, error: e?.message ?? String(e) };
+    const code = extractLarkBusinessCode(e);
+    const message = e?.message ?? String(e);
+    return { ok: false, error: code !== undefined ? `${message} (code: ${code})` : message };
   }
 }
 
@@ -641,16 +733,19 @@ export async function leaveChat(
  * Returns per-id result derived from the API's invalid_id_list.
  *
  * On total failure (network error, non-zero code) every id reports the same
- * error so the caller can present a uniform per-id status.
+ * error so the caller can present a uniform per-id status. Each failure carries
+ * a structured `outcome`: `rejected` for a definitive API answer (non-zero
+ * business code / invalid id), `unknown` for a thrown transport/HTTP failure
+ * where the server may have committed the write despite the lost response.
  */
 export async function addBotToChat(
   proxyLarkAppId: string,
   chatId: string,
   targetLarkAppIds: string[],
-): Promise<{ id: string; ok: boolean; error?: string }[]> {
+): Promise<Array<{ id: string; ok: boolean; error?: string; outcome?: InviteAddOutcome }>> {
   if (targetLarkAppIds.length === 0) return [];
   const client = getBotClient(proxyLarkAppId);
-  const out: { id: string; ok: boolean; error?: string }[] = [];
+  const out: { id: string; ok: boolean; error?: string; outcome?: InviteAddOutcome }[] = [];
   try {
     const res: any = await (client as any).im.v1.chatMembers.create({
       path: { chat_id: chatId },
@@ -659,16 +754,23 @@ export async function addBotToChat(
     });
     if (res.code !== 0 && res.code !== undefined) {
       const errMsg = `${res.msg ?? 'unknown'} (code: ${res.code})`;
-      for (const id of targetLarkAppIds) out.push({ id, ok: false, error: errMsg });
+      for (const id of targetLarkAppIds) out.push({ id, ok: false, error: errMsg, outcome: 'rejected' });
       return out;
     }
     const invalid = new Set<string>(res.data?.invalid_id_list ?? []);
     for (const id of targetLarkAppIds) {
-      out.push(invalid.has(id) ? { id, ok: false, error: 'invalid_id' } : { id, ok: true });
+      out.push(invalid.has(id)
+        ? { id, ok: false, error: 'invalid_id', outcome: 'rejected' }
+        : { id, ok: true });
     }
   } catch (e: any) {
-    const msg = e?.message ?? String(e);
-    for (const id of targetLarkAppIds) out.push({ id, ok: false, error: msg });
+    // Classify the thrown SDK/HTTP error structurally: an explicit 4xx or a
+    // numeric business rejection is a definitive `rejected` (preserve the
+    // response's code/msg); network loss / timeout / abort / 5xx are `unknown`
+    // because the add may have committed server-side.
+    const outcome = classifyThrownAddOutcome(e);
+    const msg = describeThrownAddError(e);
+    for (const id of targetLarkAppIds) out.push({ id, ok: false, error: msg, outcome });
   }
   return out;
 }

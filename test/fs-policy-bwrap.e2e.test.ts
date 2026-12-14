@@ -14,28 +14,28 @@
  *      TOCTOU). Fixed by ALWAYS masking a reachable deny (worker pre-creates
  *      the mountpoint so the empty mask always binds).
  *  (c) 0755/0644 masks were themselves listable (`ls`/`cat` succeeded on the
- *      empty mask). Fixed with mode 000 → for a NON-root uid the access command
- *      fails; a root uid (CAP_DAC_OVERRIDE) can still list, but the mask is empty
- *      so no real content leaks either way (emptiness is the guarantee).
+ *      empty mask). Fixed with mode 000 + dropping CAP_DAC_OVERRIDE in every
+ *      direct sandbox, so even namespace-root cannot traverse the mask.
  *
  * This runs the compiler exactly as the worker does: resolve symlinks, split
  * file- vs dir-shaped denies, mode-000 the empty sources, pre-create missing
  * mask mountpoints, then invoke bwrap.
  */
+import { compileHostBwrap, hostBwrap, hostBwrapLaunch } from './helpers/host-bwrap.js';
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, rmdirSync, writeFileSync, mkdirSync, chmodSync, realpathSync, existsSync, statSync, lstatSync, readlinkSync, readFileSync, symlinkSync } from 'node:fs';
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
 import { tmpdir, homedir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { buildFsPolicy, compileToBwrap } from '../src/adapters/cli/fs-policy.js';
+import { prepareDirectSandbox } from '../src/adapters/backend/sandbox.js';
+import { allowsLarkCliOwnKeys, buildFsPolicy, resolveLarkCliLinuxStoreDir, resolveSandboxLarkCliDataDirPin } from '../src/adapters/cli/fs-policy.js';
 import { createOhMyPiAdapter, ompSessionDir } from '../src/adapters/cli/oh-my-pi.js';
 import { sessionSkillManifestPath } from '../src/core/skills/manifest-store.js';
 import { sessionSkillSnapshotRoot, snapshotSessionSkills, type SkillSnapshotTrust } from '../src/core/skills/snapshot.js';
 
 const bwrapUsable = process.platform === 'linux'
-  && spawnSync('sh', ['-c', 'command -v bwrap'], { stdio: 'ignore' }).status === 0
-  && spawnSync('bwrap', [
+  && spawnSync(hostBwrap(), [
     '--tmpfs', '/', '--proc', '/proc', '--dev', '/dev',
     '--ro-bind', '/usr', '/usr', '--ro-bind', '/bin', '/bin',
     ...(existsSync('/lib') ? ['--ro-bind', '/lib', '/lib'] : []),
@@ -85,7 +85,7 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
       if (r.access !== 'deny') continue;
       try { if (statSync(r.path).isFile()) filePaths.add(r.path); } catch { /* absent → dir mask */ }
     }
-    const compiled = compileToBwrap(policy, { symlinks, emptyDir, emptiesDir, filePaths, chdir: join(S, 'proj') });
+    const compiled = compileHostBwrap(policy, { symlinks, emptyDir, emptiesDir, filePaths, chdir: join(S, 'proj') });
     chmodSync(emptyDir, 0o000);
     for (const f of compiled.emptyFiles) writeFileSync(f.path, '', { mode: 0o000 });
     // Mirror the worker: pre-create missing mask mountpoints (leaf + ancestors).
@@ -100,7 +100,7 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
   }
 
   function run(args: string[], cmd: string) {
-    const r = spawnSync('bwrap', [...args, '/bin/sh', '-c', cmd], { encoding: 'utf8' });
+    const r = spawnSync(...hostBwrapLaunch([...args, '/bin/sh', '-c', cmd]), { encoding: 'utf8' });
     return { status: r.status, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
   }
 
@@ -121,6 +121,30 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
   // the measurements (root hides it; Node and Bun fail alike).
   afterAll(() => rmSandboxScratch(S));
 
+  it('host attachments cannot be remounted writable inside the sandbox', () => {
+    const bucket = join(S, 'botmux-home/data/host-attachments/cli_e2e');
+    const attachment = join(bucket, 'original.txt');
+    mkdirSync(bucket, { recursive: true });
+    writeFileSync(attachment, 'original');
+    const { args } = build({});
+    const result = run(args, [
+      'command -v mount >/dev/null && command -v unshare >/dev/null || exit 1',
+      `test "$(cat ${JSON.stringify(attachment)})" = original || exit 1`,
+      'echo SANDBOX_READY',
+      `mount -o remount,rw,bind ${JSON.stringify(bucket)}; echo remount=$?`,
+      `(echo changed > ${JSON.stringify(attachment)}); echo write=$?`,
+      // 用 `unshare -U` 而非 `-Ur`：后者还要写 uid_map，root + --cap-drop ALL 下会在
+      // 写映射阶段独立失败，守卫被摘除时 unshare= 仍非零而假绿；-U 只触发 NEWUSER 闸门。
+      'unshare -U true; echo unshare=$?',
+    ].join('\n'));
+    expect(result.out).toMatch(/^SANDBOX_READY$/m);
+    expect(result.status, result.out).toBe(0);
+    for (const op of ['remount', 'write', 'unshare']) {
+      expect(result.out).toMatch(new RegExp(`^${op}=[1-9][0-9]*$`, 'm'));
+    }
+    expect(readFileSync(attachment, 'utf8')).toBe('original');
+  });
+
   it('readWrite: reads AND writes the project', () => {
     const { args } = build({});
     expect(run(args, `cat ${JSON.stringify(join(S, 'proj/readme.md'))}`).status).toBe(0);
@@ -131,6 +155,20 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
     const { args } = build({});
     expect(run(args, `cat ${JSON.stringify(join(S, 'ref/doc.md'))}`).status).toBe(0);
     expect(run(args, `echo x > ${JSON.stringify(join(S, 'ref/hack'))}`).status).not.toBe(0);
+  });
+
+  it('keeps document delivery evidence private and immutable under a broad data grant', () => {
+    const data = join(S, 'botmux-home/data');
+    const root = join(data, 'lark-document-delivery-v1');
+    const record = join(root, 'request.json');
+    mkdirSync(root, { recursive: true });
+    writeFileSync(record, 'HOST-CREATION-PROVENANCE');
+    const { args } = build({ readWrite: [data, join(root, 'nested')] });
+    expect(run(args, `cat ${JSON.stringify(record)}`).out).not.toContain('HOST-CREATION-PROVENANCE');
+    expect(run(args, `echo forged > ${JSON.stringify(record)}`).status).not.toBe(0);
+    expect(run(args, `mkdir -p ${JSON.stringify(join(root, 'nested'))}`).status).not.toBe(0);
+    expect(readFileSync(record, 'utf8')).toBe('HOST-CREATION-PROVENANCE');
+    expect(run(args, `echo ordinary > ${JSON.stringify(join(data, 'ordinary.txt'))}`).status).toBe(0);
   });
 
   it('per-session ready-signal trail: OWN file is writable at the kernel level, a sibling trail is not', () => {
@@ -228,8 +266,8 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
     const go = join(S, 'proj/work/go-live');
     rmSync(go, { force: true });
     const { args } = build({}, { sessionOwnedReadonlyRoots: [snapshot] });
-    const child = spawn('bwrap', [...args, '/bin/sh', '-c',
-      `while [ ! -e ${JSON.stringify(go)} ]; do sleep 0.05; done; cat ${JSON.stringify(join(snapshot, 'live/SKILL.md'))}`]);
+    const child = spawn(...hostBwrapLaunch([...args, '/bin/sh', '-c',
+      `while [ ! -e ${JSON.stringify(go)} ]; do sleep 0.05; done; cat ${JSON.stringify(join(snapshot, 'live/SKILL.md'))}`]));
     let out = '';
     child.stdout.on('data', d => { out += d; });
     child.stderr.on('data', d => { out += d; });
@@ -244,24 +282,18 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
     expect(out).toContain('LIVE-V1');
   });
 
-  it('deny DIR (existing): real content unreadable, and mask empty/unlistable for non-root (root may list but sees nothing real)', () => {
+  it('deny DIR (existing): real content unreadable, and the empty mask is unlistable after capabilities are dropped', () => {
     const dir = join(S, 'proj/secrets');
     const { args } = build({ deny: [dir] });
     const read = run(args, `cat ${JSON.stringify(join(dir, 'key.txt'))}`);
     expect(read.status).not.toBe(0);
     expect(read.out).not.toContain('TOPSECRET');
-    // The mask is a mode-000 empty tmpfs. For a NON-root uid the kernel's DAC check
-    // makes `ls` itself fail; but root bypasses DAC (CAP_DAC_OVERRIDE) and can still
-    // traverse a 000 dir — and the sandboxed process here is root (no uid drop). The
-    // real guarantee in BOTH cases is that no real entry leaks: the mask replaced the
-    // host dir with an empty one, so key.txt must be absent regardless of ls status.
+    // The mask is a mode-000 empty directory. Every direct sandbox drops ALL
+    // capabilities (including CAP_DAC_OVERRIDE), so root can no longer traverse
+    // it either. Independently of ls status, no real entry may ever be visible.
     const ls = run(args, `ls -A ${JSON.stringify(dir)}`);
-    if (process.getuid?.() === 0) {
-      expect(ls.status).toBe(0);            // root traverses the 000 mask…
-      expect(ls.out).not.toContain('key.txt'); // …but the mask is empty — no real content
-    } else {
-      expect(ls.status).not.toBe(0);        // non-root: DAC blocks listing the 000 dir
-    }
+    expect(ls.status).not.toBe(0);
+    expect(ls.out).not.toContain('key.txt');
   });
 
   it('deny DIR (existing): NOT writable — regression guard for the writable-tmpfs bug', () => {
@@ -493,6 +525,95 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
     expect(existsSync(join(store, 'appsecret_cli_evil.enc'))).toBe(false);
     rmSync(xdg, { recursive: true, force: true });
   });
+
+  it.each(['default', 'custom', 'no-transport', 'withhold'] as const)(
+    '真实 bwrap 中的条件式 lark-cli wrapper 与共享密钥隔离 (%s)', mode => {
+      const fixture = mkdtempSync(join(S, 'lark-wrapper-'));
+      const home = join(fixture, 'home');
+      const personal = join(fixture, 'personal tools');
+      const config = join(personal, 'config');
+      const personalData = join(personal, 'data');
+      const share = join(home, '.local/share');
+      const custom = join(fixture, 'custom');
+      const raw = mode === 'custom' ? join(fixture, 'custom-link') : undefined;
+      const restricted = mode === 'no-transport' || mode === 'withhold';
+      const physicalLocal = raw ? join(fixture, 'physical-local') : null;
+      const physicalShare = physicalLocal ? join(physicalLocal, 'share') : share;
+      if (raw && physicalLocal) {
+        mkdirSync(home, { recursive: true });
+        mkdirSync(physicalShare, { recursive: true });
+        // symlink 挂在 ~/.local（而非基线规则直接命中的 ~/.local/share），避免
+        // relocateSymlinkedBaselineRules 代迁 deny 规则，确保漏传 larkCliLinuxDefaultStore 必红。
+        symlinkSync(physicalLocal, join(home, '.local'));
+        symlinkSync(custom, raw);
+      }
+      mkdirSync(config, { recursive: true });
+      writeFileSync(join(config, 'profile'), 'personal-profile\n');
+      for (const data of [personalData, physicalShare, ...(raw ? [custom] : [])]) {
+        const store = join(data, 'lark-cli');
+        mkdirSync(store, { recursive: true });
+        writeFileSync(join(store, 'master.key'), 'fixture-master\n');
+        writeFileSync(join(store, 'appsecret_cli_e2e.enc'), data === personalData ? 'personal-key\n' : 'shared-own-key\n');
+        if (data !== personalData) writeFileSync(join(store, 'appsecret_cli_other.enc'), 'sibling-key\n');
+      }
+
+      const wrapper = join(personal, 'lark-cli');
+      writeFileSync(wrapper, [
+        '#!/bin/sh', 'set -e',
+        'if [ -z "$LARKSUITE_CLI_CONFIG_DIR" ]; then export LARKSUITE_CLI_CONFIG_DIR="$1/config"; fi',
+        'if [ -z "$LARKSUITE_CLI_DATA_DIR" ]; then export LARKSUITE_CLI_DATA_DIR="$1/data"; fi',
+        'printf "%s\\n" "$LARKSUITE_CLI_CONFIG_DIR" "$LARKSUITE_CLI_DATA_DIR"',
+        'cat "$LARKSUITE_CLI_CONFIG_DIR/profile"',
+        'shift',
+        'for store do',
+        '  if cat "$store/appsecret_cli_other.enc" 2>/dev/null; then exit 1; fi',
+        'done',
+        // 受限会话即使以 root 读取空文件挂载，也不能读到宿主密钥的任何字节。
+        'for key in master.key appsecret_cli_e2e.enc; do',
+        '  cat "$LARKSUITE_CLI_DATA_DIR/lark-cli/$key" 2>/dev/null || :',
+        'done',
+      ].join('\n'), { mode: 0o755 });
+
+      const flags = { larkTransportEnabled: mode !== 'no-transport', withholdSendCredential: mode === 'withhold' };
+      const defaultStore = realpathSync(resolveLarkCliLinuxStoreDir(undefined, home));
+      const selectedStore = realpathSync(resolveLarkCliLinuxStoreDir(raw, home));
+      const workingDir = join(S, 'proj');
+      const botmuxHome = join(S, 'botmux-home');
+      const dataDir = join(botmuxHome, 'data');
+      const policy = buildFsPolicy({
+        platform: 'linux', homeDir: home, botmuxHome, sessionDataDir: dataDir, workingDir,
+        botHome: join(botmuxHome, 'bots/cli_e2e'), currentAppId: 'cli_e2e', sessionId: mode,
+        redirectedCliData: true, ...flags, larkCliLinuxStore: selectedStore, larkCliLinuxDefaultStore: defaultStore,
+        userPaths: { readOnly: [wrapper, config, personalData, ...(raw ? [physicalShare, custom] : [])] },
+      });
+      policy.rules = policy.rules.filter(rule => rule.access === 'deny' || existsSync(rule.path));
+      const pin = resolveSandboxLarkCliDataDirPin({
+        rawEnvDataDir: raw, canonicalStore: selectedStore, sandboxHome: home, allowDefaultUnset: allowsLarkCliOwnKeys(flags),
+      });
+      const plan = prepareDirectSandbox({
+        sessionId: mode, dataDir, home, policy, chdir: workingDir, cliBin: wrapper,
+        cliArgs: [personal, ...new Set([join(share, 'lark-cli'), defaultStore, selectedStore])],
+        larkCliDataDir: pin.mode === 'set' ? pin.path : null,
+      });
+      expect(plan).not.toBeNull();
+      try {
+        const result = spawnSync(plan!.bin, plan!.args, {
+          encoding: 'utf8', timeout: 15_000,
+          // default 模式下特意注入脏继承值，证明 bwrap 确实发出了 --unsetenv（如清空持久 tmux server 遗留）。
+          env: { PATH: '/usr/bin:/bin', LARKSUITE_CLI_DATA_DIR: raw ?? '/stale-inherited-lark-data' },
+        });
+        expect(result.status, result.stderr).toBe(0);
+        const expectedData = restricted ? share : raw ? custom : personalData;
+        expect(result.stdout.split('\n')).toEqual([
+          config, expectedData, 'personal-profile',
+          ...(restricted ? [] : ['fixture-master', raw ? 'shared-own-key' : 'personal-key']), '',
+        ]);
+      } finally {
+        plan!.cleanup();
+        rmSync(fixture, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('LINUX keystore NESTED in BOT_HOME + no-transport + hostile user RW (KERNEL-level): master.key/siblings STILL hidden (nested-authority regression)', () => {
     // The reproduced escape at the kernel level: LARKSUITE_CLI_DATA_DIR=<BOT_HOME> so the

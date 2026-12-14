@@ -77,24 +77,23 @@ function assertRpcTerminalDrivesContinuation(errorCode: string) {
 }
 
 describe('CodexRpcEngine — happy-path lifecycle against a fake app-server', () => {
-  it('publishes the real app-server PID to the runtime lease hook', async () => {
-    const spawned: number[] = [];
-    const engine = makeEngine({ onAppServerSpawn: pid => spawned.push(pid) });
-    await engine.start();
-    expect(spawned).toEqual([engine.appServerPid]);
-    await engine.stopAndWait();
-  });
-
-  it('applies the final launch fence before creating the app-server child', async () => {
-    const spawnProcess = vi.fn();
-    const engine = makeEngine({
-      beforeSpawn: () => { throw new Error('launch-entry-changed'); },
-    }, {
-      validateServiceTier: async () => ({ ok: true }),
-      spawnProcess: spawnProcess as any,
+  it('captures launch identity only after asynchronous preparation finishes', async () => {
+    let release!: (result: { ok: true }) => void;
+    let entered!: () => void;
+    const gate = new Promise<{ ok: true }>(resolve => { release = resolve; });
+    const began = new Promise<void>(resolve => { entered = resolve; });
+    const beforeSpawn = vi.fn();
+    const engine = makeEngine({ beforeSpawn }, {
+      validateServiceTier: () => { entered(); return gate; },
+      spawnProcess: (command, args, options) => spawn(command, args, options),
     });
-    await expect(engine.start()).rejects.toThrow('launch-entry-changed');
-    expect(spawnProcess).not.toHaveBeenCalled();
+    const starting = engine.start();
+    await began;
+    expect(beforeSpawn).not.toHaveBeenCalled();
+    release({ ok: true });
+    await starting;
+    expect(beforeSpawn).toHaveBeenCalledOnce();
+    await engine.stopAndWait();
   });
 
   it('does not spawn after stop wins a pre-spawn service-tier wait', async () => {
@@ -769,6 +768,26 @@ describe('CodexRpcEngine — happy-path lifecycle against a fake app-server', ()
     const tid = await engine.resumeThread('thread-persisted-42');
     expect(tid).toBe('thread-persisted-42');
     engine.stop();
+  }, 20_000);
+
+  it('parks only the exact acknowledged native turn without another turn/start', async () => {
+    const path = join(tmpdir(), `botmux-native-park-${process.pid}-${Date.now()}.jsonl`);
+    const terminals: unknown[] = [];
+    const engine = makeEngine({ env: { ...process.env, FAKE_WAIT_INTERRUPT: '1', FAKE_RPC_REQUESTS_FILE: path },
+      onTurnTerminal: terminal => terminals.push(terminal) });
+    try {
+      await engine.start(); await engine.startThread();
+      const native = await engine.sendTurn('plan then park', owner('park-parent', 1));
+      expect(await engine.interruptExactNativeTurn('wrong-thread', native.nativeTurnId)).toBe('refused');
+      expect(await engine.interruptExactNativeTurn(engine.activeThreadId!, 'wrong-turn')).toBe('refused');
+      expect(await engine.interruptExactNativeTurn(engine.activeThreadId!, native.nativeTurnId)).toBe('sent');
+      await vi.waitFor(() => expect(terminals).toHaveLength(1));
+      expect(terminals[0]).toMatchObject({ identity: { turnId: 'park-parent', dispatchAttempt: 1 }, status: 'aborted' });
+      expect(await engine.interruptExactNativeTurn(engine.activeThreadId!, native.nativeTurnId)).toBe('refused');
+      const messages = readFileSync(path, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      expect(messages.filter(message => message.method === 'turn/start')).toHaveLength(1);
+      expect(messages.filter(message => message.method === 'turn/interrupt')).toHaveLength(1);
+    } finally { engine.stop(); rmSync(path, { force: true }); }
   }, 20_000);
 
   it('bridges requestUserInput server requests to the host callback', async () => {

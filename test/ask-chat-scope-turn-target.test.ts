@@ -35,7 +35,7 @@ import {
   setExplicitAskSessionChecker,
   submitCustomReply,
 } from '../src/core/ask-broker.js';
-import { askResponseBody, parseAskBody, registerAskForResponse, verifiedAskMention } from '../src/core/ask-api.js';
+import { askResponseBody, noWaitUnsupportedReason, parseAskBody, registerAskForResponse, verifiedAskMention } from '../src/core/ask-api.js';
 import { authorizeSessionScopedIpc, bindSessionScopedIpcIdentity } from '../src/core/daemon-ipc-session-auth.js';
 import { createExplicitAskContinuation, explicitAskOriginIsLive, explicitAskSessionBound } from '../src/core/explicit-ask-continuation.js';
 import { frozenReplyContextForTurn } from '../src/core/reply-target.js';
@@ -49,6 +49,8 @@ import * as sessionControllers from '../src/core/session-controller.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { NATIVE_STANDALONE_ASK_ORIGIN } from '../src/core/ask-types.js';
+import { isHookPermissionAsk } from '../src/core/ask-hook/types.js';
+import { getHookAdapter } from '../src/core/ask-hook/registry.js';
 
 // 执行 daemon.ts 里真实的 handleAskRequest，配真实 broker / 显式 ask 回执 / 飞书发卡器，
 // 只把飞书发送接口换成记录器：断言卡片实际发到哪、文字答复能否结算。
@@ -115,6 +117,7 @@ describe('chat-scope 会话里 ask 卡片跟随发起 turn 的冻结回复目标
       jsonRes: (_res: unknown, status: number, payload: unknown) => { responses.push({ status, payload }); },
       parseAskBody,
       NATIVE_STANDALONE_ASK_ORIGIN,
+      isHookPermissionAsk, getHookAdapter,
       findActiveBySessionId: (id: string) => id === ds.session.sessionId ? ds : undefined,
       shouldReturnAskStartupNotReady: () => false,
       isTrustedHostIpcRequest: () => true,
@@ -151,6 +154,28 @@ describe('chat-scope 会话里 ask 卡片跟随发起 turn 的冻结回复目标
     const done: Promise<void> = handler({}, { destroyed: false, once: () => {}, off: () => {} });
     return { done, responses };
   }
+
+  it('forces a standalone card for --no-wait so the ask survives turn finalization', async () => {
+    const ds = chatScopeSession({ status: 'active' });
+    const captured: any[] = [];
+    const fakeContinuation = {
+      registerPending: async (input: any) => {
+        captured.push(input);
+        return { status: 'pending', requestId: input.requestId, askId: 'ask-x', cardMessageId: 'om_x' };
+      },
+    };
+    const { done, responses } = post(ds, askBody(TURN, { noWait: true }), {
+      noWaitUnsupportedReason,
+      // Even when the normal inline reply-card target would be used, no-wait
+      // must strip it so the card is standalone and stays actionable.
+      replyCardAskTarget: () => ({ turnId: TURN, dispatchAttempt: 1 }),
+      explicitAskContinuation: fakeContinuation as any,
+    });
+    await done;
+    expect(responses).toEqual([{ status: 200, payload: expect.objectContaining({ status: 'pending' }) }]);
+    expect(captured).toHaveLength(1);
+    expect(captured[0]!.replyCardTarget).toBeUndefined();
+  });
 
   it.each(['none', 'document lookup', 'before registration', 'waiting for answer', 'pending reservation'])(
     'routes a native question with no legacy thread mirror; replaces runtime during %s', async replace => {

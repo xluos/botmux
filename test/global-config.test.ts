@@ -164,6 +164,34 @@ describe('global dashboard config', () => {
     expect(readGlobalConfig().dashboard).toEqual({ autoCompactEnabled: false });
   });
 
+  it('validates an absolute auto-compaction token cap in dashboard settings', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      dashboard: {
+        autoCompactEnabled: true,
+        autoCompactThreshold: 75,
+        autoCompactMaxTokens: 250_000,
+      },
+    }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().dashboard).toEqual({
+      autoCompactEnabled: true,
+      autoCompactThreshold: 75,
+      autoCompactMaxTokens: 250_000,
+    });
+
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      dashboard: { autoCompactEnabled: true, autoCompactMaxTokens: 0 },
+    }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().dashboard).toEqual({ autoCompactEnabled: true });
+
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      dashboard: { autoCompactEnabled: true, autoCompactMaxTokens: 1.5 },
+    }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().dashboard).toEqual({ autoCompactEnabled: true });
+  });
+
   it('uses an absolute operator-provided global config path', () => {
     const shared = join(home, 'control', 'config.json');
     mkdirSync(dirname(shared), { recursive: true });
@@ -564,6 +592,30 @@ describe('global dashboard config', () => {
     }
   });
 
+  it('round-trips sessionTmpRoot and the default-off idle retention setting', () => {
+    expect(readGlobalConfig().sessionTmpRoot).toBeUndefined();
+    expect(readGlobalConfig().sessionTmpIdleMaxDays).toBeUndefined();
+    mergeGlobalConfig({ sessionTmpRoot: '~/session-tmp', sessionTmpIdleMaxDays: 7 });
+    expect(readGlobalConfig()).toMatchObject({ sessionTmpRoot: '~/session-tmp', sessionTmpIdleMaxDays: 7 });
+    expect(JSON.parse(readFileSync(globalConfigPath(), 'utf8'))).toMatchObject({ sessionTmpIdleMaxDays: 7 });
+    mergeGlobalConfig({ sessionTmpRoot: null, sessionTmpIdleMaxDays: null });
+    expect(readGlobalConfig().sessionTmpRoot).toBeUndefined();
+    expect(readGlobalConfig().sessionTmpIdleMaxDays).toBeUndefined();
+    expect(readGlobalConfig().sessionTmpRootHistory).toEqual(['~/session-tmp']);
+  });
+
+  it('keeps session temp defaults for malformed hand-edited values', () => {
+    for (const [root, days] of [['relative', '7'], ['~other/tmp', -1], [42, 1.5]] as const) {
+      writeFileSync(globalConfigPath(), JSON.stringify({ sessionTmpRoot: root, sessionTmpIdleMaxDays: days }));
+      invalidateGlobalConfigCache();
+      expect(readGlobalConfig().sessionTmpRoot).toBeUndefined();
+      expect(readGlobalConfig().sessionTmpIdleMaxDays).toBeUndefined();
+    }
+    writeFileSync(globalConfigPath(), JSON.stringify({ sessionTmpIdleMaxDays: 0 }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().sessionTmpIdleMaxDays).toBe(0);
+  });
+
   it('preserves separator whitespace in groupNamePrefix', () => {
     writeFileSync(globalConfigPath(), JSON.stringify({ groupNamePrefix: '  [AI] ' }));
     expect(readGlobalConfig().groupNamePrefix).toBe('  [AI] ');
@@ -697,9 +749,13 @@ describe('global dashboard config', () => {
     expect(isWorkflowFeatureEnabled()).toBe(true); // blank ⇒ fall through to config (enabled)
   });
 
-  it('multi-topic orchestration defaults ON and supports config/env opt-out', () => {
-    expect(isMultiTopicOrchestrationEnabled()).toBe(true);
+  it('multi-topic orchestration defaults OFF and supports config/env opt-in', () => {
+    expect(isMultiTopicOrchestrationEnabled()).toBe(false);
     expect(readGlobalConfig().multiTopic).toBeUndefined();
+
+    mergeGlobalConfig({ multiTopic: { enabled: true } });
+    expect(readGlobalConfig().multiTopic).toEqual({ enabled: true });
+    expect(isMultiTopicOrchestrationEnabled()).toBe(true);
 
     mergeGlobalConfig({ multiTopic: { enabled: false } });
     expect(readGlobalConfig().multiTopic).toEqual({ enabled: false });
@@ -711,11 +767,11 @@ describe('global dashboard config', () => {
     expect(isMultiTopicOrchestrationEnabled()).toBe(false);
   });
 
-  it('ignores a non-boolean multiTopic.enabled and preserves the default ON', () => {
+  it('ignores a non-boolean multiTopic.enabled and preserves the default OFF', () => {
     writeFileSync(globalConfigPath(), JSON.stringify({ multiTopic: { enabled: 'no' } }));
     invalidateGlobalConfigCache();
     expect(readGlobalConfig().multiTopic).toBeUndefined();
-    expect(isMultiTopicOrchestrationEnabled()).toBe(true);
+    expect(isMultiTopicOrchestrationEnabled()).toBe(false);
   });
 
   it('keeps codexNotifier strictly disabled by default', () => {
@@ -1062,11 +1118,31 @@ describe('global sessionCleanup config', () => {
     });
   });
 
+  it('keeps the 14-day (336h) threshold', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      sessionCleanup: { enabled: true, olderThanHours: 336 },
+    }));
+    expect(readGlobalConfig().sessionCleanup).toEqual({ enabled: true, olderThanHours: 336 });
+  });
+
+  it('keeps the 30-day (720h) threshold', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      sessionCleanup: { enabled: true, olderThanHours: 720 },
+    }));
+    expect(readGlobalConfig().sessionCleanup).toEqual({ enabled: true, olderThanHours: 720 });
+  });
+
   it('drops an unsupported olderThanHours but keeps the rest', () => {
     writeFileSync(globalConfigPath(), JSON.stringify({
       sessionCleanup: { enabled: true, olderThanHours: 12, intervalMinutes: 15 },
     }));
     expect(readGlobalConfig().sessionCleanup).toEqual({ enabled: true, intervalMinutes: 15 });
+
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      sessionCleanup: { enabled: true, olderThanHours: 100 },
+    }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().sessionCleanup).toEqual({ enabled: true });
   });
 
   it('drops a sub-floor intervalMinutes and floors a fractional one', () => {
@@ -1147,11 +1223,11 @@ describe('dispatch task-tree card switch (multiTopic.taskTreeCard)', () => {
   });
 
   it('projects the resolved switches into pane env as strings, resolving the card from the passed env', () => {
-    // No config file: defaults (multiTopic ON, card OFF, workflow OFF).
+    // No config file: defaults (multiTopic OFF, card OFF, workflow OFF).
     const off = paneSwitchEnv({});
     expect(off).toEqual({
       BOTMUX_WORKFLOW_ENABLED: 'false',
-      BOTMUX_MULTI_TOPIC_ENABLED: 'true',
+      BOTMUX_MULTI_TOPIC_ENABLED: 'false',
       BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED: 'false',
     });
     // Env override (the value the worker actually passes through) flips only

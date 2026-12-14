@@ -71,6 +71,8 @@ export const CLI_MODEL_CHOICES: Readonly<Record<CliId, readonly string[] | undef
     'kimi-k2.7-code',
   ],
   'grok': [
+    'grok-4.7',
+    'grok-4.7-build-fast',
     'grok-4.6',
     'grok-4.5',
   ],
@@ -90,6 +92,7 @@ export const CLI_MODEL_CHOICES: Readonly<Record<CliId, readonly string[] | undef
     'gpt-5.5-ptu',
   ],
   'minimax': [
+    'minimax/MiniMax-M4',
     'minimax/MiniMax-M3.1-Flash',
     'minimax/MiniMax-M3.1-Flash-Preview',
     'minimax/MiniMax-M3',

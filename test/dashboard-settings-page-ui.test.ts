@@ -15,6 +15,8 @@ import {
   SettingsBody,
   SettingsNav,
   SettingsPage,
+  SessionTmpIdleMaxDaysRow,
+  SessionTmpRootRow,
   TimeZoneRow,
   UpdateBadge,
   UpdateCard,
@@ -229,6 +231,66 @@ describe('GroupNamePrefixRow & WorktreeRootRow', () => {
   });
 });
 
+describe('Multi-topic default in settings parse', () => {
+  it('resolves an absent/non-boolean multiTopic.enabled to off and preserves explicit true', () => {
+    expect(parseSettings({}).multiTopic?.enabled).toBe(false);
+    expect(parseSettings({ multiTopic: {} }).multiTopic?.enabled).toBe(false);
+    expect(parseSettings({ multiTopic: { enabled: 'yes' } }).multiTopic?.enabled).toBe(false);
+    expect(parseSettings({ multiTopic: { enabled: false } }).multiTopic?.enabled).toBe(false);
+    expect(parseSettings({ multiTopic: { enabled: true } }).multiTopic?.enabled).toBe(true);
+  });
+});
+
+describe('Session temporary directory settings', () => {
+  it('parses safe defaults and persisted values', () => {
+    expect(parseSettings({}).sessionTmpRoot).toBe('');
+    expect(parseSettings({}).sessionTmpIdleMaxDays).toBe(0);
+    expect(parseSettings({ sessionTmpRoot: '/data00/session-tmp', sessionTmpIdleMaxDays: 7 })).toMatchObject({
+      sessionTmpRoot: '/data00/session-tmp', sessionTmpIdleMaxDays: 7,
+    });
+    expect(parseSettings({ sessionTmpRoot: 42, sessionTmpIdleMaxDays: -1 })).toMatchObject({
+      sessionTmpRoot: '', sessionTmpIdleMaxDays: 0,
+    });
+  });
+
+  it('edits and clears the backing root while showing only the saved value', () => {
+    const onSave = vi.fn();
+    const r = mount(React.createElement(SessionTmpRootRow, { value: '', disabled: false, onSave }));
+    const input = () => r.root.findByProps({ 'data-input': 'sessionTmpRoot' });
+    const save = () => r.root.findByProps({ 'data-action': 'session-tmp-root-save' });
+    expect(save().props.disabled).toBe(true);
+    act(() => input().props.onChange({ currentTarget: { value: ' /data00/session-tmp ' } }));
+    act(() => save().props.onClick());
+    expect(onSave).toHaveBeenCalledWith('/data00/session-tmp');
+    act(() => r.update(React.createElement(SessionTmpRootRow, { value: '/data00/session-tmp', disabled: false, onSave })));
+    expect(r.root.findByProps({ 'data-session-tmp-root-hint': true }).children.join('')).toContain('/data00/session-tmp');
+    act(() => input().props.onChange({ currentTarget: { value: '' } }));
+    act(() => input().props.onKeyDown({ key: 'Enter', preventDefault: vi.fn() }));
+    expect(onSave).toHaveBeenLastCalledWith('');
+  });
+
+  it('accepts non-negative integer days, saves zero as off, and rejects invalid drafts', () => {
+    const onSave = vi.fn();
+    const r = mount(React.createElement(SessionTmpIdleMaxDaysRow, { value: 0, disabled: false, onSave }));
+    const input = () => r.root.findByProps({ 'data-input': 'sessionTmpIdleMaxDays' });
+    const save = () => r.root.findByProps({ 'data-action': 'session-tmp-idle-save' });
+    expect(save().props.disabled).toBe(true);
+    for (const invalid of ['', '-1', '1.5']) {
+      act(() => input().props.onChange({ currentTarget: { value: invalid } }));
+      expect(save().props.disabled).toBe(true);
+      act(() => save().props.onClick());
+    }
+    expect(onSave).not.toHaveBeenCalled();
+    act(() => input().props.onChange({ currentTarget: { value: '7' } }));
+    act(() => save().props.onClick());
+    expect(onSave).toHaveBeenCalledWith(7);
+    act(() => r.update(React.createElement(SessionTmpIdleMaxDaysRow, { value: 7, disabled: false, onSave })));
+    act(() => input().props.onChange({ currentTarget: { value: '0' } }));
+    act(() => save().props.onClick());
+    expect(onSave).toHaveBeenLastCalledWith(0);
+  });
+});
+
 describe('HttpProxyRow & OAuthRedirectBaseRow', () => {
   it('HttpProxyRow matches server-side normalizeHttpProxy and saves/validates/clears', () => {
     for (const value of [
@@ -426,6 +488,63 @@ describe('SettingsBody switches, nav order, and SettingsPage task-routing reconc
     return { settings, onSave, renderer };
   }
 
+  function renderOverloadThresholds(enterMemUsedFrac: number) {
+    const view = renderBody({ hostOverloadAlert: { enterMemUsedFrac, enterLoadRatio: 1.55 } });
+    const [loadInput, memInput] = view.renderer.root.findByProps({ id: 'settings-overload' })
+      .findAllByType('input').filter(input => input.props.type === 'number');
+    return { loadInput, memInput, onSave: view.onSave };
+  }
+
+  it('shows saved memory thresholds as percentages without rounding or float noise', () => {
+    expect(renderOverloadThresholds(0.925).memInput.props.value).toBe('92.5');
+    expect(renderOverloadThresholds(0.923).memInput.props.value).toBe('92.3');
+    expect(renderOverloadThresholds(0.92).memInput.props.value).toBe('92');
+    expect(renderOverloadThresholds(0.9229999999999999).memInput.props.value).toBe('92.3');
+  });
+
+  it('does not save unedited overload thresholds on blur', () => {
+    const { loadInput, memInput, onSave } = renderOverloadThresholds(0.925);
+    act(() => loadInput.props.onBlur());
+    expect(onSave).not.toHaveBeenCalled();
+    act(() => memInput.props.onBlur());
+    expect(onSave).not.toHaveBeenCalled();
+    const noisy = renderOverloadThresholds(0.9229999999999999);
+    act(() => noisy.memInput.props.onBlur());
+    expect(noisy.onSave).not.toHaveBeenCalled();
+  });
+
+  it('saves a decimal memory percentage as a fraction on blur', () => {
+    const { memInput, onSave } = renderOverloadThresholds(0.92);
+    act(() => memInput.props.onChange({ currentTarget: { value: '92.3' } }));
+    expect(onSave).not.toHaveBeenCalled();
+    act(() => memInput.props.onBlur());
+    expect(onSave).toHaveBeenCalledWith('hostOverloadAlert', { hostOverloadAlert: { enterMemUsedFrac: 0.923 } }, expect.any(Function));
+  });
+
+  it('keeps extra memory threshold decimals instead of rounding them away', () => {
+    const { memInput, onSave } = renderOverloadThresholds(0.925);
+    act(() => memInput.props.onChange({ currentTarget: { value: '92.50001' } }));
+    act(() => memInput.props.onBlur());
+    expect(onSave).toHaveBeenCalledWith('hostOverloadAlert', { hostOverloadAlert: { enterMemUsedFrac: 0.9250001 } }, expect.any(Function));
+    expect(renderOverloadThresholds(0.9250001).memInput.props.value).toBe('92.50001');
+  });
+
+  it('does not truncate genuinely precise memory thresholds near 100%', () => {
+    // A fixed toPrecision cap rounded 99.9999999999999 down to 100, silently
+    // turning a just-below-100% line into exactly 100% on save.
+    expect(renderOverloadThresholds(0.999999999999999).memInput.props.value).toBe('99.9999999999999');
+    const { memInput, onSave } = renderOverloadThresholds(0.92);
+    act(() => memInput.props.onChange({ currentTarget: { value: '99.9999999999999' } }));
+    act(() => memInput.props.onBlur());
+    expect(onSave).toHaveBeenCalledWith('hostOverloadAlert', { hostOverloadAlert: { enterMemUsedFrac: 0.999999999999999 } }, expect.any(Function));
+  });
+
+  it('does not rewrite a precise memory threshold on an unedited blur', () => {
+    const { memInput, onSave } = renderOverloadThresholds(0.999999999999999);
+    act(() => memInput.props.onBlur());
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
   it('reads brand-scoped OpenAPI origins, clears them, and blocks invalid input', () => {
     const view = renderBody({ larkOpenApiBaseUrls: {
       feishu: 'https://open-api.example.com', lark: 'https://open-api.example.com:8443',
@@ -484,6 +603,25 @@ describe('SettingsBody switches, nav order, and SettingsPage task-routing reconc
     expect(n2.onSave).toHaveBeenCalledWith('notifyOnNewVersion', { maintenance: { notifyOnNewVersion: false } }, expect.any(Function));
     expect(renderBody({ maintenance: { notifyOnNewVersion: false }, localDevInstall: true, autoUpdateSupported: false }, false, null).renderer.root.findByProps({ 'data-action': 'toggle-new-version-notify' }).props.disabled).toBe(true);
     expect(renderBody({ maintenance: { notifyOnNewVersion: false }, localDevInstall: true, autoUpdateSupported: false }, true, 'notifyOnNewVersion').renderer.root.findByProps({ 'data-action': 'toggle-new-version-notify' }).props.disabled).toBe(true);
+  });
+
+  it('trustLocalPeer toggle defaults off, saves the key with optimistic update, and respects readonly/saving', () => {
+    const toggleOf = (r: TestRenderer.ReactTestRenderer) =>
+      r.root.findByProps({ 'data-action': 'toggle-trust-local-peer' });
+
+    const off = renderBody({});
+    expect(toggleOf(off.renderer).props.checked).toBe(false);
+    expect(toggleOf(off.renderer).props.disabled).toBe(false);
+
+    act(() => toggleOf(off.renderer).props.onChange({ currentTarget: { checked: true } }));
+    expect(off.onSave).toHaveBeenCalledWith('trustLocalPeer', { trustLocalPeer: true }, expect.any(Function));
+    expect(off.onSave.mock.calls[0][2](off.settings).trustLocalPeer).toBe(true);
+
+    const on = renderBody({ trustLocalPeer: true });
+    expect(toggleOf(on.renderer).props.checked).toBe(true);
+
+    expect(toggleOf(renderBody({}, false).renderer).props.disabled).toBe(true);
+    expect(toggleOf(renderBody({}, true, 'trustLocalPeer').renderer).props.disabled).toBe(true);
   });
 
   describe('built-in Codex update source', () => {

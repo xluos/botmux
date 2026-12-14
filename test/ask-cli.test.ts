@@ -29,6 +29,7 @@ function runAsk(
   args = ['ask', 'buttons', '--options', 'yes,no', '请作答'],
   env: NodeJS.ProcessEnv = {},
   onSpawn?: (child: ChildProcessWithoutNullStreams) => void,
+  input?: string,
 ): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawnTsScript(
@@ -44,11 +45,12 @@ function runAsk(
           BOTMUX_ROOT_MESSAGE_ID: 'om_test',
           ...env,
         },
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       },
     ) as ChildProcessWithoutNullStreams;
 
     onSpawn?.(child);
+    if (input !== undefined) child.stdin.end(input);
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8');
@@ -76,6 +78,51 @@ function isStrayFormApiPost(req: IncomingMessage): boolean {
 }
 
 describe('botmux ask — CLI boundary', () => {
+  it.each([
+    [403, 'origin_unproven', true],
+    [409, 'permission_origin_changed', true],
+    [422, 'card_delivery_failed', false],
+  ] as const)('permission hook keeps the daemon rejection code for HTTP %s / %s', async (status, code, identity) => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-hook-error-'));
+    tempDirs.push(dataDir);
+    const requests: unknown[] = [];
+    const server = createServer(async (req, res) => {
+      if (!isAskPost(req)) { req.resume(); res.writeHead(404).end(); return; }
+      requests.push(await readRequestBodyJson(req, { strict: true }));
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: code, detail: 'private diagnostic '.repeat(50) }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const registryDir = join(dataDir, 'dashboard-daemons');
+      mkdirSync(registryDir, { recursive: true });
+      writeFileSync(join(registryDir, 'cli_test.json'), JSON.stringify({
+        larkAppId: 'cli_test', ipcPort: (server.address() as AddressInfo).port, lastHeartbeat: Date.now(),
+      }));
+      const result = await runAsk(dataDir, ['hook', 'claude-code'], {
+        BOTMUX_WORKFLOW: undefined, BOTMUX_SEND_RELAY: undefined, BOTMUX_ORIGIN_CHANNEL_ID: undefined,
+      }, undefined, JSON.stringify({
+        hook_event_name: 'PermissionRequest', permission_mode: 'default',
+        tool_name: 'Bash', tool_input: { command: 'echo synthetic' },
+      }));
+      expect(result.status).toBe(0);
+      const directive = JSON.parse(result.stdout).hookSpecificOutput;
+      expect(directive.hookEventName).toBe('PermissionRequest');
+      expect(directive.decision.behavior).toBe('deny');
+      expect(requests).toHaveLength(1);
+      expect(directive.decision.message).not.toContain('private diagnostic');
+      if (identity) {
+        expect(directive.decision.message).toContain(`[${code}]`);
+        expect(directive.decision.message).not.toMatch(/could not deliver/);
+      } else {
+        expect(directive.decision.message).not.toMatch(/\[(?:origin_unproven|permission_origin_changed)\]/);
+        expect(directive.decision.message).toMatch(/could not deliver/);
+      }
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
   it.each([['ask', '--help'], ['ask', 'buttons', '--help'], ['ask', '-h'], ['interaction-context', '--help']].map(args => ({ args })))(
     'help needs neither a live daemon nor a managed session: $args', async ({ args }) => {
       const dataDir = mkdtempSync(join(tmpdir(), 'botmux-help-'));
@@ -729,5 +776,164 @@ describe('botmux ask — atomic input form CLI', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-ask-answerer-')); tempDirs.push(dataDir);
     const result = await runAsk(dataDir, ['ask', 'buttons', '--options', 'yes,no', `--answerer=${answerer}`, 'Decide']);
     expect(result.status).toBe(2); expect(result.stdout).toBe(''); expect(result.stderr).toContain('--answerer');
+  });
+});
+
+describe('botmux ask buttons --no-wait', () => {
+  async function withFakeDaemon(
+    handle: (body: Record<string, unknown>) => { status: number; payload: unknown },
+  ): Promise<{ result: { status: number | null; stdout: string; stderr: string }; requests: Array<Record<string, unknown>> }> {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-ask-no-wait-'));
+    tempDirs.push(dataDir);
+    const requests: Array<Record<string, unknown>> = [];
+    const server = createServer(async (req, res) => {
+      if (req.method !== 'POST' || !(req.url ?? '').startsWith('/api/asks')) {
+        req.resume(); res.writeHead(404).end(); return;
+      }
+      const body = await readRequestBodyJson<Record<string, unknown>>(req, { strict: true });
+      requests.push(body ?? {});
+      const { status, payload } = handle(body ?? {});
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const registryDir = join(dataDir, 'dashboard-daemons');
+      mkdirSync(registryDir, { recursive: true });
+      writeFileSync(join(registryDir, 'cli_test.json'), JSON.stringify({
+        larkAppId: 'cli_test', ipcPort: (server.address() as AddressInfo).port, lastHeartbeat: Date.now(),
+      }));
+      const result = await runAsk(dataDir, ['ask', 'buttons', '--options', 'yes,no', '--no-wait', '请作答']);
+      return { result, requests };
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }
+
+  it('exits 0 at once with pending card metadata and no acknowledgement post', async () => {
+    const { result, requests } = await withFakeDaemon(body => body.noWait === true
+      ? { status: 200, payload: { requestId: body.requestId, status: 'pending', askId: 'ask-1', cardMessageId: 'om_card' } }
+      : { status: 200, payload: { kind: 'answered', answers: [['yes']], by: 'ou_test', comment: null, timedOut: false } });
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      requestId: requests[0]!.requestId, status: 'pending', askId: 'ask-1', cardMessageId: 'om_card',
+    });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ noWait: true, timeoutMs: 300_000 });
+  });
+
+  it('exits non-zero with JSON stdout and a stderr diagnostic when registration fails', async () => {
+    const { result, requests } = await withFakeDaemon(() => ({
+      status: 400, payload: { ok: false, error: 'unsupported_fields' },
+    }));
+    expect(result.status).toBe(3);
+    expect(JSON.parse(result.stdout)).toMatchObject({ status: 'error' });
+    expect(result.stderr.length).toBeGreaterThan(0);
+    expect(requests).toHaveLength(1);
+  });
+
+  it('exits non-zero when the ask settles invalidated before the card ack', async () => {
+    const { result } = await withFakeDaemon(body => ({
+      status: 200,
+      payload: { requestId: body.requestId, status: 'settled', askId: 'ask-1',
+        result: { kind: 'invalidated', reason: 'card dispatch failed', selected: null, by: null, comment: null, timedOut: false } },
+    }));
+    expect(result.status).toBe(3);
+    expect(JSON.parse(result.stdout)).toMatchObject({ status: 'settled' });
+    expect(result.stderr.length).toBeGreaterThan(0);
+  });
+
+  it('exits 0 when the ask is already answered by the time the card ack lands', async () => {
+    const { result } = await withFakeDaemon(body => ({
+      status: 200,
+      payload: { requestId: body.requestId, status: 'settled', askId: 'ask-1',
+        result: { kind: 'answered', answers: [['yes']], by: 'ou_test', comment: null, timedOut: false } },
+    }));
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ status: 'settled' });
+  });
+
+  it('accepts a raw terminal AskResult from an older daemon or ended gateway route', async () => {
+    const { result } = await withFakeDaemon(() => ({
+      status: 200,
+      payload: { kind: 'answered', answers: [['yes']], by: 'ou_test', comment: null, timedOut: false },
+    }));
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ status: 'settled', result: { kind: 'answered' } });
+  });
+
+  it('exits non-zero for a raw invalidated AskResult', async () => {
+    const { result } = await withFakeDaemon(() => ({
+      status: 200,
+      payload: { kind: 'invalidated', reason: 'session closed', selected: null, by: null, comment: null, timedOut: false },
+    }));
+    expect(result.status).toBe(3);
+    expect(JSON.parse(result.stdout)).toMatchObject({ status: 'settled', result: { kind: 'invalidated' } });
+  });
+
+  it('acknowledges a settled no-wait result after flush so the sweep does not re-dispatch', async () => {
+    const { result, requests } = await withFakeDaemon(() => ({
+      status: 200,
+      payload: { requestId: 'rid', status: 'settled', askId: 'ask-1',
+        result: { kind: 'answered', answers: [['yes']], by: 'ou_test', comment: null, timedOut: false } },
+    }));
+    expect(result.status).toBe(0);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toMatchObject({ acknowledge: true, requestId: requests[0]!.requestId });
+    expect(requests[1]!.noWait).toBeUndefined();
+  });
+
+  it('retries a retryable transport failure with the same requestId and confirms pending', async () => {
+    let calls = 0;
+    const { result, requests } = await withFakeDaemon(body => {
+      calls += 1;
+      if (calls === 1) return { status: 503, payload: { ok: false, error: 'startup_not_ready' } };
+      return { status: 200, payload: { requestId: body.requestId, status: 'pending', askId: 'ask-1', cardMessageId: 'om_card' } };
+    });
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ status: 'pending', cardMessageId: 'om_card' });
+    expect(requests).toHaveLength(2);
+    expect(requests[1]!.requestId).toBe(requests[0]!.requestId);
+    expect(requests[1]!.noWait).toBe(true);
+  });
+
+  it('does not retry a deterministic 4xx registration failure', async () => {
+    let calls = 0;
+    const { result, requests } = await withFakeDaemon(() => {
+      calls += 1;
+      return { status: 400, payload: { ok: false, error: 'bad_noWait' } };
+    });
+    expect(result.status).toBe(3);
+    expect(requests).toHaveLength(1);
+  });
+
+  it('without --no-wait the same daemon answer still blocks, prints the key and acknowledges', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-ask-sync-'));
+    tempDirs.push(dataDir);
+    const requests: Array<Record<string, unknown>> = [];
+    const server = createServer(async (req, res) => {
+      if (req.method !== 'POST' || !(req.url ?? '').startsWith('/api/asks')) {
+        req.resume(); res.writeHead(404).end(); return;
+      }
+      const body = await readRequestBodyJson<Record<string, unknown>>(req, { strict: true });
+      requests.push(body ?? {});
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ kind: 'answered', answers: [['yes']], by: 'ou_test', comment: null, timedOut: false }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const registryDir = join(dataDir, 'dashboard-daemons');
+      mkdirSync(registryDir, { recursive: true });
+      writeFileSync(join(registryDir, 'cli_test.json'), JSON.stringify({
+        larkAppId: 'cli_test', ipcPort: (server.address() as AddressInfo).port, lastHeartbeat: Date.now(),
+      }));
+      const result = await runAsk(dataDir, ['ask', 'buttons', '--options', 'yes,no', '请作答']);
+      expect(result.status).toBe(0);
+      expect(result.stdout).toBe('yes\n');
+      expect(requests).toHaveLength(2);
+      expect(requests[1]).toMatchObject({ acknowledge: true, requestId: requests[0]!.requestId });
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
   });
 });

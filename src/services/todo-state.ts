@@ -6,19 +6,23 @@
 //     （及 Claude 内建 TaskCreate / TaskUpdate 增量事件）
 //   - Codex / TraeX：`update_plan` 函数调用，arguments.plan[] 每项 {step,status}
 //   - Antigravity：`PLANNER_RESPONSE` 内 `update_steps` 工具调用，args.steps[] 每项 {title,status}
+//   - Qoder CLI：`TodoWrite` / `todo_write` / `plan` / `update_plan` 工具调用、ACP `plan` 记录，
+//     及 Qoder 内建 TaskCreate / TaskUpdate 增量事件（`cancelled` / `canceled` 归入 completed）
 // 整表快照型工具取 transcript 里最后一次调用即当前状态；status 口径统一为
-// pending / in_progress / completed（Antigravity 的 done/skipped 归入 completed，failed 单标 failed:true）。
+// pending / in_progress / completed（Antigravity 的 done/skipped 与 Qoder 的 cancelled 归入 completed，failed 单标 failed:true）。
 //
 // 读不到（其它 CLI、无 transcript、从未写过 todo）返回 null —— 由调用方标「未知/不
 // 支持」，绝不硬猜完成度。纯解析函数 parseOpenTodos 无 fs 依赖，便于单测。
-import { statSync, type Stats } from 'node:fs';
-import { scanJsonlFromOffset } from './jsonl-cursor.js';
-import { resolveSessionTranscriptPath } from './transcript-resolver.js';
+import { closeSync, fstatSync, type Stats } from 'node:fs';
+import { scanJsonlFromFd } from './jsonl-cursor.js';
+import { resolveSessionTranscriptPath, type TranscriptPathQuery } from './transcript-resolver.js';
 import { CursorFooterRunTracker } from './cursor-footer-run.js';
+import { openQoderJsonlNoSymlinks } from './qoder-usage.js';
+import { openSafeRegularFileFd } from './safe-transcript-open.js';
 import type { CliId } from '../adapters/cli/types.js';
 
 export type TodoStatus = 'pending' | 'in_progress' | 'completed';
-export type TodoDialect = 'claude' | 'codex' | 'antigravity';
+export type TodoDialect = 'claude' | 'codex' | 'antigravity' | 'qoder';
 
 /** 单条 TODO：状态 + 文字。文字来源随方言不同：Claude TodoWrite 的 content、
  *  Task* 的 subject、Codex update_plan 的 step、Antigravity update_steps 的 title。 */
@@ -51,6 +55,31 @@ function normalizeAntigravityStepStatus(value: unknown): { status: TodoStatus; f
   if (value === 'done' || value === 'skipped') return { status: 'completed' };
   if (value === 'failed') return { status: 'pending', failed: true };
   return null;
+}
+
+function normalizeQoderTodoStatus(value: unknown): { status: TodoStatus; failed?: true } | null {
+  if (typeof value !== 'string') return null;
+  const norm = value.trim().toLowerCase();
+  if (norm === 'pending' || norm === 'in_progress' || norm === 'completed') return { status: norm };
+  if (norm === 'cancelled' || norm === 'canceled') return { status: 'completed' };
+  return null;
+}
+
+function pickFirstNonEmptyText(...values: unknown[]): unknown {
+  for (const v of values) {
+    if (typeof v === 'string' && v.trim().length > 0) return v;
+  }
+  for (const v of values) {
+    if (v !== undefined && v !== null) return v;
+  }
+  return '';
+}
+
+function summarizeQoderItems(items: unknown[]): OpenTodos | null {
+  return summarize(items.map((item: any) => ({
+    norm: normalizeQoderTodoStatus(item?.status),
+    text: pickFirstNonEmptyText(item?.content, item?.subject, item?.activeForm, item?.title, item?.step),
+  })));
 }
 
 /** 清洗单条文字：转字符串、trim、限长（防超长步骤撑爆浮层与卡片）。 */
@@ -159,6 +188,34 @@ export function todoSnapshotFromEntry(entry: any, kind: TodoDialect): OpenTodos 
     return latest;
   }
 
+  if (kind === 'qoder') {
+    if (entry?.isSidechain === true) return null;
+    let latest: OpenTodos | null = null;
+    const planPayload =
+      entry?.sessionUpdate === 'plan' ? entry
+        : entry?.type === 'plan' ? entry
+          : entry?.update?.sessionUpdate === 'plan' ? entry.update
+            : entry?.params?.update?.sessionUpdate === 'plan' ? entry.params.update
+              : null;
+    if (planPayload) {
+      const items = parseArray(planPayload.entries ?? planPayload.todos ?? planPayload.plan ?? planPayload.steps);
+      if (items) latest = summarizeQoderItems(items) ?? latest;
+    }
+    const content = claudeContentBlocks(entry);
+    if (content) {
+      for (const block of content) {
+        if (block?.type !== 'tool_use') continue;
+        const name = typeof block.name === 'string' ? block.name.trim().toLowerCase() : '';
+        if (name !== 'todowrite' && name !== 'todo_write' && name !== 'update_plan' && name !== 'plan') continue;
+        const input = parseObject(block?.input ?? block?.arguments);
+        const items = parseArray(input?.todos ?? input?.plan ?? input?.entries ?? input?.steps);
+        if (!items) continue;
+        latest = summarizeQoderItems(items) ?? latest;
+      }
+    }
+    return latest;
+  }
+
   // codex / traex
   const payload = entry?.payload ?? {};
   if (entry?.type !== 'response_item' || payload?.type !== 'function_call') return null;
@@ -182,27 +239,56 @@ export interface TodoFoldState {
   kind: TodoDialect;
   latestSnapshot: OpenTodos | null;
   claudeTasks?: ClaudeTaskState;
+  /** Qoder 顺序号：同时存在 TodoWrite/plan 与 TaskCreate/TaskUpdate 时取较新者。 */
+  seq?: number;
+  latestSnapshotSeq?: number;
+  latestTaskSeq?: number;
 }
 
 export function newTodoFoldState(kind: TodoDialect): TodoFoldState {
   return {
     kind,
     latestSnapshot: null,
-    claudeTasks: kind === 'claude'
+    claudeTasks: kind === 'claude' || kind === 'qoder'
       ? { tasks: new Map(), pendingCreate: new Map(), sawAnyTask: false }
       : undefined,
+    ...(kind === 'qoder' ? { seq: 0, latestSnapshotSeq: 0, latestTaskSeq: 0 } : {}),
   };
 }
 
 /** 把单条已解析记录折叠进状态（就地修改）。 */
 export function foldTodoEntry(state: TodoFoldState, entry: any): void {
+  if (state.kind === 'qoder') {
+    if (entry?.isSidechain === true) return;
+    const nextSeq = (state.seq ?? 0) + 1;
+    state.seq = nextSeq;
+    const snap = todoSnapshotFromEntry(entry, 'qoder');
+    if (snap) {
+      state.latestSnapshot = snap;
+      state.latestSnapshotSeq = nextSeq;
+    }
+    if (state.claudeTasks && foldQoderTaskEntry(state.claudeTasks, entry)) {
+      state.latestTaskSeq = nextSeq;
+    }
+    return;
+  }
   const snap = todoSnapshotFromEntry(entry, state.kind);
   if (snap) state.latestSnapshot = snap;
   if (state.kind === 'claude' && state.claudeTasks) foldClaudeTaskEntry(state.claudeTasks, entry);
 }
 
-/** 折叠出末态：整表快照优先，claude 缺失时回退 Task* 重放。 */
+/** 折叠出末态：整表快照优先，claude 缺失时回退 Task* 重放；qoder 按两来源最后
+ *  活动行序号做 last-write-wins——较新来源的末态即使为 null（如最后一个 Task 被
+ *  删除、任务表清空）也直接采用，不回退到更旧的另一来源快照。 */
 export function finalizeTodoFold(state: TodoFoldState): OpenTodos | null {
+  if (state.kind === 'qoder') {
+    const taskTodos = state.claudeTasks ? finalizeClaudeTaskState(state.claudeTasks) : null;
+    const snapshotSeq = state.latestSnapshotSeq ?? 0;
+    const taskSeq = state.latestTaskSeq ?? 0;
+    if (taskSeq > snapshotSeq) return taskTodos;
+    if (snapshotSeq > taskSeq) return state.latestSnapshot;
+    return state.latestSnapshot ?? taskTodos;
+  }
   if (state.latestSnapshot) return state.latestSnapshot;
   if (state.kind === 'claude' && state.claudeTasks) return finalizeClaudeTaskState(state.claudeTasks);
   return null;
@@ -257,6 +343,63 @@ function foldClaudeTaskEntry(ts: ClaudeTaskState, entry: any): void {
   }
 }
 
+function foldQoderTaskEntry(ts: ClaudeTaskState, entry: any): boolean {
+  const content = claudeContentBlocks(entry);
+  if (!content) return false;
+  let mutated = false;
+  const resultBlockCount = content.filter(b => b?.type === 'tool_result').length;
+  for (const block of content) {
+    if (block?.type === 'tool_use') {
+      const name = typeof block.name === 'string' ? block.name.trim().toLowerCase() : '';
+      const input = parseObject(block?.input ?? block?.arguments);
+      if (name === 'taskcreate') {
+        if (typeof block.id === 'string') {
+          const subject = pickFirstNonEmptyText(input?.subject, input?.content, input?.activeForm);
+          ts.pendingCreate.set(block.id, typeof subject === 'string' ? subject : String(subject ?? ''));
+        }
+        ts.sawAnyTask = true;
+      } else if (name === 'taskupdate') {
+        const id = taskIdString(input?.taskId);
+        const st = input?.status;
+        if (id) {
+          ts.sawAnyTask = true;
+          const stLower = typeof st === 'string' ? st.trim().toLowerCase() : '';
+          if (stLower === 'deleted') {
+            ts.tasks.delete(id);
+          } else {
+            const norm = normalizeQoderTodoStatus(st);
+            const cur = ts.tasks.get(id) ?? { status: 'pending' as TodoStatus, text: '' };
+            const rawText = typeof input?.subject === 'string' && input.subject.trim()
+              ? input.subject
+              : typeof input?.content === 'string' && input.content.trim()
+                ? input.content
+                : cur.text;
+            ts.tasks.set(id, {
+              status: norm?.status ?? cur.status,
+              ...(norm ? (norm.failed ? { failed: true as const } : {}) : (cur.failed ? { failed: true as const } : {})),
+              text: rawText,
+            });
+          }
+          mutated = true;
+        }
+      }
+    } else if (block?.type === 'tool_result') {
+      const forId = typeof block.tool_use_id === 'string' ? block.tool_use_id : '';
+      if (forId && ts.pendingCreate.has(forId)) {
+        const subject = ts.pendingCreate.get(forId) ?? '';
+        ts.pendingCreate.delete(forId);
+        const assigned = extractCreatedTaskId(block.content)
+          ?? (resultBlockCount === 1 ? taskIdString(entry?.toolUseResult?.task?.id) : null);
+        if (assigned && !ts.tasks.has(assigned)) {
+          ts.tasks.set(assigned, { status: 'pending', text: subject });
+          mutated = true;
+        }
+      }
+    }
+  }
+  return mutated;
+}
+
 function finalizeClaudeTaskState(ts: ClaudeTaskState): OpenTodos | null {
   if (!ts.sawAnyTask || ts.tasks.size === 0) return null;
   return summarize([...ts.tasks.values()].map(t => ({
@@ -293,6 +436,7 @@ interface TodoCacheEntry {
   /** 沿用的折叠状态，跨多次读盘持续累积（只 fold 增量行，绝不重折旧行）。 */
   fold: TodoFoldState;
   todos: OpenTodos | null;
+  writableTreeRoot?: string;
 }
 const todoFileCache = new Map<string, TodoCacheEntry>();
 
@@ -314,6 +458,8 @@ export function todoKindForCli(cliId: CliId | 'unknown' | undefined): TodoDialec
       return 'codex';
     case 'antigravity':
       return 'antigravity';
+    case 'qodercli':
+      return 'qoder';
     default:
       return null;
   }
@@ -322,79 +468,96 @@ export function todoKindForCli(cliId: CliId | 'unknown' | undefined): TodoDialec
 /** 直接按已知文件路径 + 方言增量读取 OpenTodos（供子会话 transcript 复用同一游标缓存）。
  *  `cursorFooter` 仅 Cursor 主会话使用：Cursor 下一轮会截掉并重写末尾
  *  turn_ended footer，缓存 offset 必须钳在 trailing footer 起点，否则重写后
- *  旧 offset 落在新行中间，增量折叠永久漏掉新快照。 */
+ *  旧 offset 落在新行中间，增量折叠永久漏掉新快照。
+ *  全方言统一走单 fd 非阻塞 no-follow 安全打开（含 `writableTreeRoot` 逐级防逃逸校验）、
+ *  `fstatSync(fd).isFile()` 与 32 MiB 上限；命中 symlink / FIFO / 越界时清理缓存并 fail-closed。 */
 export function readOpenTodosFromPath(
   path: string,
   kind: TodoDialect,
-  opts: { cursorFooter?: boolean } = {},
+  opts: { cursorFooter?: boolean; writableTreeRoot?: string } = {},
 ): OpenTodos | null {
-  let st: Stats | null = null;
+  let fd: number | undefined;
   try {
-    st = statSync(path);
+    let st: Stats;
+    if (kind === 'qoder') {
+      fd = openQoderJsonlNoSymlinks(path, opts.writableTreeRoot);
+      st = fstatSync(fd);
+    } else {
+      const opened = openSafeRegularFileFd(path, opts.writableTreeRoot);
+      fd = opened.fd;
+      st = opened.stat;
+    }
+
+    // 非普通文件或 >32MiB 一律 fail-closed 返 null，绝不返旧 cache。
+    if (!st.isFile() || st.size > MAX_TODO_TRANSCRIPT_BYTES) {
+      todoFileCache.delete(path);
+      return null;
+    }
+
+    const cached = todoFileCache.get(path);
+    const sameFile = !!cached
+      && cached.dev === st.dev
+      && cached.ino === st.ino
+      && cached.fold.kind === kind
+      && cached.writableTreeRoot === opts.writableTreeRoot;
+
+    if (sameFile && st.size >= cached!.offset) {
+      if (st.size === cached!.offset) return cached!.todos;
+      return readIncrementalFromFd(fd, path, st, cached!, opts);
+    }
+
+    return readColdFromFd(fd, path, st, kind, opts);
   } catch {
-    st = null;
-  }
-  if (!st || !st.isFile()) {
     todoFileCache.delete(path);
     return null;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* already closed */ }
+    }
   }
-
-  // >32MiB 一律 fail-closed 返 null，绝不返旧 cache。
-  if (st.size > MAX_TODO_TRANSCRIPT_BYTES) {
-    todoFileCache.delete(path);
-    return null;
-  }
-
-  const cached = todoFileCache.get(path);
-  const sameFile = !!cached && cached.dev === st.dev && cached.ino === st.ino && cached.fold.kind === kind;
-
-  if (sameFile && st.size >= cached!.offset) {
-    if (st.size === cached!.offset) return cached!.todos;
-    return readIncremental(path, st, cached!, opts);
-  }
-
-  return readCold(path, st, kind, opts);
 }
 
-export function readSessionOpenTodos(q: {
+type TodoTranscriptQuery = Omit<TranscriptPathQuery, 'cliId'> & {
   cliId: CliId | 'unknown' | undefined;
-  sessionId: string;
-  cliSessionId?: string;
-  cwd?: string;
-  larkAppId?: string;
-  fresh?: boolean;
-}): OpenTodos | null {
-  const kind = todoKindForCli(q.cliId);
-  if (!kind) return null;
+};
 
-  const resolved = resolveSessionTranscriptPath({
-    cliId: q.cliId as CliId,
-    sessionId: q.sessionId,
-    cliSessionId: q.cliSessionId,
-    cwd: q.cwd,
-    larkAppId: q.larkAppId,
-    fresh: q.fresh,
-  });
+/** Codex CLI and Codex App write the same native rollout format. */
+export function resolveTodoSessionTranscript(q: TodoTranscriptQuery) {
+  const cliId = q.cliId === 'codex-app' ? 'codex' : q.cliId;
+  if (!cliId || cliId === 'unknown') return null;
+  const dialect = todoKindForCli(cliId);
+  if (!dialect) return null;
+  const resolved = resolveSessionTranscriptPath({ ...q, cliId });
+  return resolved ? { ...resolved, dialect } : null;
+}
+
+export function readSessionOpenTodos(q: TodoTranscriptQuery): OpenTodos | null {
+  const resolved = resolveTodoSessionTranscript(q);
   if (!resolved) return null;
   const resolvedKind: TodoDialect | null =
     resolved.kind === 'claude' || resolved.kind === 'cursor' || resolved.kind === 'coco' ? 'claude'
       : resolved.kind === 'codex' || resolved.kind === 'traex' ? 'codex'
         : resolved.kind === 'antigravity' ? 'antigravity'
-          : null;
-  if (resolvedKind !== kind) return null;
+          : resolved.kind === 'qoder-jsonl' ? 'qoder'
+            : null;
+  if (resolvedKind !== resolved.dialect) return null;
 
-  return readOpenTodosFromPath(resolved.path, kind, { cursorFooter: resolved.kind === 'cursor' });
+  return readOpenTodosFromPath(resolved.path, resolved.dialect, {
+    cursorFooter: resolved.kind === 'cursor',
+    ...(resolved.writableTreeRoot ? { writableTreeRoot: resolved.writableTreeRoot } : {}),
+  });
 }
 
-function readIncremental(
+function readIncrementalFromFd(
+  fd: number,
   path: string,
   st: Stats,
   cached: TodoCacheEntry,
-  opts: { cursorFooter?: boolean } = {},
+  opts: { cursorFooter?: boolean; writableTreeRoot?: string } = {},
 ): OpenTodos | null {
   let scanError = false;
   const footerRun = new CursorFooterRunTracker();
-  const cursor = scanJsonlFromOffset(path, cached.offset, {
+  const cursor = scanJsonlFromFd(fd, cached.offset, {
     endOffset: st.size,
     onLine: (line, lineStart) => {
       foldJsonLine(cached.fold, line);
@@ -404,7 +567,7 @@ function readIncremental(
   });
   if (!cursor || scanError) {
     todoFileCache.delete(path);
-    return readCold(path, st, cached.fold.kind, opts);
+    return readColdFromFd(fd, path, st, cached.fold.kind, opts);
   }
   cached.dev = st.dev;
   cached.ino = st.ino;
@@ -413,16 +576,17 @@ function readIncremental(
   return cached.todos;
 }
 
-function readCold(
+function readColdFromFd(
+  fd: number,
   path: string,
   st: Stats,
   kind: TodoDialect,
-  opts: { cursorFooter?: boolean } = {},
+  opts: { cursorFooter?: boolean; writableTreeRoot?: string } = {},
 ): OpenTodos | null {
   const fold = newTodoFoldState(kind);
   let scanError = false;
   const footerRun = new CursorFooterRunTracker();
-  const cursor = scanJsonlFromOffset(path, 0, {
+  const cursor = scanJsonlFromFd(fd, 0, {
     endOffset: st.size,
     onLine: (line, lineStart) => {
       foldJsonLine(fold, line);
@@ -440,7 +604,14 @@ function readCold(
     if (oldest !== undefined) todoFileCache.delete(oldest);
   }
   const offset = opts.cursorFooter ? (footerRun.start ?? cursor.newOffset) : cursor.newOffset;
-  todoFileCache.set(path, { dev: st.dev, ino: st.ino, offset, fold, todos });
+  todoFileCache.set(path, {
+    dev: st.dev,
+    ino: st.ino,
+    offset,
+    fold,
+    todos,
+    writableTreeRoot: opts.writableTreeRoot,
+  });
   return todos;
 }
 

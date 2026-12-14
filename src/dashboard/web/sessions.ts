@@ -12,6 +12,7 @@ import { sessionTerminalHref } from './session-terminal.js';
 import { copyText } from './clipboard.js';
 import { toast } from './toast.js';
 import { sessionMutationBlockedText } from './session-mutation-blocked.js';
+import { loadJson, type LoadFailure } from './load-failure.js';
 import { deriveDisplayTaskStatus } from '../../core/session-task-status.js';
 import { matchesStatusFilter, SESSION_STATUS_FILTERS } from './session-task-view.js';
 import { hasManualSessionTitle, isBootstrapDisplayTitle } from '../../core/session-title-content.js';
@@ -30,6 +31,16 @@ export function sessionLastActivityAt(row: Record<string, any>): number | undefi
     return Number.isFinite(number) && number > 0 ? number : typeof value === 'string' ? Date.parse(value) : NaN;
   }).filter(value => Number.isFinite(value) && value > 0);
   return times.length ? Math.max(...times) : undefined;
+}
+
+/** Browser-local date and time, to the minute, for session list timestamps. */
+export function formatSessionTime(value: number | string | null | undefined): string {
+  if (value === null || value === undefined || value === '') return '-';
+  const numeric = Number(value);
+  const date = new Date(Number.isFinite(numeric) ? numeric : value);
+  if (!Number.isFinite(date.getTime()) || date.getTime() <= 0) return '-';
+  const pad = (part: number) => String(part).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 export function sessionSupportReason(row: Record<string, any>, translate: typeof t = t): string {
@@ -550,19 +561,24 @@ export function drawerFootActions(s: any): 'resume' | 'live' | 'none' {
 
 export interface PickerBot { larkAppId: string; botName: string; }
 
-export async function fetchPickerBots(): Promise<PickerBot[]> {
-  try {
-    const r = await fetch('/api/groups');
-    if (!r.ok) return [];
-    const data = await r.json();
-    const bots = Array.isArray(data?.bots) ? data.bots : [];
-    return bots
+/**
+ * 「新建会话」机器人选择器的数据源。读取失败（网络断开、Dashboard 登录失效、接口报错）
+ * 时返回 `{ ok: false, failure }`，**不能**折叠成空列表：空列表会被画成「没有在线的
+ * 机器人可选」并禁用提交，把连接/登录问题误导成机器人全部离线。
+ */
+export type PickerBotsResult = { ok: true; bots: PickerBot[] } | { ok: false; failure: LoadFailure };
+
+export async function fetchPickerBots(): Promise<PickerBotsResult> {
+  const loaded = await loadJson<{ bots?: unknown }>('/api/groups');
+  if (!loaded.ok) return loaded;
+  const bots: any[] = Array.isArray(loaded.body.bots) ? loaded.body.bots : [];
+  return {
+    ok: true,
+    bots: bots
       .filter((b: any) => b && typeof b.larkAppId === 'string')
       .map((b: any) => ({
         larkAppId: b.larkAppId,
         botName: typeof b.botName === 'string' && b.botName ? b.botName : b.larkAppId,
-      }));
-  } catch {
-    return [];
-  }
+      })),
+  };
 }

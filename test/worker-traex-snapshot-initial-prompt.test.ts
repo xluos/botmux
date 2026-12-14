@@ -1,4 +1,4 @@
-import { dirname, isAbsolute, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { appendFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +9,7 @@ import { isOrdinaryImTurnId } from '../src/core/ordinary-im-turn.js';
 import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
 import { decideDurableArgvReattachSubmission, decideFlushSubmissionRejectionSettlement } from '../src/services/queued-activation-reconcile.js';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
+import { isolationPanePolicyDigest } from '../src/adapters/cli/read-isolation.js';
 import type { PtyHandle } from '../src/adapters/cli/types.js';
 import { attentionSendSupported } from '../src/core/attention-send-capability.js';
 import {
@@ -30,6 +31,7 @@ import {
 import { spawnHasStartupWork } from '../src/core/initial-native-rename.js';
 import { shouldSkipScratchResumeProbe } from '../src/services/atomcode-sessions.js';
 import { withCodexAppContext } from '../src/utils/codex-app-context.js';
+import { applyOncallBytedcliTraceBinEnv, applyOncallTraceDirEnv, ONCALL_BYTEDCLI_TRACE_BIN_ENV } from '../src/utils/child-env.js';
 import type { CodexAppTurnInput } from '../src/types.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
@@ -88,6 +90,7 @@ function buildInitHandlerHarness(overrides: Record<string, any> = {}) {
     refreshTerminalWriteToken: noop,
     refreshTerminalCardViewToken: noop,
     applySessionOwnerEnv: noop,
+    applyOncallTraceDirEnv,
     setDefaultLocale: noop,
     registerPromptOverrideResolver: noop,
     // spawnCliBody 启动时经 sessionStore.getSessionFresh 重读会话行（attention
@@ -172,16 +175,16 @@ function buildInitHandlerHarness(overrides: Record<string, any> = {}) {
   };
 }
 
-async function runRealSpawnBodyThroughTraexGate(opts: {
-  mode: 'snapshot' | 'viewer';
+async function runRealSpawnBody(opts: {
   initialPrompt: string;
   cliPathOverride?: string;
   promptCodexAppInput?: CodexAppTurnInput;
   turnId?: string;
   willReattachPersistent?: boolean;
+  traceBytedcli?: 'ordinary' | 'trigger';
 }) {
   const createdOverrides: Array<string | undefined> = [];
-  const buildArgsCalls: Array<{ initialPrompt?: string }> = [];
+  const buildArgsCalls: Array<{ initialPrompt?: string; path?: string; shellSubprocessEnv?: Record<string, string> }> = [];
   const observedCodexRpcEligibleOverrides: Array<string | undefined> = [];
   const noop = () => {};
 
@@ -189,8 +192,8 @@ async function runRealSpawnBodyThroughTraexGate(opts: {
     id: 'traex',
     resolvedBin: override ?? '/opt/traex/current/traex',
     passesInitialPromptViaArgs: false,
-    buildArgs: (ctx: { initialPrompt?: string }) => {
-      buildArgsCalls.push({ initialPrompt: ctx.initialPrompt });
+    buildArgs: (ctx: { initialPrompt?: string; env?: NodeJS.ProcessEnv; shellSubprocessEnv?: Record<string, string> }) => {
+      buildArgsCalls.push({ initialPrompt: ctx.initialPrompt, path: ctx.env?.PATH, shellSubprocessEnv: ctx.shellSubprocessEnv });
       throw new Error(STOP_AFTER_BUILD_ARGS);
     },
   });
@@ -210,6 +213,10 @@ async function runRealSpawnBodyThroughTraexGate(opts: {
     resume: false,
     larkAppId: 'app-traex',
     larkAppSecret: '',
+    ...(opts.traceBytedcli ? {
+      oncallTraceBytedcli: true, oncallTraceDir: '/fixture/trace',
+      ...(opts.traceBytedcli === 'trigger' ? { triggerEnv: { PATH: '/fixture/bytedcli:/usr/bin' } } : {}),
+    } : {}),
   };
 
   const h = buildInitHandlerHarness({
@@ -222,12 +229,7 @@ async function runRealSpawnBodyThroughTraexGate(opts: {
     remoteWsUrl: undefined,
     remoteThreadId: undefined,
     codexRpcEngine: null,
-    traexRpcLeaseContext: undefined,
-    traexSpawnLeaseContext: undefined,
-    traexRuntimeLeaseContext: undefined,
-    traexConfiguredEntryAtSpawn: undefined,
-    traexLaunchTargetAtSpawn: undefined,
-    traexLaunchHelperPath: undefined,
+    traexInstallAtSpawn: undefined,
     traexAutoModelController: null,
     traexQuestionBridge: { reset: noop },
     closeRequested: false,
@@ -277,6 +279,8 @@ async function runRealSpawnBodyThroughTraexGate(opts: {
     join,
     homedir,
     tmpdir,
+    userInfo: () => ({ homedir: homedir() }),
+    isolationPanePolicyDigest,
     isAbsolute,
     fileURLToPath,
     existsSync: () => true,
@@ -321,7 +325,7 @@ async function runRealSpawnBodyThroughTraexGate(opts: {
     decideBackendGate: () => ({ action: 'proceed' }),
     localSandboxApplies: () => true,
     resolveLocalSandboxMode: () => 'off',
-    resolveSpawnNetworkShape: () => ({ mode: 'host' }),
+    resolveSpawnNetworkShape: () => ({ mode: 'host', loopbackShared: opts.traceBytedcli !== undefined }),
     autoWorktreeFallbackSandboxError: () => undefined,
     backendSandboxCompatibilityError: () => undefined,
     evaluateCredentialOnlyIsolationGate: () => ({ required: false, mode: 'none' }),
@@ -352,45 +356,10 @@ async function runRealSpawnBodyThroughTraexGate(opts: {
     readIsolationOriginChannelId: undefined,
     shouldColdStartCodexAppReattach: () => false,
     isRemoteBackendType: () => false,
-    traexLaunchUsesSharedRuntimeGate: () => true,
     resolveCommandEntry: (entry: string) => entry,
-    resolveCommandReal: (entry: string) => entry,
-    resolveTraexRpcViewerLease: () => (opts.mode === 'viewer' ? { fake: true } : undefined),
-    prepareTraexRpcViewerLease: async () => ({
-      context: { abandon: async () => {} },
-      cliPathOverride: '/tmp/traex-snapshots/viewer-snap/traex',
-      configuredEntry: { entry: opts.cliPathOverride ?? '/opt/traex/current/traex', identity: undefined },
-      launchTarget: { path: '/tmp/traex-snapshots/viewer-snap/traex', identity: undefined, comboKey: 'viewer-combo' },
-      helperPath: undefined,
-    }),
+    botInjectedEnv: (env: Record<string, string> = {}) => opts.traceBytedcli ? env : {},
     readProcessStartIdentity: () => undefined,
-    daemonBirthIdentity: () => ({ daemonPid: 1 }),
-    resolveTraexChildHome: () => '/tmp/trae-home',
-    botInjectedEnv: () => ({}),
-    releaseDirForExecutable: () => '/opt/traex/current',
-    acquireTraexRuntimeLease: async () => ({
-      kind: 'granted',
-      lease: {
-        occupancyOnly: false,
-        snapshot: {
-          snapshot: true,
-          traexPath: '/tmp/traex-snapshots/snap-1/traex',
-          dir: '/tmp/traex-snapshots/snap-1',
-          comboKey: 'snap-combo-1234',
-        },
-        abandon: async () => {},
-      },
-    }),
-    acquireTraexRuntimeOccupancy: async () => ({
-      kind: 'granted',
-      lease: {
-        occupancyOnly: true,
-        snapshot: { snapshot: false, traexPath: '/opt/traex/current/traex', comboKey: '' },
-        abandon: async () => {},
-      },
-    }),
     isTraexProcess: () => false,
-    createTraexSpawnLeaseContext: (lease: unknown) => ({ lease, abandon: async () => {} }),
     resolveInstallIdentity: () => undefined,
     prepareCodexAppControlGeneration: async () => {},
     decideCodexRunnerFreshness: () => ({ state: 'fresh', reason: 'fresh', persistOnReady: false }),
@@ -445,8 +414,12 @@ async function runRealSpawnBodyThroughTraexGate(opts: {
         diagnostics: [],
       };
     }),
+    delimiter,
+    applyOncallBytedcliTraceBinEnv,
+    sessionBytedcliTracePath: (_cfg: unknown, env: NodeJS.ProcessEnv) => '/fixture/trace:' + env.PATH,
   });
 
+  h.scope.applySpawnOncallBytedcliTracePath = loadWorkerFunction('applySpawnOncallBytedcliTracePath', h.scope);
   const sharedSpawnBody = loadWorkerFunction<(cfg: any, spawnOpts?: any) => Promise<any>>('spawnCliBody', h.scope);
   const sharedRefresh = loadWorkerFunction<(cfg: any, adapter: any, preserve?: boolean) => void>('refreshCliPluginGeneration', h.scope);
   h.scope.prepareCliPluginGenerationAndGateway = async (cfg: any, adapter: any, preserve?: boolean) => {
@@ -477,6 +450,22 @@ async function runRealSpawnBodyThroughTraexGate(opts: {
     observedCodexRpcEligibleOverrides,
   };
 }
+
+it('injects the trace locator before buildArgs serializes tool-shell env', async () => {
+  const result = await runRealSpawnBody({ initialPrompt: 'trace this turn', traceBytedcli: 'trigger' });
+  expect(result.buildArgsCalls).toHaveLength(1);
+  expect(result.buildArgsCalls[0]!.shellSubprocessEnv?.[ONCALL_BYTEDCLI_TRACE_BIN_ENV]).toBe('/fixture/trace');
+});
+
+it('keeps the real base PATH when neither bot nor trigger overrides PATH', async () => {
+  const result = await runRealSpawnBody({ initialPrompt: 'trace ordinary turn', traceBytedcli: 'ordinary' });
+  expect(result.buildArgsCalls).toHaveLength(1);
+  const path = result.buildArgsCalls[0]!.path;
+  expect(path).toBeDefined();
+  expect(path).not.toBe('/fixture/trace:');
+  expect(path!.startsWith('/fixture/trace:')).toBe(true);
+  expect(path!.split(delimiter)).toContain('/usr/bin');
+});
 
 describe('pure initial prompt delivery helpers', () => {
   it('routes non-argv adapters directly to queuedContent even when defer is false', () => {
@@ -559,60 +548,42 @@ describe('pure initial prompt delivery helpers', () => {
   });
 });
 
-describe('Issue #4080: TraeX snapshot/viewer PTY initial prompt keeps <botmux_skills>', () => {
-  it.each(['snapshot', 'viewer'] as const)(
-    'delivers <botmux_skills> on the opening PTY turn under TraeX %s override without mutating configured cliPathOverride',
-    async (mode) => {
-      const configuredPath = '/opt/traex/current/traex';
-      const baseCodexAppInput: CodexAppTurnInput = {
-        text: '请帮我排查线上问题',
-      };
-      const result = await runRealSpawnBodyThroughTraexGate({
-        mode,
-        initialPrompt: '请帮我排查线上问题',
-        cliPathOverride: configuredPath,
-        promptCodexAppInput: baseCodexAppInput,
-      });
+describe('TraeX direct PTY initial prompt', () => {
+  it('delivers <botmux_skills> on the opening PTY turn without changing the configured executable', async () => {
+    const configuredPath = '/opt/traex/current/traex';
+    const result = await runRealSpawnBody({
+      initialPrompt: '请帮我排查线上问题',
+      cliPathOverride: configuredPath,
+      promptCodexAppInput: { text: '请帮我排查线上问题' },
+    });
 
-      // Adapter rebuilt against the frozen snapshot/viewer binary
-      expect(result.createdOverrides.at(-1)).toBe(
-        mode === 'snapshot'
-          ? '/tmp/traex-snapshots/snap-1/traex'
-          : '/tmp/traex-snapshots/viewer-snap/traex',
-      );
-      // Configured path on msg/lastInitConfig stays untouched and codexRpcEligible sees configured path
-      expect(result.initMsg.cliPathOverride).toBe(configuredPath);
-      expect(result.scope.lastInitConfig.cliPathOverride).toBe(configuredPath);
-      expect(result.observedCodexRpcEligibleOverrides).toContain(configuredPath);
-      expect(result.observedCodexRpcEligibleOverrides).not.toContain('/tmp/traex-snapshots/snap-1/traex');
-      expect(result.observedCodexRpcEligibleOverrides).not.toContain('/tmp/traex-snapshots/viewer-snap/traex');
+    expect(result.createdOverrides.at(-1)).toBe(configuredPath);
+    expect(result.initMsg.cliPathOverride).toBe(configuredPath);
+    expect(result.scope.lastInitConfig.cliPathOverride).toBe(configuredPath);
+    expect(result.observedCodexRpcEligibleOverrides).toContain(configuredPath);
+    expect(result.buildArgsCalls).toMatchObject([{ initialPrompt: undefined }]);
+    expect(result.pendingMessages).toHaveLength(1);
+    expect(result.pendingMessages[0].content).toBe(`请帮我排查线上问题
 
-      // Non-argv TraeX never passes initialPrompt on argv
-      expect(result.buildArgsCalls).toEqual([{ initialPrompt: undefined }]);
-      // Opening PTY turn carries the full <botmux_skills> catalog and structured app context
-      expect(result.pendingMessages).toHaveLength(1);
-      expect(result.pendingMessages[0].content).toBe(`请帮我排查线上问题\n\n${SKILL_CATALOG}`);
-      expect(result.pendingMessages[0].codexAppInput?.additionalContext?.botmux_plugin_skills).toEqual({
-        kind: 'application',
-        value: SKILL_CATALOG,
-      });
-      // Fingerprint is staged on the queued item, NOT prematurely marked delivered before write
-      expect(result.pendingMessages[0].skillCatalogFingerprint).toBe('fp-traex-1');
-      expect(result.scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
-    },
-  );
+${SKILL_CATALOG}`);
+    expect(result.pendingMessages[0].codexAppInput?.additionalContext?.botmux_plugin_skills).toEqual({
+      kind: 'application',
+      value: SKILL_CATALOG,
+    });
+    expect(result.pendingMessages[0].skillCatalogFingerprint).toBe('fp-traex-1');
+    expect(result.scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
+  });
 
-  it('keeps scheduled TraeX snapshot opening turn queued once with <botmux_skills> and serial flag', async () => {
+  it('keeps scheduled TraeX direct opening turn queued once with <botmux_skills> and serial flag', async () => {
     const scheduledTurnId = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
-    const result = await runRealSpawnBodyThroughTraexGate({
-      mode: 'snapshot',
+    const result = await runRealSpawnBody({
       initialPrompt: '每日巡检任务',
       cliPathOverride: '/opt/traex/current/traex',
       turnId: scheduledTurnId,
     });
 
     expect(result.scope.lastSpawnDeferInitialPrompt).toBe(true);
-    expect(result.buildArgsCalls).toEqual([{ initialPrompt: undefined }]);
+    expect(result.buildArgsCalls).toMatchObject([{ initialPrompt: undefined }]);
     expect(result.pendingMessages).toHaveLength(1);
     expect(result.pendingMessages[0]).toMatchObject({
       content: `每日巡检任务\n\n${SKILL_CATALOG}`,
@@ -623,8 +594,7 @@ describe('Issue #4080: TraeX snapshot/viewer PTY initial prompt keeps <botmux_sk
   });
 
   it('keeps empty prompt cold start empty and defers <botmux_skills> until the first real turn', async () => {
-    const result = await runRealSpawnBodyThroughTraexGate({
-      mode: 'snapshot',
+    const result = await runRealSpawnBody({
       initialPrompt: '',
       cliPathOverride: '/opt/traex/current/traex',
     });
@@ -633,12 +603,11 @@ describe('Issue #4080: TraeX snapshot/viewer PTY initial prompt keeps <botmux_sk
     expect(result.scope.deferredPluginSkillCatalog).toBe(SKILL_CATALOG);
     expect(result.scope.deferredPluginSkillCatalogFingerprint).toBe('fp-traex-1');
     expect(result.scope.deliveredPluginSkillCatalogFingerprint).toBeUndefined();
-    expect(result.buildArgsCalls).toEqual([{ initialPrompt: undefined }]);
+    expect(result.buildArgsCalls).toMatchObject([{ initialPrompt: undefined }]);
   });
 
   it('keeps persistent reattach skipping plugin generation and preserving original opening prompt', async () => {
-    const result = await runRealSpawnBodyThroughTraexGate({
-      mode: 'snapshot',
+    const result = await runRealSpawnBody({
       initialPrompt: 'reattach waking turn',
       cliPathOverride: '/opt/traex/current/traex',
       willReattachPersistent: true,

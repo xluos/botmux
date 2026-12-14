@@ -33,7 +33,7 @@ import { AskDispatchError, nativeGatewayExecutionEndedResult } from './ask-types
 import type { NativeGatewayAnswerAction } from './native-gateway-contract.js';
 import { supportsAskCustomInput, parseAskCustomFields } from './ask-custom-input.js';
 import { askChoiceProblem, splitAskTexts } from './ask-choice.js';
-import { isHookPermissionAsk, PERMISSION_ALLOW_ALWAYS_KEY } from './ask-hook/types.js';
+import { isHookPermissionAsk, isPermissionApprovalAsk, PERMISSION_ALLOW_ALWAYS_KEY } from './ask-hook/types.js';
 import { allowsTaskOwnerAnswer, type AskOwnerBinding } from './ask-owner-answer.js';
 
 /** Origins for which restart-resume + durable handoff are enabled. Only a
@@ -87,6 +87,9 @@ interface InternalPending extends Omit<PendingAsk, 'selections'> {
    * reattachByRequest for the two sub-cases (awaiting click / stashed answer).
    */
   dormant?: boolean;
+  /** Runtime-only fence captured by the daemon for hook permission cards.
+   *  Restored dormant cards deliberately have no such live execution proof. */
+  permissionOriginIsCurrent?: () => boolean;
   /** Durable handoff: a terminal result that arrived while dormant, held until
    *  the reconnecting hook claims it. */
   answeredResult?: AskResult;
@@ -117,20 +120,20 @@ let dispatcher: AskCardDispatcher | null = null;
 /** The row predicate and the event payload deliberately use the same pending-set
  *  derivation. Never toggle the boolean per ask: two permission cards can overlap
  *  on one session, so settling one must not clear the other's needs-you signal. */
-function hasPendingHookPermissionAsk(larkAppId: string, sessionId: string): boolean {
+function hasPendingPermissionApprovalAsk(larkAppId: string, sessionId: string): boolean {
   return listPendingAsks().some(ask =>
-    ask.larkAppId === larkAppId && ask.sessionId === sessionId && isHookPermissionAsk(ask));
+    ask.larkAppId === larkAppId && ask.sessionId === sessionId && isPermissionApprovalAsk(ask));
 }
 
 /** Publish only at a permission ask's actual pending-state edges. The bus catches
  *  subscriber failures, so dashboard delivery cannot interrupt broker settlement. */
 function publishPermissionPromptActive(ask: InternalPending): void {
-  if (!isHookPermissionAsk(ask)) return;
+  if (!isPermissionApprovalAsk(ask)) return;
   dashboardEventBus.publish({
     type: 'session.update',
     body: {
       sessionId: ask.sessionId,
-      patch: { permissionPromptActive: hasPendingHookPermissionAsk(ask.larkAppId, ask.sessionId) },
+      patch: { permissionPromptActive: hasPendingPermissionApprovalAsk(ask.larkAppId, ask.sessionId) },
     },
   });
 }
@@ -277,6 +280,8 @@ export function answerNativeGatewayAsk(input: {
   questionIndex?: number;
   key?: string;
   text?: string;
+  /** `choose`: the whole answer, submitted as it is (never the draft). */
+  selections?: ReadonlyArray<ReadonlyArray<string>>;
   confirmEmpty?: boolean;
 }): AskClickOutcome {
   if (!isNativeGatewayResponder(input.by)) return 'unauthorized';
@@ -288,12 +293,18 @@ export function answerNativeGatewayAsk(input: {
   if (target && isHookPermissionAsk(target)) {
     if (input.action === 'toggle' && input.key === PERMISSION_ALLOW_ALWAYS_KEY) return 'unauthorized';
     if (input.action === 'submit' && target.selections.get(0)?.has(PERMISSION_ALLOW_ALWAYS_KEY)) return 'unauthorized';
+    if (input.action === 'choose' && input.selections?.some(keys => keys.includes(PERMISSION_ALLOW_ALWAYS_KEY))) return 'unauthorized';
   }
   if (input.action === 'toggle') {
     return toggleAskWith({ askId, nonce, by, questionIndex: input.questionIndex ?? -1, key: input.key ?? '' }, authority);
   }
   if (input.action === 'submit') {
     return submitAskWith({ askId, nonce, by, confirmEmpty: input.confirmEmpty }, authority);
+  }
+  if (input.action === 'choose') {
+    // Without a whole answer there is nothing to submit: the draft is never a fallback here.
+    if (!input.selections) return 'stale';
+    return submitAskWith({ askId, nonce, by, selections: input.selections, confirmEmpty: input.confirmEmpty }, authority);
   }
   const ask = pending.get(askId);
   // A text answer carries no nonce of its own downstream; bind it to this ask
@@ -329,6 +340,35 @@ function expireAskAtDeadline(ask: InternalPending | undefined): void {
   }
 }
 
+function permissionOriginChanged(ask: InternalPending): boolean {
+  return isHookPermissionAsk(ask) && ask.permissionOriginIsCurrent?.() === false;
+}
+
+function restoredPermissionWithoutFence(ask: InternalPending): boolean {
+  return isHookPermissionAsk(ask) && ask.dormant === true && !ask.permissionOriginIsCurrent;
+}
+
+/** Card-side preflight for the one permission answer that writes persistent
+ *  config. The broker checks again after the async write; a lost race is undone
+ *  by preparePermissionAllowAlways's existing epoch-guarded rollback. */
+export function isPermissionAskOriginCurrent(askId: string): boolean {
+  const ask = pending.get(askId);
+  return !!ask && !ask.settled && isHookPermissionAsk(ask)
+    && !permissionOriginChanged(ask) && !restoredPermissionWithoutFence(ask);
+}
+
+function settlePermissionOriginChanged(ask: InternalPending): void {
+  settle(ask.askId, {
+    kind: 'invalidated', reason: 'permission origin changed', failureCode: 'permission_origin_changed',
+    selected: null, by: null, comment: null, timedOut: false,
+  });
+}
+
+function invalidateChangedPermissionOrigin(ask: InternalPending | undefined): void {
+  if (!ask || ask.settled || !permissionOriginChanged(ask)) return;
+  settlePermissionOriginChanged(ask);
+}
+
 function gateAskDecision(
   ask: InternalPending | undefined,
   input: { nonce?: string; by: string },
@@ -336,6 +376,7 @@ function gateAskDecision(
 ): Exclude<AskClickOutcome, 'accepted' | 'toggled' | 'needs_empty_confirm'> | 'ready' {
   invalidateClosedExplicitAsk(ask);
   expireAskAtDeadline(ask);
+  invalidateChangedPermissionOrigin(ask);
   const gate = gateHumanDecisionAttempt({
     exists: !!ask,
     nonceMatches: !!ask && (input.nonce === undefined || ask.nonce === input.nonce),
@@ -485,6 +526,8 @@ function registerAskInternal(input: CreateAskInput, hostManaged: boolean, signal
       requestId,
       originKind,
       resumable,
+      ...(input.permissionRequest !== undefined ? { permissionRequest: input.permissionRequest } : {}),
+      ...(input.permissionOriginIsCurrent ? { permissionOriginIsCurrent: input.permissionOriginIsCurrent } : {}),
       nonce,
       larkAppId: input.larkAppId,
       chatId: input.chatId,
@@ -578,6 +621,7 @@ function sameIdentity(ask: InternalPending, input: CreateAskInput): boolean {
     ask.answererOpenId === input.answererOpenId &&
     JSON.stringify(ask.deliveryTarget) === JSON.stringify(input.deliveryTarget) &&
     JSON.stringify(ask.nativeGatewayOrigin) === JSON.stringify(input.nativeGatewayOrigin) &&
+    isHookPermissionAsk(ask) === isHookPermissionAsk(input) &&
     questionsShape(ask.questions) === questionsShape(input.questions)
   );
 }
@@ -801,6 +845,7 @@ function persistFromInternal(ask: InternalPending, strict = false): void {
     askKey: ask.askKey,
     requestId: ask.requestId,
     originKind: ask.originKind,
+    ...(ask.permissionRequest !== undefined ? { permissionRequest: ask.permissionRequest } : {}),
     askId: ask.askId,
     nonce: ask.nonce,
     larkAppId: ask.larkAppId,
@@ -953,6 +998,15 @@ function submitAskWith(
       built.push([...sel]);
     }
     answers = built;
+  }
+
+  // A restored permission card has no live execution fence. Preserve ordinary
+  // answer handoff + CLI-outcome takeover, but never let its allow_always choice
+  // create a persistent approval side effect or a green answered settlement.
+  if (restoredPermissionWithoutFence(ask)
+    && answers[0]?.includes(PERMISSION_ALLOW_ALWAYS_KEY)) {
+    settlePermissionOriginChanged(ask);
+    return 'already_settled';
   }
 
   // 空提交二次确认（防手滑）：鉴权 + nonce + 单选约束都过了，若「每个问题都允许空集
@@ -1260,6 +1314,31 @@ export function listPendingAsksByAnchor(args: AskMessageAnchor): PendingAsk[] {
     else if (legacyFallbackMatches(ask, args)) fallback.push(snapshot(ask));
   }
   return exact.length > 0 ? exact : fallback;
+}
+
+/** Locate a live ask explicitly quoted by its delivered card ID for a thin
+ * native-topic event whose root_id was omitted. This is only a locator: normal
+ * answerer locking, canTalk, revision and settlement checks still run in
+ * submitCustomReply. Keep the same strict app/chat isolation as anchor lookup,
+ * and fail closed if corrupted state ever exposes duplicate card IDs. */
+export function findPendingAskByCardForRootlessTopic(args: {
+  larkAppId: string;
+  chatId: string;
+  cardMessageId: string;
+}): PendingAsk | undefined {
+  let match: PendingAsk | undefined;
+  for (const ask of pending.values()) {
+    // Adjudicate the deadline first so an expired-but-timer-not-yet-fired ask
+    // cannot reroute a thin event and then be rejected at settlement. This keeps
+    // the routing locator and submit path on the same liveness verdict.
+    expireAskAtDeadline(ask);
+    if (isUnclaimedHookAsk(ask)) continue;
+    if (ask.settled || ask.larkAppId !== args.larkAppId || ask.chatId !== args.chatId
+      || ask.cardMessageId !== args.cardMessageId) continue;
+    if (match) return undefined;
+    match = snapshot(ask);
+  }
+  return match;
 }
 
 /** Locate a restored legacy or rootless host-choice ask explicitly quoted by
@@ -1575,6 +1654,7 @@ export function restorePersistedAsks(now: number = Date.now(), larkAppId?: strin
       askKey: p.askKey,
       requestId: p.requestId,
       originKind: p.originKind,
+      ...(p.permissionRequest !== undefined ? { permissionRequest: p.permissionRequest } : {}),
       resumable: true, // only resumable origins were ever persisted
       nonce: p.nonce,
       larkAppId: p.larkAppId,
@@ -1909,6 +1989,7 @@ function snapshot(ask: InternalPending): PendingAsk {
     timeoutMs: _tm, timeoutStartsAfterDelivery: _td, timeoutStartedAt: _ts,
     askKey: _ak, requestId: _rid, resumable: _rs,
     dormant: _dm, answeredResult: _ar, terminalResult: _tr,
+    permissionOriginIsCurrent: _po,
     legacyUnscopedChatText: _lu,
     ...rest
   } = ask;

@@ -8,6 +8,7 @@ import type {
   GatewayTrustedResultDeliveryHandler,
   GatewayTrustedResultStatusHandler,
   GatewayTrustedTurnIdentityProvider,
+  GatewayTrustedTurnIdentity,
   GatewayReadOnlyPolicy,
 } from './gateway.js';
 import { acceptMcpGatewayHandshake, mcpGatewayAuthTokenPath } from './socket-auth.js';
@@ -65,9 +66,11 @@ export async function startSessionMcpGatewayHost(opts: {
   sessionId: string;
   dataDir: string;
   trustedTurnIdentity?: GatewayTrustedTurnIdentityProvider;
+  refreshTrustedTurnIdentity?: () => Promise<GatewayTrustedTurnIdentity | undefined>;
   trustedResultDelivery?: GatewayTrustedResultDeliveryHandler;
   trustedResultStatus?: GatewayTrustedResultStatusHandler;
   protectedCallLifetime?: ProtectedMcpCallLifetimeHandler;
+  observeScheduledHandoffUnknown?: (identity: GatewayTrustedTurnIdentity | undefined) => void;
   protectedResultDeliveryAvailable?: () => boolean;
   resultEgressPolicy?: GatewayResultEgressPolicy;
   linkRefRegistration?: GatewayLinkRefRegistrationHandler;
@@ -114,9 +117,11 @@ export async function startSessionMcpGatewayHost(opts: {
         BOTMUX_SESSION_ID: opts.sessionId,
       }, {
         trustedTurnIdentity: opts.trustedTurnIdentity,
+        refreshTrustedTurnIdentity: opts.refreshTrustedTurnIdentity,
         trustedResultDelivery: opts.trustedResultDelivery,
         trustedResultStatus: opts.trustedResultStatus,
         protectedCallLifetime: opts.protectedCallLifetime,
+        observeScheduledHandoffUnknown: opts.observeScheduledHandoffUnknown,
         protectedResultDeliveryAvailable: opts.protectedResultDeliveryAvailable,
         resultEgressPolicy,
         linkRefRegistration: opts.linkRefRegistration,

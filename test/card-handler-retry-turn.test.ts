@@ -110,6 +110,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   withActiveSessionKeyLock: vi.fn(async (_m: any, _k: string, action: () => any) => action()),
   buildStreamingCardJson: vi.fn(),
   substituteCardControlFor: vi.fn(() => undefined),
+  streamingCardPresentationImageKey: vi.fn(() => undefined),
   silentIdleCardFlag: vi.fn(() => false),
   idleCardLabel: vi.fn(() => undefined),
   streamCardLabel: vi.fn(() => undefined),
@@ -136,6 +137,11 @@ vi.mock('../src/im/lark/event-dispatcher.js', () => ({
   canOperate: vi.fn(() => true),
   canTalk: vi.fn(() => true),
   canRunDaemonCommand: vi.fn(() => true),
+}));
+
+const hostedSourceRefMock = vi.fn<() => string | undefined>();
+vi.mock('../src/im/lark/transport/hosted-connection.js', () => ({
+  hostedIngressTurnSourceRef: () => hostedSourceRefMock(),
 }));
 
 vi.mock('../src/core/session-activity.js', () => ({
@@ -197,12 +203,32 @@ import { sessionKey, type DaemonSession } from '../src/core/types.js';
 import type { Session, FailedTurnRecord } from '../src/types.js';
 import { sensitiveCardActionMeta } from '../src/im/lark/card-action-routes.js';
 import { takePurgeClickRollback } from '../src/services/image-purge-recovery.js';
+import { hostedTurnProvenance } from '../src/core/hosted-turn-provenance.js';
+import { hostedTurnGolden, issueHostedTurnProofForTest } from './helpers/hosted-turn-proof.js';
 
 const LARK_APP_ID = 'cli_app_1';
 const OWNER = 'ou_owner_user';
 const ROOT = 'om_root_retry';
 const SID = 'sess-retry-1';
 const TURN = 'turn-aaaaaaaa-bbbb';
+const hostedClaims = JSON.parse(hostedTurnGolden.payloadJson) as Record<string, unknown>;
+
+function captureHostedCardGrant(eventId: string, turnGrantId: string): string {
+  return hostedTurnProvenance.capture({
+    appId: LARK_APP_ID,
+    eventId,
+    eventType: 'card.action.trigger',
+    messageId: 'om_quote_click',
+    bodySha256: hostedClaims.bodySha256 as string,
+    generation: 42,
+    incarnation: 7,
+    turnGrantId,
+    turnProof: issueHostedTurnProofForTest({
+      appId: LARK_APP_ID, eventId, eventType: 'card.action.trigger', messageId: 'om_quote_click',
+      hostedGeneration: 42, hostedIncarnation: 7, turnGrantId,
+    }),
+  });
+}
 
 function makeFailedTurn(over: Partial<FailedTurnRecord> = {}): FailedTurnRecord {
   return {
@@ -287,6 +313,7 @@ function depsWith(ds: DaemonSession | undefined) {
 }
 
 beforeEach(() => {
+  hostedSourceRefMock.mockReset();
   sendWorkerInputMock.mockReset();
   sendWorkerInputMock.mockReturnValue(true);
   forkWorkerMock.mockReset();
@@ -409,6 +436,45 @@ describe('retry_turn — happy path', () => {
     } as any);
     await handleCardAction(actionData(TURN, null, 'retry_last_task'), depsWith(ds), LARK_APP_ID);
     expect(forkWorkerMock.mock.calls[0][1]).toMatchObject({ isFollowUp: true });
+  });
+
+  it('retry_last_task rebuilds Qoder image metadata from persisted lastAttachments on replay', async () => {
+    const image = { type: 'image' as const, path: '/tmp/retry-shot.png', name: 'retry-shot.png', resourceKey: 'img_retry' };
+    const ds = makeDs({
+      worker: null,
+      streamCardId: undefined,
+      lastCliInput: 'inspect this image',
+      lastUserPrompt: 'inspect this image',
+      lastCliInputTurnId: 'om_last',
+      usageLimit: { retryReady: true, retryAtMs: 0 },
+      sessionOverrides: { lastAttachments: [image] },
+    } as any);
+    await handleCardAction(actionData(TURN, null, 'retry_last_task'), depsWith(ds), LARK_APP_ID);
+    // The shared retryInput is handed to forkManualTurn (cold) / sendWorkerInput (live);
+    // attachments are the canonical source localImagesForSession falls back to.
+    expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+    const payload = forkWorkerMock.mock.calls[0][1] as any;
+    expect(payload.attachments).toEqual([image]);
+  });
+
+  it('retry_last_task preserves localImages-only follow-up paths when no attachments are stored', async () => {
+    // Production bundled raw-input follow-ups call rememberLastCliInput with
+    // only { content, localImages } and no attachments; the persisted
+    // lastLocalImages must survive and be replayed (the R2 P2 regression).
+    const ds = makeDs({
+      worker: null,
+      streamCardId: undefined,
+      lastCliInput: 'follow-up with image',
+      lastUserPrompt: 'follow-up with image',
+      lastCliInputTurnId: 'om_last',
+      usageLimit: { retryReady: true, retryAtMs: 0 },
+      sessionOverrides: { lastLocalImages: ['/tmp/local-only.png'] },
+    } as any);
+    await handleCardAction(actionData(TURN, null, 'retry_last_task'), depsWith(ds), LARK_APP_ID);
+    expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+    const payload = forkWorkerMock.mock.calls[0][1] as any;
+    expect(payload.localImages).toEqual(['/tmp/local-only.png']);
+    expect(payload.attachments).toBeUndefined();
   });
 
   it('strips clientUserMessageId so a resend cannot be deduped away', async () => {
@@ -786,6 +852,30 @@ describe('/quote cold admission', () => {
     expect(rememberLastCliInputMock).toHaveBeenCalledWith(ds, expect.any(String), input, options.turnId);
     expect(ds.currentTurnId).toBe(options.turnId);
   });
+  it('binds the confirmed interaction instead of an earlier same-card picker grant', async () => {
+    const earlier = captureHostedCardGrant('evt_quote_select', 'grant-quote-select');
+    const confirmed = captureHostedCardGrant('evt_quote_confirm', 'grant-quote-confirm');
+    hostedSourceRefMock.mockReturnValue(confirmed);
+    const ds = makeDs({ worker: null });
+    try {
+      await handleCardAction(event(), depsWith(ds), LARK_APP_ID);
+      expect(forkWorkerMock).toHaveBeenCalledOnce();
+      expect(ds.hostedTurnSourceRefs?.get('om_quote_click')).toBe(confirmed);
+      hostedTurnProvenance.bind(confirmed, {
+        appId: LARK_APP_ID, sessionId: SID, turnId: 'om_quote_click', dispatchAttempt: 1,
+      });
+      expect(hostedTurnProvenance.resolveTurn(LARK_APP_ID, SID, 'om_quote_click')?.turnGrantId)
+        .toBe('grant-quote-confirm');
+    } finally {
+      hostedTurnProvenance.clearSession(SID);
+      // The earlier picker interaction was never turn-bound; bind it only to a
+      // separate cleanup scope so this real singleton leaves no test residue.
+      hostedTurnProvenance.bind(earlier, {
+        appId: LARK_APP_ID, sessionId: 'quote-picker-cleanup', turnId: 'om_quote_click', dispatchAttempt: 1,
+      });
+      hostedTurnProvenance.clearSession('quote-picker-cleanup');
+    }
+  });
   it.each([false, true])('does not commit a refused cold quote even if fork returns %s', async handled => {
     const ds = makeDs({ worker: null });
     forkWorkerMock.mockImplementation((_ds, _input, _resume, opts) => { opts.onAdmission('rejected'); return handled; });
@@ -962,5 +1052,55 @@ describe('TRAE saved prompt recovery', () => {
     await handleCardAction(data, depsWith(ds), LARK_APP_ID);
     expect(sendWorkerInputMock).not.toHaveBeenCalled();
     expect(ds.session.lastFailedTurn?.retryCount).toBe(0);
+  });
+});
+
+// 🔊 语音总结 opens its turn through the same manual-turn admission as
+// retry_last_task when the worker has exited.
+describe('voice_summary cold admission', () => {
+  const event = (cardId: string) => ({ operator: { open_id: OWNER },
+    context: { open_message_id: cardId }, action: { value: {
+      action: 'voice_summary', root_id: ROOT, session_id: SID, chat_id: 'oc_chat',
+    } } });
+  const coldDs = () => {
+    const ds = makeDs({ worker: null, lastCliInputTurnId: TURN });
+    ds.session.turnReplyContexts = { [TURN]: { target: { mode: 'thread', rootMessageId: ROOT } } };
+    return ds;
+  };
+
+  it('starts the worker with the voice instruction under a turn of its own, destination saved first', async () => {
+    const ds = coldDs();
+    const saved: Session[] = [];
+    updateSessionMock.mockImplementation(row => { saved.push(structuredClone(row)); });
+
+    const res = await handleCardAction(event('om_voice_cold'), depsWith(ds), LARK_APP_ID);
+
+    expect(res?.toast?.type).toBe('success');
+    expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+    const [target, input, options] = forkWorkerMock.mock.calls[0];
+    expect(target).toBe(ds);
+    expect(input.content).toContain('botmux send --voice');
+    expect(options).toEqual({ resume: true, turnId: expect.any(String) });
+    expect(options.turnId).not.toBe(TURN);
+    expect(saved[0]?.turnReplyContexts?.[options.turnId]?.target).toEqual({ mode: 'thread', rootMessageId: ROOT });
+    expect(updateSessionMock.mock.invocationCallOrder[0]).toBeLessThan(forkWorkerMock.mock.invocationCallOrder[0]);
+  });
+
+  it.each([false, true])('keeps the button usable when the start is rejected (fork returns %s)', async handled => {
+    const ds = coldDs();
+    forkWorkerMock.mockImplementationOnce((_ds, _input, _resume, options) => {
+      options?.onAdmission?.('rejected');
+      return handled;
+    });
+
+    // A card of its own per case: the handler dedupes voice clicks by card id.
+    const card = `om_voice_rejected_${handled}`;
+    const rejected = await handleCardAction(event(card), depsWith(ds), LARK_APP_ID);
+
+    expect(rejected?.toast?.type).toBe('warning');
+    expect(Object.keys(ds.session.turnReplyContexts ?? {})).toEqual([TURN]);
+    const again = await handleCardAction(event(card), depsWith(ds), LARK_APP_ID);
+    expect(again?.toast?.type).toBe('success');
+    expect(forkWorkerMock).toHaveBeenCalledTimes(2);
   });
 });

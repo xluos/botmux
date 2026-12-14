@@ -1,12 +1,13 @@
 import { createProtectedLoopbackProxyAttestation, PROTECTED_LOOPBACK_ATTESTATION_HEADER } from '../src/core/protected-loopback-attestation.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { __testOnly_resetTriggerTurns, rememberTriggerTurn } from '../src/core/turn-origin.js';
-import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
+import { startIpcServer, setIpcAuthSecret, setLarkAppId, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { readAttestedProcessStartIdentity } from '../src/utils/process-identity.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import { spawnTsEvalWithRepoImports, spawnTsScript } from './helpers/ts-runner.js';
 import { fetchDaemonIpc } from '../src/core/daemon-ipc-auth.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { loopbackFetchImpl } from '../src/core/loopback-fetch.js';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { publishActiveTurn, writeSessionIdentity, recallProvenIdentityContent } from '../src/core/cli-identity.js';
@@ -18,6 +19,7 @@ let ipc: IpcServerHandle | null = null;
 let previousDataDir = '';
 afterEach(async () => {
   __testOnly_resetTriggerTurns();
+  setLarkAppId('');
   if (ipc) await ipc.close(); ipc = null; setIpcAuthSecret(null); vi.restoreAllMocks();
   if (previousDataDir) { config.session.dataDir = previousDataDir; previousDataDir = ''; }
 });
@@ -63,6 +65,26 @@ async function startProvenPlatformTurn() {
   previousDataDir = config.session.dataDir;
   config.session.dataDir = dataDir;
   return { ds, turnId, attest, botConfig, dataDir };
+}
+
+function promoteBotOwner(ds: any, botConfig: any): void {
+  ds.managedTurnOrigin.callerOpenId = 'ou_sourcebot';
+  ds.managedTurnOrigin.trustedCaller = {
+    requestUserOpenId: 'ou_sourcebot', requestUserUnionId: 'on_sourcebot',
+    requestLarkAppId: 'cli_execution', senderType: 'bot',
+    botOwner: {
+      openId: 'ou_boundowner', unionId: 'on_boundowner',
+      email: 'bound@example.com', source: 'bot_config',
+    },
+  };
+  botConfig.triggerUserAuth.allowBotActorOwner = true;
+}
+
+async function requestExecutionIdentity(ds: any, fields: Record<string, unknown> = {}) {
+  return fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution-identity`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: ds.session.sessionId, tool: 'bytedcli', ...fields }),
+  });
 }
 
 async function request(body: unknown) {
@@ -144,6 +166,76 @@ const mockDocument = {
   origin: 'unknown',
 };
 
+it('publishes bytedcli evidence only for the proven, currently unprotected Oncall execution', async () => {
+  const { ds, attest, botConfig, dataDir } = await startProvenPlatformTurn();
+  const registry = await import('../src/bot-registry.js');
+  const store = await import('../src/services/session-store.js');
+  const { ensureSessionOncallTraceDir, recordOncallTraceTurn } = await import('../src/services/oncall-trace.js');
+  const { ProtectedResultStore } = await import('../src/services/protected-result-store.js');
+  const { ONCALL_BYTEDCLI_TRACE_ROUTE } = await import('../src/services/oncall-trace-bytedcli.js');
+  const workingDir = realpathSync(dataDir);
+  const traceDir = join(workingDir, 'trace');
+  mkdirSync(traceDir);
+  botConfig.defaultOncall = { enabled: true, since: 1, workingDir, traceDir, traceBytedcli: true };
+  ds.initConfig = { oncallTraceBytedcli: true };
+  Object.assign(ds.session, { chatId: ds.chatId, chatType: 'group', createdAt: new Date().toISOString(),
+    title: 'Fixture', workingDir, cliId: 'claude-code' });
+  setLarkAppId(ds.larkAppId);
+  vi.spyOn(registry, 'findOncallChat').mockReturnValue({ chatId: ds.chatId, workingDir } as never);
+  vi.spyOn(store, 'getSessionFresh').mockReturnValue(ds.session);
+  const protection = new ProtectedResultStore(workingDir);
+  const trace = ensureSessionOncallTraceDir({ bot: botConfig, session: ds.session, protection })!;
+  ds.session.oncallTraceDir = trace;
+  const request = () => loopbackFetchImpl(
+    `http://127.0.0.1:${ipc!.port}${ONCALL_BYTEDCLI_TRACE_ROUTE}`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-session': ds.session.sessionId },
+      body: JSON.stringify({ schemaVersion: 1, startedAt: '2024-01-01T10:00:00.000Z',
+        finishedAt: '2024-01-01T10:00:01.000Z', args: ['--token', 'fixture-token-value'],
+        stdout: 'api_key = fixture-token-value', stderr: '', exitCode: 0, signal: null, truncated: false }),
+    });
+  const settle = () => recordOncallTraceTurn({
+    bot: botConfig, session: ds.session, protection,
+    turn: { turnId: ds.managedTurnOrigin.turnId, dispatchAttempt: 3, status: 'completed' },
+  });
+  try {
+    const evidence = join(trace, 'bytedcli');
+    await vi.waitFor(() => expect(JSON.parse(readFileSync(join(trace, 'meta.json'), 'utf8')).startVersions).toBeDefined());
+    const proof = attest.getMockImplementation()!;
+    attest.mockReturnValue(null);
+    expect((await request()).status).toBe(403);
+    expect(existsSync(evidence)).toBe(false);
+    attest.mockImplementation(proof);
+    expect((await request()).status).toBe(200);
+    expect(existsSync(evidence)).toBe(false);
+    await settle();
+    const [leaf] = readdirSync(evidence);
+    expect(JSON.parse(readFileSync(join(evidence, leaf!), 'utf8'))).toMatchObject({
+      turnId: ds.managedTurnOrigin.turnId, dispatchAttempt: 3,
+      args: ['--token', '<redacted>'], stdout: 'api_key = <redacted>', exitCode: 0,
+    });
+    expect((await request()).status).toBe(409);
+    await settle();
+    expect(readdirSync(evidence)).toEqual([leaf]);
+    ds.managedTurnOrigin.turnId = 'om_protected_trace';
+    expect((await request()).status).toBe(200);
+    const fence = protection.withTraceProtectionFence.bind(protection);
+    vi.spyOn(ProtectedResultStore.prototype, 'withTraceProtectionFence').mockImplementationOnce((chatId, publish) => {
+      protection.begin({
+        appId: ds.larkAppId, chatId, sessionId: ds.session.sessionId,
+        turnId: ds.managedTurnOrigin.turnId, ownerUnionId: 'on_fixture', pluginId: 'fixture',
+      }, 'fixture', 'a'.repeat(64));
+      return fence(chatId, publish);
+    });
+    await settle();
+    expect(protection.sessionHasProtection(ds.larkAppId, ds.session.sessionId)).toBe(true);
+    expect(readdirSync(evidence)).toEqual([leaf]);
+    const events = readFileSync(join(trace, 'events.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    expect(events).toContainEqual(expect.objectContaining({ type: 'turn', bytedcliFilesCount: 1,
+      bytedcliFilesPrefix: expect.stringMatching(/^bytedcli\/[a-f0-9]{32}-$/) }));
+    expect(events.at(-1)).toMatchObject({ type: 'turn_redacted', turnId: 'om_protected_trace' });
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
+
 describe('POST /api/current-execution', () => {
   it('classifies registered background Git separately from a live Webhook turn', async () => {
     const ds = session();
@@ -187,15 +279,19 @@ describe('POST /api/current-execution', () => {
     expect((await classify()).status).toBe(403);
   });
 
-  it('serves only the current request credential, including after expiry or loss of its binding', async () => {
-    const { ds, dataDir } = await startProvenPlatformTurn();
+  it.each(['bytedcli', 'bitscli', 'codebase'] as const)('serves only the current request credential for %s without operation admission', async tool => {
+    const { ds, botConfig, dataDir } = await startProvenPlatformTurn();
     const turnId = 'trg_runas_webhook_bound';
+    botConfig.triggerUserAuth.gitTokenExchangeUrl = 'https://code.example.test/exchange';
+    vi.spyOn(await import('../src/platform/platform-http.js'), 'postJson').mockResolvedValue({
+      status: 200, json: { code: 0, data: { code_base_token: 'current.code.token' } },
+    });
     ds.managedTurnOrigin.turnId = turnId;
     const credentials = await import('../src/core/webhook-tool-credential.js');
     const allow = vi.spyOn(await import('../src/im/lark/event-dispatcher.js'), 'canOperate').mockReturnValue(true);
     const fetchIdentity = (fields: Record<string, unknown> = {}) => fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution-identity`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ sessionId: ds.session.sessionId, tool: 'bytedcli', ...fields }),
+      body: JSON.stringify({ sessionId: ds.session.sessionId, tool, ...fields }),
     });
     try {
       writeSessionIdentity(dataDir, ds.session.sessionId, {
@@ -207,13 +303,16 @@ describe('POST /api/current-execution', () => {
         async () => ({ status: 200, json: { jwt: token, username: 'caller', expiresAt: Date.now() + 60_000 } }),
         { machineId: 'test-machine', machineToken: 'test-token', platformUrl: 'https://platform.example.test' },
       )).toBe(true);
-      const verified = await (await fetchIdentity({ region: 'cn' })).json();
-      expect(verified.env).toContain(token);
+      const verifiedResponse = await fetchIdentity(tool === 'bytedcli' ? { region: 'cn' } : {});
+      expect(verifiedResponse.status).toBe(200);
+      const verified = await verifiedResponse.json();
+      expect(verified.env).toContain(tool === 'codebase' ? 'current.code.token' : token);
       expect(verified.env).not.toContain('stored.user.token');
-      expect(allow).toHaveBeenCalledWith(ds.larkAppId, ds.chatId, ds.managedTurnOrigin.callerOpenId, 'on_caller');
+      expect(allow).not.toHaveBeenCalled();
       expect((await fetchIdentity({ as: 'ou_else' })).status).toBe(403);
       allow.mockReturnValue(false);
-      expect((await (await fetchIdentity()).json()).env).toContain("BOTMUX_IDENTITY_MODE='denied'");
+      expect((await (await fetchIdentity()).json()).env).toBe(verified.env);
+      expect(allow).not.toHaveBeenCalled();
       allow.mockReturnValue(true);
       credentials.clearWebhookToolCredential(turnId);
       const missing = await (await fetchIdentity()).json();
@@ -343,6 +442,75 @@ describe('POST /api/current-execution', () => {
       expect(stale.code).toBe(77); expect(stale.stdout).toBe('');
     } finally { rmSync(dataDir, { recursive: true, force: true }); }
   });
+  it.each([
+    {
+      name: 'promotion opt-in closes',
+      invalidate: async (_ds: any, botConfig: any) => { botConfig.triggerUserAuth.allowBotActorOwner = false; },
+    },
+    {
+      name: 'owner becomes blocked',
+      invalidate: async (ds: any, _botConfig: any) => {
+        const bots = await import('../src/bot-registry.js');
+        (bots.getBot(ds.larkAppId) as any).resolvedBlockedUsers = ['ou_boundowner'];
+      },
+    },
+    {
+      name: 'another human interjects',
+      invalidate: async (ds: any, _botConfig: any) => {
+        ds.managedTurnOrigin.speakers = [{ openId: 'ou_otherhuman', turnId: 'om_interject' }];
+      },
+    },
+    {
+      name: 'provenance becomes incomplete',
+      invalidate: async (ds: any, _botConfig: any) => { ds.managedTurnOrigin.provenanceIncomplete = true; },
+    },
+  ])('revokes and clears published bot-owner identity when $name', async ({ invalidate }) => {
+    const { ds, botConfig, dataDir, turnId } = await startProvenPlatformTurn();
+    promoteBotOwner(ds, botConfig);
+    writeSessionIdentity(dataDir, ds.session.sessionId, {
+      tool: 'bytedcli', cloudJwt: 'owner-secret-jwt', turnId, openId: 'ou_boundowner',
+    }, 'proven');
+    try {
+      const before = await requestExecutionIdentity(ds);
+      expect(before.status).toBe(200);
+      expect(JSON.stringify(await before.json())).toContain('owner-secret-jwt');
+      await invalidate(ds, botConfig);
+      const after = await requestExecutionIdentity(ds);
+      expect(after.status).toBe(403);
+      expect(JSON.stringify(await after.json())).not.toContain('owner-secret-jwt');
+      expect(recallProvenIdentityContent(dataDir, ds.session.sessionId, turnId, 'bytedcli')).toBeUndefined();
+    } finally { rmSync(dataDir, { recursive: true, force: true }); }
+  });
+
+  it('uses the promoted owner for platform renewal without enabling explicit speaker switching', async () => {
+    const { ds, botConfig, dataDir, turnId } = await startProvenPlatformTurn();
+    promoteBotOwner(ds, botConfig);
+    const { publishTurnCliIdentity } = await import('../src/core/turn-cli-identity.js');
+    const { __setPlatformCredentialDepsForTest } = await import('../src/core/platform-credential-source.js');
+    const cloudJwt = `e30.${Buffer.from(JSON.stringify({ region: 'cn', exp: Date.now() / 1000 + 3600 })).toString('base64url')}.fixture`;
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
+      resolveUnionId: async () => 'on_boundowner',
+      requestGrant: async () => ({ ok: true, value: {
+        tool: 'bytedcli', unionId: 'on_boundowner', expiresAt: Date.now() + 3_600_000,
+        variables: { BYTEDCLI_USER_CLOUD_JWT: cloudJwt },
+      } }),
+    });
+    try {
+      await publishTurnCliIdentity({ botConfig, sessionDataDir: dataDir, sessionId: 's-execution',
+        senderOpenId: 'ou_boundowner', turnId, storageModel: 'proven' });
+      const switched = await requestExecutionIdentity(ds, { as: 'ou_boundowner' });
+      expect(switched.status).toBe(403);
+      expect(JSON.stringify(await switched.json())).not.toContain(cloudJwt);
+      const response = await requestExecutionIdentity(ds, { region: 'cn' });
+      expect(response.status).toBe(200);
+      expect(JSON.stringify(await response.json())).toContain(cloudJwt);
+    } finally {
+      __setPlatformCredentialDepsForTest(null);
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it('returns a distinct terminal error when the proven material is gone', async () => {
     const ds = session();
     vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's-execution' ? ds : undefined);
@@ -891,6 +1059,11 @@ describe('POST /api/current-execution', () => {
             expect(result).toMatchObject({ status: 403, body: {
               reason: scenario === 'worker replaced' ? 'lineage_unproven' : 'bytecloud_region_authorization_required',
             } });
+            // The re-authorization refusal carries the generic credentials
+            // page; the lineage refusal must not invent one.
+            expect(result.body.authorizeUrl).toBe(
+              scenario === 'reauth required' ? 'https://platform.example.test/credentials' : undefined,
+            );
             expect(result.body.env).toBeUndefined();
             expect(published()).toBe(initial);
             return;
@@ -1007,6 +1180,7 @@ describe('POST /api/current-execution', () => {
       const response = await fetchIdentity();
       if (requiresAuthorization) {
         expect(response).toMatchObject({ status: 403, body: { reason: 'codebase_grant_authorization_required' } });
+        expect(response.body.authorizeUrl).toBe('https://platform.example.test/credentials');
         expect(response.body.env).toBeUndefined();
         expect(envFor('codebase')).toContain(`CODEBASE_CLI_USER_JWT='${originalCode}'`);
         expect(await fetchIdentity()).toEqual(response);

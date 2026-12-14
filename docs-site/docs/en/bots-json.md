@@ -120,6 +120,7 @@ The optional `openApiBaseUrl` overrides OpenAPI and WS handshake origins for thi
 | `cliConfigDir` | Claude Code only: launch with `CLAUDE_CONFIG_DIR=<dir>`, so settings, login and transcripts all come from that directory. New sessions only |
 | `disableCliBypass` | `true` stops botmux from adding approval-bypass flags such as `--yolo` and `--dangerously-*` |
 | `promptCache` | Claude Code only: prompt-cache lifetime and idle keep-alive, e.g. `{"ttl":"1h","keepalive":{"enabled":true}}`. Fields you leave out follow the global setting; off by default |
+| `claudeCode` | Claude Code only: opt-in MCP isolation, e.g. `{"isolation":{"strictMcpConfig":true,"allowedMcpServers":["my-server"]}}`. Strict mode passes `--strict-mcp-config` with an `--mcp-config` allowlist built from the named servers plus the botmux gateway server. Named servers must be defined in the top-level user-scope `mcpServers` of the CLI config file (`~/.claude.json`, or `<cliConfigDir>/.claude.json`); project/local-scoped servers (the default `claude mcp add` scope) are not read and fail the spawn. Off by default |
 | `providerRecovery` | Claude Code only: continue automatically after a transient model-service failure, e.g. `{"enabled":true,"maxWaitMinutes":30}`. Fields you leave out follow the global setting; off by default. See [Global settings: auto-continue after provider failures](/global-settings#provider-recovery) |
 | `skillInjection` | How botmux's built-in skills reach the CLI: `prompt` (per session), `global` (installed into the CLI's global skills dir), or `off`. If unset, it follows the global setting, which defaults to `prompt`. See [Skills](/en/skill-cli) |
 | `customPassthroughCommands` | Extra slash commands passed through to the CLI, e.g. `["/export"]`. Entries that would clash with botmux's own commands are dropped. `/list-slash-command` shows the full list. See [Slash commands](/en/slash-commands) |
@@ -371,6 +372,7 @@ Requirements and limits:
 | Field | Description |
 |------|------|
 | `backendType` | Session backend: `tmux` (default), `zellij` (≥ 0.44), `herdr`, `zmx`, `hc` (Linux or macOS, explicit opt-in, bring your own herdr-core ≥ 0.1.19), `pty`. If a persistent backend like tmux isn't available on the machine, you get a card asking you to install it; botmux never silently falls back to pty. `pty` is used only when set explicitly, and its sessions don't survive a daemon restart. See [tmux backend](/en/tmux), [ZMX backend](/en/zmx), [hc backend](/en/hc) |
+| `herdrIdlePollMaxMs` | `herdr` backend only: the cap (ms) the screen-read interval doubles up to while the pane is unchanged. Default 5000, accepts 500–120000; an invalid value is ignored and the default kept. New output, a new message or a status change returns it to 500 ms at once. Raise it (e.g. 30000) when one machine keeps many sessions live, to cut herdr child processes; the trade-off is that output an idle session produces on its own can reach the chat up to that much later. Adopted external panes are not affected and stay at 5000. Applies to new sessions |
 | `launchShell` | Shell used to launch the CLI, overriding the daemon's `$SHELL`. Use `zsh` / `bash` / `fish` / `sh` or an absolute path. For when the login shell's rc file does something like `exec zsh` and the session never starts (you see `parse error` in the terminal). Once set, put PATH, nvm and so on in that shell's rc file (`~/.config/fish/config.fish` for fish). Applies to new tmux / zellij / zmx / hc sessions |
 | `lang` | UI language `zh` / `en`; falls back to the `BOTMUX_LANG` / `LANG` environment variables |
 | `p2pMode` | DM mode: `chat` (default, one continuous session), `thread` (each DM message starts its own session), `group` (each DM message gets its own session group). See [Group modes](/en/group) |
@@ -378,6 +380,7 @@ Requirements and limits:
 | `regularGroupMentionMode` | When an @ is required: `always` (default), `topic`, `never`, `ambient`. Override per group with `/mention-mode`. See [Mention mode](/en/mention-mode) |
 | `maxLiveWorkers` | Max sessions kept live at once, default 30. Beyond that, the least recently used sessions are suspended (background processes exit to free memory; the next message resumes them) |
 | `idleSuspendMinutes` | Suspend a session after it has been idle this many minutes. Unset by default, meaning idle sessions never time out |
+| `idleAutoCompact` | Default and notices for idle auto-compact ([`/idlecompact`](/en/slash-commands)), e.g. `{"enabled":true,"minutes":50,"notify":"compacted"}`. `enabled` / `minutes` (1–59, default 55) apply only to sessions that have no setting of their own; a session set with `/idlecompact on\|off\|minutes` or the card button (an explicit off included) keeps its own. `notify` applies to all of this bot's sessions: `all` (default, every notice), `compacted` (no "skipped, context too small" notice; completed compacts and failures still posted), `none` (nothing posted, log only). Unset fields inherit the [global setting](/en/global-settings#idle-auto-compact); with neither layer set it behaves as before: off by default, every notice posted |
 | `env` | Environment variables for this bot's sessions, `{ "KEY": "value" }`. See [GLM / third-party providers](#glm-provider) above and [Session environment](#session-env) below |
 | `envUnset` | Inherited variable names to remove from this bot's sessions, e.g. `["HTTPS_PROXY"]`. `PATH` / `HOME` and botmux-reserved variables can't be removed |
 | `envPolicy` | Process environment inheritance. Inherits the host environment by default; `strict` keeps only a baseline plus the names you list. See [Strict process environment](#strict-env) below |
@@ -581,8 +584,8 @@ What the cards look like and what each switch does: see [Live streaming cards](/
 | `hiddenStreamingCardButtons` | Hide buttons on the live card: `output`, `terminal`, `writeLink`, `compact`, `stop`, `close`. E.g. `["terminal", "writeLink", "close"]`. Also `/botconfig set hiddenStreamingCardButtons terminal,close` |
 | `streamingCardCommandButtons` | Claude Code sessions only: up to 4 extra live-card buttons, each typing one fixed slash command into the session, e.g. `[{"label": "📊 Context", "command": "/context"}]`. `label` is at most 24 characters; `command` must be a single-line slash command. A click while the session is busy is queued and sent once it is free; it is not sent (and the session says so) if the session switches conversation, the buttons change, or the clicker loses operate permission in the meantime. Unset by default: the card is unchanged. See [Live streaming card](/en/cards#command-buttons) |
 | `claudeEffortApplyNow` | Claude Code only: after an effort pick on the live card, an idle session reloads in place (`--resume`, conversation kept) so the new effort applies right away. Off by default: the pick is saved for this session and applies at its next launch |
-| `claudeAdvisorButton` | Claude Code only: a **🧠 Advisor** button on the live card that types `/advisor <claudeAdvisorButtonModel>` into the session; once Claude Code reports the advisor set, the card says Advisor is on. Off by default. See [Live streaming card](/en/cards#advisor-button) |
-| `claudeAdvisorButtonModel` | Model the Advisor button passes to `/advisor`, such as `fable`, `opus`, `sonnet` or a full model id. Default `opus` |
+| `claudeAdvisorButton` | Claude Code only: an Advisor dropdown on the live card (follow default / on / off) that applies to that session only and never changes Claude Code's global settings; a pick reloads the session in place (conversation kept). Off by default. See [Live streaming card](/en/cards#advisor-picker) |
+| `claudeAdvisorButtonModel` | Advisor model the dropdown's **On** uses, such as `fable`, `opus`, `sonnet` or a full model id. Default `opus` |
 | `pinStreamingCard` | `true` pins the current live status card; off by default. A failed pin doesn't affect anything else. Turn it off for one group with `/card pin off` |
 | `streamingCardAutoTitle` | Prefer the manual session title or the CLI's native AI-summarized title (Antigravity, Claude Code / Aiden / Seed / Relay [Genius is currently excluded], and Codex) in the live card header and follow updates as the CLI refreshes its summary; off by default. Until a title is available the header falls back to the current-turn user input; reading local metadata adds no model calls. Codex adopt/external historical sessions without a replayable native-title event keep the fallback instead of backfilling an existing title. Configurable in Dashboard card behavior, via `/botconfig set streamingCardAutoTitle on`, or `botmux setup add/edit --streaming-card-auto-title true` |
 | `cotEnabled` | On by default: show the model's thinking and tool calls live as a native Feishu "thinking" message. Turn off for one group with `/cot off` |
@@ -882,6 +885,7 @@ A listener config contains:
 | `contentPolicy.includeMentionedOpenIds` | Match on who the message really @-mentions (`ou_xxx`, open_ids as seen by this app) |
 | `contentPolicy.matchMode` | `any` (default): any condition matches; `all`: every condition must match |
 | `contentPolicy.resolveDocumentTitles` | Default `false`. When keywords don't match, look up the **title** of Feishu doc links in the message with the bot's identity and match against that (the body isn't read) |
+| `precheck` | Optional local inbound precheck hook, writable only directly in `bots.json`; Dashboard/IPC cannot add, change, or clear it. See below |
 
 ```json
 {
@@ -903,6 +907,71 @@ Good to know:
 - **Each matched message starts its own session.**
 - **Up to about 30 seconds of delay**: Feishu pushes some messages in real time; messages from other bots and messages that don't @ the bot are picked up by a history poll every 30 seconds. So for third-party alert bots, the default `all_except_excluded` plus `"bot"` is the safest choice: the history API may not return an `open_id` for third-party bots, so exact `open_id` matching can miss them.
 - **Matching doc titles**: only HTTPS `docx` / `wiki` links. The app needs the published scopes `drive:drive.metadata:readonly` (read doc titles) and `wiki:node:read` (or `wiki:wiki:readonly`). Without permission, or if the bot can't see the doc, it falls back to the message text.
+
+### Local inbound precheck hook (optional)
+
+`precheck` lets a host-side external program run a quick decision before a matched listener message starts a new topic session. It is off by default and runs only when `enabled: true` and `command` is a non-empty array of strings. Replies in an existing session, direct @-mentions of the bot, cross-topic follow-ups, and durable-primary dispatch do not run the hook.
+
+**Security boundary**: the command runs with the daemon's privileges via direct `spawn` (`shell: false`), so only a trusted operator who can edit the local `bots.json` should configure it. Dashboard/IPC listener saves and preview requests reject any body containing a `precheck` field (`403 precheck_local_config_only`). Saving the listener form without that field preserves an existing `precheck`; a group switching from "inherit global settings" to custom also inherits the global rule's `precheck` once. Switching to "turn off listening" or deleting the custom rule still removes the whole rule under the existing semantics.
+
+`cwd` accepts only local `precheck.cwd`; when omitted, the child inherits the daemon process working directory. The Dashboard-editable listener `workingDir`, bot `defaultWorkingDir`, and `defaultOncall.workingDir` are all ignored for hooks, so a Dashboard writer cannot change where a relative script is executed. A leading `~` is expanded for the cwd and executable path. For relative executables or cwd-dependent files, set a trusted `precheck.cwd` explicitly or use an absolute (or `~/`-prefixed) executable path in `command`.
+
+| Field | Description |
+|-------|-------------|
+| `enabled` | Default `false`; run only when explicitly set to `true` |
+| `command` | Non-empty argv array; the first item is the executable. No shell is involved |
+| `cwd` | Optional local working directory |
+| `timeoutMs` | Per-run timeout; default `3000`, hard cap `5000`. Non-numeric, `0`, negative, or other invalid values use the default; positive values are floored and at least `1`ms |
+| `shadowOnly` | When `true`, log the decision and always continue to session start; never reply, skip, or invoke `releaseCommand` |
+| `releaseCommand` | Optional idempotent rollback argv. Best-effort when reply delivery fails, an `allow` is not admitted, or the precheck result is ambiguous. Default timeout `1500ms` |
+
+The program receives one line of UTF-8 JSON on stdin:
+
+```json
+{
+  "lark_app_id": "cli_example",
+  "chat_id": "oc_example_chat",
+  "root_message_id": "om_session_anchor",
+  "thread_root_id": "om_thread_root",
+  "message_id": "om_inbound_message",
+  "listener_name": "example-listener",
+  "title": "Card title",
+  "card_text": "Resolved card text",
+  "shadow_only": false
+}
+```
+
+`root_message_id` matches the topic anchor used by the ensuing session; `thread_root_id` is Lark's original thread root (equal to `message_id` outside a thread). The program writes one JSON line to stdout:
+
+- `{"action":"allow"}`: continue with the normal session flow.
+- `{"action":"reply_and_skip","reply_text":"…"}`: send a reply and skip starting a session. Optional `kind` and `reason` are recorded in logs. `"skip_reply": true` skips silently without sending a reply.
+- Unknown extra fields are ignored. Empty stdout, invalid JSON, an unknown action, missing `reply_text`, a non-zero exit, timeout, output overflow, or spawn failure all **fail open**: the reason is logged and the normal session flow continues. stdout is capped at 128 KiB and stderr at 16 KiB; the whole child process group is cleaned up after exit or timeout. Ambiguous outcomes that may have mutated state (timeout, non-zero exit, protocol error, etc.) also invoke `releaseCommand`, except for spawn failures. Shadow mode never invokes it.
+
+`releaseCommand` receives one JSON line with `lark_app_id`, `chat_id`, `root_message_id`, `thread_root_id`, `message_id`, `listener_name`, and `release_reason`. Reasons are `precheck_uncertain`, `reply_error`, `reply_uncertain`, `not_admitted`, and `handle_new_topic_failed`. Rollback failures are logged only and never block inbound dispatch. If the listener rule is disabled/replaced while the command is running, or the history-poll pass is aborted, the returned decision no longer sends a reply or starts a session; an `allow` that was not admitted still gets a best-effort `not_admitted` rollback.
+
+`reply_and_skip` follows the listener's `replyPolicy.mode`: `thread` replies in the original topic, `chat` replies to the message, and `none` sends nothing. Reply text is rendered as a Card 2.0 card and automatically falls back to plain text when the serialized Lark request exceeds 30KB. A deterministic reply UUID is derived from the bot and message so Lark can deduplicate retries.
+
+```json
+{
+  "groupMessageListenerOverrides": {
+    "oc_example_chat": {
+      "mode": "custom",
+      "listener": {
+        "enabled": true,
+        "prompt": "Analyze matched events and reply in the original thread.",
+        "replyPolicy": { "mode": "thread" },
+        "precheck": {
+          "enabled": true,
+          "command": ["/usr/local/bin/listener-precheck"],
+          "releaseCommand": ["/usr/local/bin/listener-precheck", "--release"],
+          "timeoutMs": 3000,
+          "shadowOnly": false
+        }
+      }
+    }
+  }
+}
+```
 
 ## Summary command
 

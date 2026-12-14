@@ -5,6 +5,17 @@ import type {
   DurableJson,
   SessionLease,
 } from './durable-coordination.js';
+import { API_TOKEN_RETENTION_MS } from '../dashboard/api-tokens.js';
+import {
+  DURABLE_API_TOKEN_PREFIX,
+  ensureApiTokenSeenEvidence,
+  parseDurableApiTokenRecord,
+} from './durable-api-token-store.js';
+import {
+  DURABLE_DASHBOARD_SESSION_OUTBOX_PREFIX,
+  durableDashboardSessionOutboxKey,
+  parseDurableDashboardSessionRevocationIntent,
+} from './durable-dashboard-session.js';
 import { normalizeReplicaId } from './durable-replica-pool.js';
 import {
   durableTerminalRouteSessionKey,
@@ -36,15 +47,19 @@ export const DURABLE_AUXILIARY_GC_STOP_DRAIN_MS = 5_000;
 export const TERMINAL_ROUTE_RETENTION_GRACE_MS = 10 * 60_000;
 export const PEER_ENDPOINT_RETENTION_GRACE_MS = 10 * 60_000;
 export const DASHBOARD_SESSION_RETENTION_GRACE_MS = 15 * 60_000;
+export const DASHBOARD_SESSION_OUTBOX_RETENTION_GRACE_MS = 24 * 60 * 60_000;
 export const WEBHOOK_IDEMPOTENCY_RETENTION_GRACE_MS = 10 * 60_000;
 export const TRIGGER_SESSION_RETENTION_GRACE_MS = 10 * 60_000;
+export const API_TOKEN_RETENTION_GRACE_MS = API_TOKEN_RETENTION_MS;
 
 export const TERMINAL_ROUTE_GC_PREFIX = 'auxiliary::terminal-route::session::' as const;
 export const PEER_ENDPOINT_GC_PREFIX = 'auxiliary::replica-pool::peer::' as const;
 export const TRIGGER_SESSION_GC_PREFIX = 'auxiliary::replica-pool::trigger-session::' as const;
 export const DASHBOARD_SESSION_TOK_GC_PREFIX = 'auxiliary::dashboard-session::tok::' as const;
 export const DASHBOARD_SESSION_SID_GC_PREFIX = 'auxiliary::dashboard-session::sid::' as const;
+export const DASHBOARD_SESSION_OUTBOX_GC_PREFIX = DURABLE_DASHBOARD_SESSION_OUTBOX_PREFIX;
 export const WEBHOOK_IDEMPOTENCY_GC_PREFIX = 'auxiliary::webhook-idempotency::' as const;
+export const API_TOKEN_GC_PREFIX = DURABLE_API_TOKEN_PREFIX;
 
 export type DeleteAuxiliaryStateFn = (input: {
   lease: SessionLease;
@@ -61,6 +76,17 @@ export interface DurableAuxiliaryGcNamespacePolicy {
     now: number,
     policy: { retentionGraceMs: number; corruptRetentionMs: number },
   ): boolean;
+  /**
+   * Optional safety step run after the expiry re-check and immediately before
+   * deleting a row. If it throws, the deletion is skipped and retried on a later
+   * sweep (the row stays in place). Used by the api-token namespace to persist
+   * the permanent seen-ledger evidence before a token row is removed.
+   */
+  beforeDelete?: (input: {
+    store: DurableCoordinationStore;
+    record: DurableAuxiliaryStateRecord;
+    ownerId: string;
+  }) => Promise<void>;
 }
 
 function asObject(value: unknown): Record<string, unknown> | undefined {
@@ -270,6 +296,62 @@ function dashboardSidExpiry(record: DurableAuxiliaryStateRecord, now: number, gr
   return expiresAt + graceMs <= now;
 }
 
+/**
+ * Fail-closed retention expiry for dashboard-session revocation outbox rows.
+ * Only completed (`status === 'done'`) rows matching the canonical producer
+ * envelope and key identity may be GC'd once `now - updatedAt >= graceMs`.
+ * `pending` rows and any malformed/unknown/mismatched rows MUST NEVER be GC'd,
+ * because `pending` is an authoritative fail-closed peer revocation signal and
+ * restart replay intent.
+ */
+function dashboardOutboxExpiry(
+  record: DurableAuxiliaryStateRecord,
+  now: number,
+  graceMs: number,
+): boolean {
+  if (!record.stateKey.startsWith(DASHBOARD_SESSION_OUTBOX_GC_PREFIX)) {
+    return false;
+  }
+  const expectedAuthSessionId = record.stateKey.slice(DASHBOARD_SESSION_OUTBOX_GC_PREFIX.length);
+  if (!expectedAuthSessionId) {
+    return false;
+  }
+  // The shared parser intentionally keeps the historical Number() normalization
+  // so the authorization read path and startup recovery still recognize rows
+  // with numeric-string timestamps written by older/external producers. GC must
+  // not treat those coercible values (nor null/""/false) as trustworthy expiry
+  // evidence: require genuine numeric timestamps on the raw payload here.
+  const rawOutbox = asObject(record.value);
+  if (!rawOutbox
+      || typeof rawOutbox.createdAt !== 'number'
+      || typeof rawOutbox.updatedAt !== 'number') {
+    return false;
+  }
+  let parsed;
+  try {
+    parsed = parseDurableDashboardSessionRevocationIntent(record.value, expectedAuthSessionId);
+  } catch {
+    return false;
+  }
+  if (record.stateKey !== durableDashboardSessionOutboxKey(parsed.authSessionId)) {
+    return false;
+  }
+  if (parsed.status !== 'done') {
+    return false;
+  }
+  if (
+    !Number.isFinite(parsed.updatedAt)
+    || !Number.isSafeInteger(parsed.updatedAt)
+    || parsed.updatedAt < 0
+    || !Number.isFinite(now)
+    || !Number.isFinite(graceMs)
+    || graceMs < 0
+  ) {
+    return false;
+  }
+  return now - parsed.updatedAt >= graceMs;
+}
+
 function webhookIdempotencyExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
   const raw = asObject(record.value);
   const expiresAt = raw ? safeNonNegativeInt(raw.expiresAt) : undefined;
@@ -279,10 +361,41 @@ function webhookIdempotencyExpiry(record: DurableAuxiliaryStateRecord, now: numb
   return expiresAt + graceMs <= now;
 }
 
+function apiTokenExpiry(record: DurableAuxiliaryStateRecord, now: number, graceMs: number, corruptMs: number): boolean {
+  if (!record.stateKey.startsWith(API_TOKEN_GC_PREFIX)) {
+    return corruptExpired(record, now, corruptMs);
+  }
+  const expectedId = record.stateKey.slice(API_TOKEN_GC_PREFIX.length);
+  let parsed;
+  try {
+    parsed = parseDurableApiTokenRecord(record.value, expectedId);
+  } catch {
+    return corruptExpired(record, now, corruptMs);
+  }
+  // Never prune active credentials (including non-expiring tokens with expiresAt === null).
+  if (parsed.revokedAt !== null && parsed.revokedAt + graceMs <= now) {
+    return true;
+  }
+  if (parsed.expiresAt !== null && parsed.expiresAt + graceMs <= now) {
+    return true;
+  }
+  return false;
+}
+
 export function createDefaultAuxiliaryGcNamespaces(options?: {
   corruptRetentionMs?: number;
+  dashboardSessionOutboxRetentionMs?: number;
 }): DurableAuxiliaryGcNamespacePolicy[] {
   const corruptRetentionMs = options?.corruptRetentionMs ?? DURABLE_AUXILIARY_GC_CORRUPT_RETENTION_DEFAULT_MS;
+  const dashboardSessionOutboxRetentionMs = options?.dashboardSessionOutboxRetentionMs
+    ?? DASHBOARD_SESSION_OUTBOX_RETENTION_GRACE_MS;
+  if (
+    typeof dashboardSessionOutboxRetentionMs !== 'number'
+    || !Number.isFinite(dashboardSessionOutboxRetentionMs)
+    || dashboardSessionOutboxRetentionMs < 0
+  ) {
+    throw new Error('dashboardSessionOutboxRetentionMs must be a non-negative finite number');
+  }
   return [
     {
       name: 'terminal-route',
@@ -320,11 +433,33 @@ export function createDefaultAuxiliaryGcNamespaces(options?: {
       isExpired: (rec, now, policy) => dashboardSidExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
     },
     {
+      name: 'dashboard-session-outbox',
+      prefix: DASHBOARD_SESSION_OUTBOX_GC_PREFIX,
+      retentionGraceMs: dashboardSessionOutboxRetentionMs,
+      corruptRetentionMs,
+      isExpired: (rec, now, policy) => dashboardOutboxExpiry(rec, now, policy.retentionGraceMs),
+    },
+    {
       name: 'webhook-idempotency',
       prefix: WEBHOOK_IDEMPOTENCY_GC_PREFIX,
       retentionGraceMs: WEBHOOK_IDEMPOTENCY_RETENTION_GRACE_MS,
       corruptRetentionMs,
       isExpired: (rec, now, policy) => webhookIdempotencyExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
+    },
+    {
+      name: 'api-token',
+      prefix: API_TOKEN_GC_PREFIX,
+      retentionGraceMs: API_TOKEN_RETENTION_GRACE_MS,
+      corruptRetentionMs,
+      isExpired: (rec, now, policy) => apiTokenExpiry(rec, now, policy.retentionGraceMs, policy.corruptRetentionMs),
+      // Safe deletion order: persist the permanent seen-ledger evidence for the
+      // token id BEFORE the token row is removed (normal retention or corrupt
+      // forensic GC), so a later migration can never re-import the frozen local
+      // record after the durable row is gone.
+      beforeDelete: async ({ store, record, ownerId }) => {
+        const tokenId = record.stateKey.slice(API_TOKEN_GC_PREFIX.length);
+        await ensureApiTokenSeenEvidence(store, tokenId, `aux-gc-seen:${ownerId}`);
+      },
     },
   ];
 }
@@ -438,6 +573,7 @@ export function createDurableAuxiliaryGc(input: {
   maxDeletesPerPass?: number;
   pageLimit?: number;
   maxPagesPerNamespace?: number;
+  onWarn?: (message: string) => void;
 }) {
   const ownerId = boundedOwnerId(input.ownerId);
   const now = input.now ?? Date.now;
@@ -643,6 +779,20 @@ export function createDurableAuxiliaryGc(input: {
                 continue;
               }
               if (!(await ensureGcLease())) break;
+              if (ns.beforeDelete) {
+                try {
+                  await ns.beforeDelete({ store: input.store, record: latest, ownerId });
+                } catch (hookError) {
+                  // Safety pre-delete step failed (e.g. seen-ledger write): keep
+                  // the row and retry on a later sweep rather than deleting the
+                  // only evidence.
+                  input.onWarn?.(`gc beforeDelete hook failed for ${latest.stateKey}: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
+                  stats.skippedConflict += 1;
+                  totalSkippedConflict += 1;
+                  lastHandledKey = rec.stateKey;
+                  continue;
+                }
+              }
               const delRes = await deleteAuxiliaryState.call(input.store, {
                 lease: keyLease.lease,
                 expectedRevision: latest.revision,
@@ -739,6 +889,7 @@ export function startDurableAuxiliaryGcRuntime(input: {
     ownerId: input.ownerId,
     ...(input.namespaces ? { namespaces: input.namespaces } : {}),
     ...(input.now ? { now: input.now } : {}),
+    ...(input.onWarn ? { onWarn: input.onWarn } : {}),
   });
 
   let stopped = false;

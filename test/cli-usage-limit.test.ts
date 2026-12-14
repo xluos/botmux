@@ -13,6 +13,7 @@ import {
 } from '../src/utils/cli-usage-limit.js';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 import { createGeniusAdapter } from '../src/adapters/cli/genius.js';
+import { createCodexAppAdapter } from '../src/adapters/cli/codex-app.js';
 import { createCodexAdapter } from '../src/adapters/cli/codex.js';
 import { createGrokAdapter } from '../src/adapters/cli/grok.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
@@ -62,6 +63,21 @@ describe('detectCliUsageLimit', () => {
     expect(new Date(result.retryAtMs).getHours()).toBe(18);
     expect(new Date(result.retryAtMs).getMinutes()).toBe(20);
     expect(result.retryReady).toBe(false);
+  });
+
+  it('matches quota/limit reached/exceeded when whitespace is a tab or repeated spaces', () => {
+    // Antigravity's native/composer gates accept `[ \\t]+` between the noun and
+    // the verb; the shared detector must classify the same shape end to end.
+    const now = new Date('2026-12-11T10:00:00Z');
+    for (const text of [
+      'Third-party quota\treached. Please switch. Resets in 1h00m00s.',
+      'Third-party quota  reached. Please switch. Resets in 1h00m00s.',
+      'individual limit\texceeded. Resets in 2h00m00s.',
+    ]) {
+      const result = detectCliUsageLimit(text, now);
+      expect(result.limited, text).toBe(true);
+      if (result.limited) expect(result.kind).toBe('usage');
+    }
   });
 
   it('detects blocking rate-limit output with a concrete retry time', () => {
@@ -605,6 +621,11 @@ describe('isStructuredRateLimitAuthoritative — structured-emit CLIs only, not 
   });
   it('is true for codex (maybeEmitCodexStructuredRateLimit publishes limited from codex_rate_limited)', () => {
     expect(isStructuredRateLimitAuthoritative(createCodexAdapter('/bin/codex'))).toBe(true);
+  });
+  it('ignores printed 429s even on a quiet Codex App screen, while retaining quota banners', () => {
+    const suppressRateKind = isStructuredRateLimitAuthoritative(createCodexAppAdapter('/bin/codex'));
+    expect(detectScreenUsageLimit('HTTP 429 Too Many Requests', 'idle', undefined, { suppressRateKind }).limited).toBe(false);
+    expect(detectScreenUsageLimit("You've hit your usage limit, try again at 9:00 AM", 'idle', undefined, { suppressRateKind }).limited).toBe(true);
   });
   it('is false for codexBridgeQueue CLIs with no structured limited emit (keep screen scan)', () => {
     expect(isStructuredRateLimitAuthoritative(createGrokAdapter('/bin/grok'))).toBe(false);

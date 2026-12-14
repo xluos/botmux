@@ -1,38 +1,67 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { getBot, getStrictOwnerOpenId, listOncallChats, type BotConfig } from '../../bot-registry.js';
+import { isDeepStrictEqual } from 'node:util';
+import { getBot, getBotOpenId, getStrictOwnerOpenId, listOncallChats, type BotConfig } from '../../bot-registry.js';
 import { config } from '../../config.js';
 import { buildPlatformDashboardLoginUrl } from '../../core/dashboard-url.js';
+import { resolveDashboardOrigin } from '../../core/workbench-link.js';
 import { boundLarkPlatformPolicy, platformIncrementalAuthorizeUrl, resolveBoundLarkUserCredential } from '../../core/lark-tool-platform-credential.js';
 import { askPlatformToAuthorize } from '../../core/platform-authorization-request.js';
 import { platformAuthorizeUrl } from '../../core/platform-credential-source.js';
 import { hasReason, NOT_AUTHORIZED_REASONS } from '../../core/refusal-reasons.js';
 import { larkHosts, normalizeBrand } from '../../im/lark/lark-runtime-hosts.js';
+import { getLarkGatePriorAttemptErrors } from '../../im/lark/api-gate.js';
+import { classifyLarkError } from '../../im/lark/error-classify.js';
+import { extractLarkBusinessCode, LARK_CODE_APP_SCOPE_MISSING, LARK_CODE_CHAT_RATE_LIMITED,
+  LARK_CODE_FREQUENCY_LIMITED, LARK_CODE_USER_OUT_OF_AVAILABILITY, LARK_CODE_USER_SCOPE_MISSING,
+  structuredLarkCode } from '../../im/lark/lark-errors.js';
 import { sendUserMessage, updateMessage } from '../../im/lark/client.js';
 import { localeForBot } from '../../i18n/index.js';
-import { buildOncallImprovementCard, ONCALL_IMPROVEMENT_PAIR_ACTION } from '../../im/lark/oncall-improvement-card.js';
+import { buildOncallImprovementCard, buildOncallImprovementStartedCard, buildOncallImprovementFailureCard, buildOncallImprovementEmptyCard, buildSkillPublicationCard, ONCALL_IMPROVEMENT_PAIR_ACTION } from '../../im/lark/oncall-improvement-card.js';
 import { generateAuthUrl, handleCallbackUrlDetailed, isCallbackUrl, resolveUserTokenWithScopes } from '../../utils/user-token.js';
+import { larkScopeSatisfies } from '../../utils/lark-scope-match.js';
+import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { withFileLock, FileLockTimeoutError } from '../../utils/file-lock.js';
 import { logger } from '../../utils/logger.js';
 import { rmwBotEntry } from '../config-store.js';
-import { listSessionsStrict } from '../session-store.js';
+import { recoveryNoticeRetryDelayMs, recoveryNoticeSendNeverLanded } from '../ordinary-recovery-notice.js';
+import { getSessionFresh, listSessionsStrict } from '../session-store.js';
+import { expireOncallTraces } from '../oncall-trace-view.js';
+import { recordOncallSkillPublication } from '../oncall-trace.js';
 import { ProtectedResultStore } from '../protected-result-store.js';
-import { analyzeImprovement, analyzerFor, prepareImprovementTargets } from './analyzer.js';
+import { ANALYZER_TIMEOUT_MS, analyzeImprovement, analyzerFor, prepareImprovementTargets, selectImprovementChats, currentBotCliConfigReason, currentBotCliUnavailableReason, type AnalyzerProvider, type DroppedEdit } from './analyzer.js';
 import { applyImprovement, improvementSkillCandidates, readImprovementTargets, recoverImprovement, rollbackImprovement } from './apply.js';
 import { collectImprovementEvidence, improvementChatCandidates, type ImprovementExpansion, type ReadLark } from './collector.js';
-import { improvementWindow, normalizeOncallSelfImprovementConfig, requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
-import { ImprovementStore, sha256, type ImprovementProposal } from './store.js';
+import { authorizationScopes, improvementWindow, normalizeOncallSelfImprovementConfig, requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
+import {
+  IMPROVEMENT_RESULT_NOTICE_UUID_WINDOW_MS,
+  ImprovementStore,
+  isResultDeliveryParked,
+  parkResultDelivery,
+  resultNoticeUnconfirmed,
+  sha256,
+  type ImprovementProposal,
+  type ImprovementResultNotice,
+  type ImprovementRun,
+  type ImprovementState,
+} from './store.js';
+import { processSkillPublications } from './skill-publication.js';
+import { publicationPending } from './skill-source.js';
 import { ensurePlaybookSkill, inspectPlaybookSkill } from './playbook-skill.js';
 import { repairOncallPermissions } from './permission-repair.js';
 import { oncallAuthorizationDiagnostics } from './authorization-diagnostics.js';
 
-type ReadinessState = 'ready' | 'disabled' | 'paused' | 'owner_unresolved' | 'user_authorization_required'
-  | 'app_permissions_required' | 'group_history_unavailable' | 'temporarily_unavailable' | 'expansion_include_required';
+type ReadinessState = 'authorized' | 'ready' | 'disabled' | 'paused' | 'owner_unresolved' | 'user_authorization_required'
+  | 'app_permissions_required' | 'no_oncall_groups' | 'no_expansion_groups' | 'group_history_unavailable'
+  | 'temporarily_unavailable' | 'expansion_include_required';
 export interface ImprovementReadiness {
   state: ReadinessState;
   source?: 'local' | 'platform';
   missingScopes?: string[];
+  /** Additional consent for auto-follow. Never blocks review admission. */
+  missingFollowScopes?: string[];
+  larkCode?: number;
   checkedAt: number;
 }
 
@@ -54,14 +83,13 @@ function expansionFor(settings: OncallSelfImprovementConfig, bot: BotConfig): Im
 
 export async function checkOncallImprovementCredential(bot: BotConfig, owner: string, groups: string[], settings: OncallSelfImprovementConfig,
   signal: AbortSignal, now: number, deps = { local: resolveUserTokenWithScopes,
-    resolve: resolveBoundLarkUserCredential, fetch: globalThis.fetch }): Promise<CredentialCheck> {
+    resolve: resolveBoundLarkUserCredential, fetch: globalThis.fetch }, mode: 'probe' | 'grant' = 'probe'): Promise<CredentialCheck> {
   const scopes = requiredScopes(settings);
   const brand = normalizeBrand(bot.brand);
   const policy = boundLarkPlatformPolicy(bot);
   const local = policy === 'platform-only' ? null
     : await deps.local(bot.larkAppId, bot.larkAppSecret, brand, owner, signal);
-  const missing = scopes.filter(scope => !local?.scopes?.includes(scope)
-    && !(scope === 'im:chat:read' && local?.scopes?.includes('im:chat')));
+  const missing = scopes.filter(scope => !(local?.scopes ?? []).some(granted => larkScopeSatisfies(scope, granted)));
   const credential = await deps.resolve({ bot, openId: owner, delegated: false,
     sessionId: `oncall-improvement:${bot.larkAppId}`, botAppToken: async () => missing.length ? null : local?.accessToken ?? null });
   signal.throwIfAborted();
@@ -74,38 +102,65 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
     }, authorizeUrl: platform ? credential.authorizeUrl : undefined };
   }
   const source = credential.issuer === 'platform' ? 'platform' : 'local';
-  const read: ReadLark = async (resource, params) => {
+  const granted = credential.issuer === 'platform' ? credential.grantedScopes : local?.scopes;
+  const missingFollowScopes = granted && authorizationScopes(settings, bot.ownerGroupFollow)
+    .filter(scope => !scopes.includes(scope) && !granted.some(value => larkScopeSatisfies(scope, value)));
+  if (source === 'platform' && granted) {
+    const missingScopes = scopes.filter(scope => !granted.some(value => larkScopeSatisfies(scope, value)));
+    if (missingScopes.length) return checked('user_authorization_required', { missingScopes });
+  }
+  // Issuing OAuth must not depend on IM availability, membership, or chat enumeration.
+  if (mode === 'grant') return checked('authorized');
+  const request = async (resource: Parameters<ReadLark>[0], params: URLSearchParams) => {
     const path = resource === 'message' ? `messages/${encodeURIComponent(params.get('message_id') ?? '')}` : `${resource}?${params}`;
     const response = await deps.fetch(`${larkHosts(brand, bot.openApiBaseUrl).openApi}/open-apis/im/v1/${path}`, {
       redirect: 'error', headers: { Authorization: `Bearer ${credential.credential}` },
       signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
     });
-    const body = await response.json();
     if (response.status >= 500 || response.status === 429) throw new Error('lark_temporarily_unavailable');
-    return body;
+    const body = await response.json().catch(error => {
+      if (response.status !== 401 && response.status !== 403) throw error;
+      return null;
+    });
+    if (!response.ok && body?.code === 0) throw new Error('lark_temporarily_unavailable');
+    return { body, status: response.status };
   };
-  function checked(state: ReadinessState, missingScopes?: string[]): CredentialCheck {
-    return { readiness: { state, source, checkedAt: now, ...(missingScopes ? { missingScopes } : {}) },
+  const read: ReadLark = async (resource, params) => (await request(resource, params)).body;
+  function checked(state: ReadinessState, details?: Pick<ImprovementReadiness, 'missingScopes' | 'larkCode'>): CredentialCheck {
+    return { readiness: { state, source, checkedAt: now, ...(missingFollowScopes?.length ? { missingFollowScopes } : {}), ...details },
       ...(state === 'ready' ? { read } : {}) };
-  }
-  function denial(json: any): CredentialCheck | undefined {
-    const missing = json?.error?.permission_violations?.flatMap((entry: any) =>
-      scopes.includes(entry?.subject) ? [entry.subject as string] : []);
-    if ([99991672, 99991677, 99991661, 99991663].includes(json?.code)) return checked('user_authorization_required', missing?.length ? missing : scopes);
-    if ([99991679, 230027].includes(json?.code)) {
-      return checked(source === 'platform' ? 'user_authorization_required' : 'app_permissions_required',
-        missing?.length ? missing : scopes);
-    }
-    return undefined;
   }
   const rules = expansionFor(settings, bot);
   if (settings.expansion && (!rules || (!('kind' in rules) && !rules.includeRules?.length))) return checked('expansion_include_required');
   let authFailure: CredentialCheck | undefined;
+  let historyCode: number | undefined;
   let transient = false;
   const probe: ReadLark = async (resource, params) => {
-    const result = await read(resource, params);
-    authFailure ??= denial(result);
-    return result;
+    const { body, status } = await request(resource, params);
+    const code = structuredLarkCode(body);
+    const larkCode = code && Number.isSafeInteger(code) ? code : undefined;
+    // 230027 and 99991676 do not identify the missing permission layer. App
+    // readback can still show a definite setup problem for a local credential.
+    const appScopeMissing = code === LARK_CODE_APP_SCOPE_MISSING;
+    // 401 means the user credential itself is dead. A bare 403 (no business
+    // code) is ambiguous and fails closed to reauthorization, but a structured
+    // resource code such as 230002 (the owner/bot is not in the chat) must not
+    // be reported as a grant problem: another OAuth consent cannot fix membership.
+    const userScopeDenied = code === LARK_CODE_USER_SCOPE_MISSING || code === 99991668 || code === 99991676
+      || code === 99991677 || code === 230027;
+    const userDenied = userScopeDenied || status === 401 || (status === 403 && code === undefined);
+    if (appScopeMissing || userDenied) {
+      const violations = body?.error?.permission_violations;
+      const missing = Array.isArray(violations) ? scopes.filter(scope => violations.some(entry => entry?.subject === scope)) : [];
+      authFailure ??= checked(appScopeMissing && source === 'local' ? 'app_permissions_required' : 'user_authorization_required',
+        { missingScopes: missing.length ? missing : scopes, larkCode });
+    } else if (code === undefined || code === 0 && !Array.isArray(body?.data?.items)
+      || code !== 0 && classifyLarkError(body).classification === 'transient') {
+      transient = true;
+    } else if (resource === 'messages') {
+      historyCode ??= larkCode;
+    }
+    return body;
   };
   if (rules && groups.length) {
     // A readable Oncall chat alone does not prove that expansion can list the owner's groups.
@@ -117,7 +172,13 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
       return checked('temporarily_unavailable');
     }
   }
-  for await (const [id] of improvementChatCandidates(groups, rules, probe, signal, () => { transient = true; })) {
+  let historyProbes = 0;
+  const incompleteListing = () => { transient = true; };
+  for await (const [id] of improvementChatCandidates(groups, rules, probe, signal, incompleteListing, incompleteListing)) {
+    // Directory construction may see more than the historical 24-chat budget;
+    // readiness keeps its own bounded admission work instead.
+    if (historyProbes >= 24) break;
+    historyProbes++;
     try {
       const result = await probe('messages', new URLSearchParams({ container_id_type: 'chat', container_id: id, page_size: '1' }));
       if (result?.code === 0 && Array.isArray(result?.data?.items)) return checked('ready');
@@ -126,11 +187,14 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
       transient = true;
     }
   }
-  return authFailure ?? checked(transient ? 'temporarily_unavailable' : 'group_history_unavailable');
+  if (authFailure) return authFailure;
+  if (transient) return checked('temporarily_unavailable');
+  if (!historyProbes) return checked(rules ? 'no_expansion_groups' : 'no_oncall_groups');
+  return checked('group_history_unavailable', { larkCode: historyCode });
 }
 
 type RuntimeDeps = {
-  bot: () => BotConfig; owner: () => string | undefined; groups: () => string[];
+  bot: () => BotConfig; botOpenId?: () => string | undefined; owner: () => string | undefined; groups: () => string[];
   sessions: typeof listSessionsStrict; now: () => number; credential: typeof checkOncallImprovementCredential;
   diagnostics?: typeof oncallAuthorizationDiagnostics;
   exchangeCallback?: typeof handleCallbackUrlDetailed;
@@ -138,11 +202,46 @@ type RuntimeDeps = {
   refreshCard?: (proposal: ImprovementProposal, current: () => boolean) => Promise<void>;
   pair?: (owner: string, nonce: string, code: string) => Promise<string>;
   notify: (proposal: ImprovementProposal, current: () => boolean) => Promise<string>;
+  notifyResult?: (notice: Exclude<ImprovementResultNotice, { proposal: true }>, beforeWrite: () => void) => Promise<unknown>;
+  notifyStarted?: (owner: string, runId: string, current: () => boolean, signal: AbortSignal) => Promise<unknown>;
 };
+
+function canAuthorizeDraft(readiness: ImprovementReadiness, diagnostics: Awaited<ReturnType<typeof oncallAuthorizationDiagnostics>>): boolean {
+  if (!readiness.source || diagnostics.appPermissions.status === 'missing' || diagnostics.appPermissions.status === 'pending_publication'
+    || diagnostics.redirect.status === 'missing' || diagnostics.publication.status === 'unpublished') return false;
+  if (readiness.missingFollowScopes?.length) return true;
+  switch (readiness.state) {
+    case 'authorized':
+    case 'user_authorization_required':
+    case 'app_permissions_required':
+    case 'no_oncall_groups':
+    case 'no_expansion_groups':
+    case 'group_history_unavailable':
+    case 'temporarily_unavailable':
+      return true;
+    default:
+      return false;
+  }
+}
+
+function waitingForGroups(readiness: ImprovementReadiness | undefined): boolean {
+  return readiness?.state === 'no_oncall_groups' || readiness?.state === 'no_expansion_groups';
+}
 
 function stableFailure(error: unknown): string {
   const message = error instanceof Error ? error.message : '';
   return /^[a-z][a-z0-9_]{0,64}$/.test(message) ? message : 'run_failed';
+}
+
+// Feishu deduplicates message UUIDs for one hour. Replay only within that window.
+const noticeUuidWindowMs = IMPROVEMENT_RESULT_NOTICE_UUID_WINDOW_MS;
+const blockedDeliveryCodes = new Set([LARK_CODE_APP_SCOPE_MISSING, LARK_CODE_USER_SCOPE_MISSING, LARK_CODE_USER_OUT_OF_AVAILABILITY]);
+const rejectedDeliveryCodes = new Set([...blockedDeliveryCodes, LARK_CODE_FREQUENCY_LIMITED, LARK_CODE_CHAT_RATE_LIMITED]);
+const noticeIsUnconfirmed = resultNoticeUnconfirmed;
+const resultDeliveryBlocked = isResultDeliveryParked;
+function definitelyUnsent(error: unknown): boolean {
+  return [...getLarkGatePriorAttemptErrors(error), error].every(attempt =>
+    recoveryNoticeSendNeverLanded(attempt) || rejectedDeliveryCodes.has(extractLarkBusinessCode(attempt) ?? 0));
 }
 
 function recoverInterrupted(options: Parameters<typeof recoverImprovement>[0]): boolean {
@@ -157,11 +256,13 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
   const protection = new ProtectedResultStore(dataDir);
   let readiness: ImprovementReadiness | undefined;
   let readinessEpoch: number | undefined;
-  let checking: { epoch: number; result: Promise<CredentialCheck> } | undefined;
+  let probeGeneration = 0;
+  let checkedGroups: string[] | undefined;
+  let checking: { epoch: number; groups: string[]; result: Promise<CredentialCheck> } | undefined;
   let running = false;
   let closed = false;
   let controller: AbortController | undefined;
-  let notifying = false;
+  let deliveringResults = false;
   let pairing: { browser: string; owner: string; nonce: string; code: string; until: number; messageId?: string } | undefined;
   let paired: { browser: string; owner: string; until: number } | undefined;
 
@@ -177,7 +278,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     const old = store.read();
     if (!current.config && !old.authority) return { ...current, state: old };
     const config = current.config;
-    const activeSchedule = current.available && config?.enabled ? `${config.time}:${config.timezone}` : '';
+    const activeSchedule = current.available && config?.enabled
+      ? `${config.time}:${config.timezone}${config.weekdays ? ':' + config.weekdays.join(',') : ''}` : '';
     const state = store.syncAuthority(current.fingerprint, activeSchedule, deps.now());
     if (state.configEpoch !== old.configEpoch || readiness && readinessEpoch !== state.configEpoch) {
       readiness = undefined;
@@ -191,6 +293,174 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     return !closed && ctx.available && ctx.config?.enabled === true && ctx.owner === owner
       && ctx.fingerprint === state.authority && epoch === state.configEpoch;
   };
+  const currentRun = (id: string, epoch: number, owner: string, expected: ImprovementRun['state']) => {
+    if (!valid(epoch, owner)) return undefined;
+    const run = store.read().run;
+    return run?.id === id && run.epoch === epoch && run.state === expected ? run : undefined;
+  };
+  function migratePendingFailure(ctx: ReturnType<typeof reconcile>) {
+    const { owner, state } = ctx;
+    const run = state.run;
+    if (!owner || !run?.id || run.state !== 'failed' || run.epoch !== state.configEpoch || !valid(run.epoch, owner)) return;
+    if (run.resultQueued || (!run.startedNoticeSent || run.manualFailureNotice?.sent) && !state.failureNotice) return;
+    store.transaction(disk => {
+      if (disk.run?.id !== run.id || disk.run.state !== 'failed' || disk.run.resultQueued || disk.configEpoch !== run.epoch) {
+        return { value: undefined, changed: false };
+      }
+      const manual = disk.run.manualFailureNotice;
+      const scheduled = disk.failureNotice;
+      // Only upgrade an existing notification obligation. Historical runs
+      // without one cannot be distinguished from results already seen.
+      if (disk.run.startedNoticeSent && !manual?.sent) {
+        (disk.resultNotices ??= []).push({ runId: run.id, owner, error: run.error ?? 'run_failed',
+          attemptedAt: manual?.attemptedAt, recordedAt: deps.now(), legacyUuid: `failed-${run.id}` });
+      }
+      if (scheduled?.epoch === run.epoch && !scheduled.sent && (!disk.run.startedNoticeSent || scheduled.runId !== run.id)) {
+        // Old releases could reuse the first failure's ID for subsequent runs.
+        // Without that run's timestamps, preserve the unknown receipt without
+        // retrying outside a provable deduplication window.
+        (disk.resultNotices ??= []).push({ runId: scheduled.runId, owner, error: scheduled.error,
+          recordedAt: deps.now(), legacyUuid: `failure-${scheduled.runId}`,
+          ...(scheduled.runId === run.id ? { attemptedAt: run.startedAt } : { legacyUnconfirmed: true }) });
+      }
+      delete disk.run.manualFailureNotice;
+      disk.run.resultQueued = true;
+      delete disk.failureNotice;
+      return { value: undefined };
+    });
+  }
+
+  function migratePendingProposals(state: ImprovementState) {
+    const needsNotice = (proposal: ImprovementState['proposals'][number]) =>
+      (proposal.state === 'pending' || proposal.notification.state === 'sending')
+      && proposal.notification.state !== 'sent' && proposal.notification.state !== 'failed';
+    const queued = new Set(state.resultNotices?.map(notice => notice.runId));
+    if (!state.proposals.some(proposal => needsNotice(proposal) && !queued.has(proposal.id))) return;
+    store.transaction(disk => {
+      const existing = new Set(disk.resultNotices?.map(notice => notice.runId));
+      const pending = disk.proposals.filter(proposal => needsNotice(proposal) && !existing.has(proposal.id));
+      for (const p of pending) {
+        (disk.resultNotices ??= []).push({ proposal: true, runId: p.id, owner: p.owner,
+          attemptedAt: p.notification.attemptedAt, recordedAt: deps.now() });
+      }
+      return { value: undefined, changed: pending.length > 0 };
+    });
+  }
+
+  async function deliverResults() {
+    if (deliveringResults || closed) return;
+    const owner = deps.owner();
+    if (!owner || !eligible(deps.bot())) return;
+    const due = (notice: ImprovementResultNotice) => {
+      const now = deps.now();
+      const delay = recoveryNoticeRetryDelayMs(notice.retryCount ?? 1);
+      return (notice.proposal || !!deps.notifyResult) && notice.owner === owner && !noticeIsUnconfirmed(notice, now)
+        && (notice.lastAttemptAt === undefined || now - notice.lastAttemptAt >= delay);
+    };
+    const snapshot = store.read();
+    if (resultDeliveryBlocked(snapshot, owner) || !snapshot.resultNotices?.some(due)) return;
+    deliveringResults = true;
+    try {
+      // Run completion and future ticks can overlap, including across runtime
+      // replacement. Only one sender may update a receipt at a time.
+      await withFileLock(store.path + '.result-notice', async () => {
+        const state = store.read();
+        if (resultDeliveryBlocked(state, owner)) return;
+        for (const notice of state.resultNotices?.filter(due) ?? []) {
+          const ownsResult = () => !closed && deps.owner() === owner && eligible(deps.bot());
+          if (!ownsResult()) break;
+          const priorAttempt = notice.attemptedAt;
+          const proposal = notice.proposal ? store.readProposal(notice.runId) : undefined;
+          if (notice.proposal && !proposal) continue;
+          let wrote = false;
+          let messageId: string | undefined;
+          const beforeWrite = () => {
+            if (!ownsResult()) throw new Error('owner_changed');
+            const current = store.transaction(state => {
+              if (resultDeliveryBlocked(state, owner)) return { value: false, changed: false };
+              const record = state.resultNotices?.find(item => item.runId === notice.runId);
+              // The transport may call beforeWrite again on an API retry.
+              const index = proposal && state.proposals.find(item => item.id === proposal.id);
+              if (proposal && (!index || index.state !== proposal.state
+                || index.state === 'pending' && !valid(index.epoch, owner))) return { value: false, changed: false };
+              if (!record || (wrote
+                ? deps.now() - record.attemptedAt! >= noticeUuidWindowMs
+                : !due(record))) return { value: false, changed: false };
+              record.attemptedAt ??= deps.now();
+              record.lastAttemptAt = deps.now();
+              if (index) index.notification = { state: 'sending', attemptedAt: record.attemptedAt };
+              return { value: true };
+            });
+            if (!current) throw new Error('stale_result_notice');
+            wrote = true;
+          };
+          try {
+            if (proposal) {
+              messageId = await deps.notify(proposal, () => { beforeWrite(); return true; });
+            } else if (!notice.proposal) {
+              await deps.notifyResult!(notice, beforeWrite);
+            }
+          } catch (error) {
+            const blocked = blockedDeliveryCodes.has(extractLarkBusinessCode(error) ?? 0);
+            store.transaction(state => {
+              const record = state.resultNotices?.find(item => item.runId === notice.runId);
+              if (!record) return { value: undefined, changed: false };
+              // Clear the timestamp only for a first, provably unsent attempt.
+              // A subsequent transport error cannot settle an earlier attempt.
+              if (priorAttempt === undefined && definitelyUnsent(error)) {
+                delete record.attemptedAt;
+                const index = proposal && state.proposals.find(item => item.id === proposal.id);
+                if (index) index.notification = { state: 'pending' };
+              }
+              record.retryCount = (record.retryCount ?? 0) + 1;
+              if (blocked) record.blocked = true;
+              record.lastAttemptAt = deps.now();
+              if (blocked) parkResultDelivery(state, owner, record.lastAttemptAt);
+              return { value: undefined };
+            });
+            // These responses apply to the app or recipient, so writing more
+            // result cards for the same Owner will hit the same rejection.
+            if (blocked) break;
+            continue;
+          }
+          const refresh = store.transaction(state => {
+            const receipt = state.resultNotices?.find(item => item.runId === notice.runId);
+            if (!receipt) return { value: false, changed: false };
+            state.resultNotices = state.resultNotices!.filter(item => item.runId !== notice.runId);
+            const index = proposal && state.proposals.find(item => item.id === proposal.id);
+            if (index && messageId) index.notification = { state: 'sent', messageId, attemptedAt: receipt.attemptedAt };
+            // A replay may return the message sent with an older proposal state.
+            return { value: !!index && !!messageId && index.state !== 'pending' };
+          });
+          if (refresh) void refreshCard(notice.runId);
+        }
+      }, { maxWaitMs: 20, minStaleAgeMs: 1000 });
+    } finally { deliveringResults = false; }
+  }
+  function retryResultDelivery(owner: string): void {
+    if (closed || deps.owner() !== owner || !eligible(deps.bot())) throw new Error('owner_required');
+    store.transaction(state => {
+      const notices = state.resultNotices?.filter(notice => notice.owner === owner) ?? [];
+      if (!resultDeliveryBlocked(state, owner) && !notices.some(notice => notice.retiredAt !== undefined)) {
+        return { value: undefined, changed: false };
+      }
+      state.resultDeliveryParked = state.resultDeliveryParked?.filter(entry => entry.owner !== owner);
+      if (!state.resultDeliveryParked?.length) delete state.resultDeliveryParked;
+      for (const notice of notices) {
+        delete notice.blocked;
+        delete notice.retiredAt;
+        delete notice.lastAttemptAt;
+        if (!notice.proposal || noticeIsUnconfirmed(notice, deps.now())) continue;
+        const proposal = state.proposals.find(item => item.id === notice.runId);
+        if (proposal?.notification.state === 'failed') {
+          proposal.notification = { state: 'pending', attemptedAt: notice.attemptedAt };
+        }
+      }
+      return { value: undefined };
+    });
+    void deliverResults().catch(() => {});
+  }
+
   const draftAuthority = () => {
     const current = scope(), bot = current.bot;
     // 草稿诊断 / 补权 / 授权是在未落盘配置上跑的长链路异步操作。首次配置时没有已保存的
@@ -203,16 +473,16 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       bot.larkAppId, bot.larkAppSecret, bot.openApiBaseUrl,
       boundLarkPlatformPolicy(bot), bot.ownerGroupFollow]));
   };
-  async function inspectDraft(bot: BotConfig, owner: string, settings: OncallSelfImprovementConfig) {
+  async function inspectDraft(bot: BotConfig, owner: string, settings: OncallSelfImprovementConfig, mode: 'grant' | 'probe' = 'probe') {
     const signal = AbortSignal.timeout(28_000);
     const checkedAt = deps.now();
-    const auth = await deps.credential(bot, owner, deps.groups(), settings, signal, checkedAt)
-      .catch((): CredentialCheck => ({ readiness: { state: 'temporarily_unavailable', checkedAt } }));
+    const policy = boundLarkPlatformPolicy(bot);
+    const auth = await deps.credential(bot, owner, mode === 'grant' ? [] : deps.groups(), settings, signal, checkedAt, undefined, mode)
+      .catch((): CredentialCheck => ({ readiness: { state: 'temporarily_unavailable', checkedAt,
+        source: policy === 'platform-only' ? 'platform' : 'local' } }));
     const diagnostics = await (deps.diagnostics ?? oncallAuthorizationDiagnostics)(bot, settings, auth.readiness.source,
       { signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]) });
-    const canAuthorize = auth.readiness.state === 'user_authorization_required'
-      && diagnostics.appPermissions.status !== 'missing' && diagnostics.appPermissions.status !== 'pending_publication'
-      && diagnostics.redirect.status !== 'missing' && diagnostics.publication.status !== 'unpublished';
+    const canAuthorize = canAuthorizeDraft(auth.readiness, diagnostics);
     return { auth, diagnostics, canAuthorize };
   }
   const candidates = (includeAllCliSkills = false) => {
@@ -221,27 +491,41 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       cliId: bot.cliId, includeUserSkills: true, includeAllCliSkills,
     });
   };
+  const publishing = () => {
+    const registries = deps.bot().oncallSelfImprovement?.skillRegistries;
+    if (!registries) return;
+    const paths = new Set(candidates().filter(candidate => candidate.scope === 'project'
+      && candidate.sourceLabel === '.botmux/skills').map(candidate => candidate.path));
+    return { registries, paths };
+  };
   const applyOptions = {
-    appId, dataDir, store,
+    appId, dataDir, store, publishing,
     current: (proposal: Pick<ImprovementProposal, 'epoch' | 'owner'>) => valid(proposal.epoch, proposal.owner),
     allowedSkills: () => new Set(candidates(true).map(c => c.path)
       .filter(path => deps.bot().oncallSelfImprovement?.skillPaths.includes(path))),
   };
 
-  async function permission(ctx: ReturnType<typeof reconcile>, signal: AbortSignal): Promise<CredentialCheck> {
+  async function permission(ctx: ReturnType<typeof reconcile>, signal: AbortSignal, groups = deps.groups(),
+    options: { fresh?: boolean } = {}): Promise<CredentialCheck> {
     const checkedAt = deps.now();
     if (!ctx.available || !ctx.config?.enabled || !ctx.owner) return { readiness: {
       state: !ctx.config?.enabled ? 'disabled' : !ctx.available ? 'paused' : 'owner_unresolved', checkedAt,
     } };
     const epoch = ctx.state.configEpoch;
-    if (checking?.epoch === epoch) return checking.result;
-    const result = deps.credential(ctx.bot, ctx.owner, deps.groups(), ctx.config, signal, checkedAt)
+    // A joining launch needs its own long-lived probe: a cached entry may belong
+    // to a 28s dashboard/tick check whose signal aborts mid-collection, and its
+    // returned `read` is bound to that short signal.
+    if (!options.fresh && checking?.epoch === epoch && isDeepStrictEqual(checking.groups, groups)) return checking.result;
+    probeGeneration++;
+    const result = deps.credential(ctx.bot, ctx.owner, groups, ctx.config, signal, checkedAt)
       .catch((): CredentialCheck => ({ readiness: { state: 'temporarily_unavailable', checkedAt } }));
-    const entry = { epoch, result };
+    const entry = { epoch, groups, result };
     checking = entry;
     try {
       const check = await result;
       if (signal.aborted || !valid(epoch, ctx.owner)) return { readiness: { state: 'paused', checkedAt } };
+      if (checking !== entry) return check;
+      checkedGroups = groups;
       readiness = check.readiness;
       const previous = store.read();
       const ready = readiness.state === 'ready';
@@ -255,7 +539,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           if (state.readySource && state.readySource !== readiness?.source) {
             state.configEpoch++;
             for (const p of state.proposals) if (p.state === 'pending' || p.state === 'approved') p.state = 'superseded';
-            if (state.run?.state === 'running') state.run.state = 'superseded';
+            store.supersedeRun(state);
           }
           state.readyEpoch = state.configEpoch;
           state.readySource = readiness?.source;
@@ -276,47 +560,6 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     } catch { /* Decisions and batch outcomes are persisted independently of the DM. */ }
   }
 
-  async function deliver(): Promise<void> {
-    if (notifying) return;
-    notifying = true;
-    try {
-      const ctx = reconcile();
-      if (!ctx.owner || !valid(ctx.state.configEpoch, ctx.owner)) return;
-      const now = deps.now();
-      const candidate = ctx.state.proposals.find(p => p.owner === ctx.owner && p.epoch === ctx.state.configEpoch
-        && p.state === 'pending' && p.notification.state !== 'sent' && p.notification.state !== 'failed'
-        && (p.notification.attemptedAt === undefined || now - p.notification.attemptedAt >= 45_000));
-      if (!candidate) return;
-      const launch = store.transaction(state => {
-        const p = state.proposals.find(item => item.id === candidate.id);
-        if (!p || p.state !== 'pending' || p.epoch !== state.configEpoch || p.notification.state === 'sent'
-          || p.notification.state === 'failed' || (p.notification.attemptedAt !== undefined && now - p.notification.attemptedAt < 45_000)) {
-          return { value: false, changed: false };
-        }
-        if (now - p.createdAt > 20 * 60_000) {
-          p.notification.state = 'failed';
-          return { value: false };
-        }
-        p.notification = { state: 'sending', attemptedAt: now };
-        return { value: true };
-      });
-      if (!launch) return;
-      const stillCurrent = () => valid(candidate.epoch, candidate.owner)
-        && store.read().proposals.some(p => p.id === candidate.id && p.state === 'pending');
-      const proposal = store.readProposal(candidate.id);
-      if (!proposal) return;
-      let messageId: string;
-      try { messageId = await deps.notify(proposal, stillCurrent); } catch { return; }
-      const decidedDuringSend = store.transaction(state => {
-        const p = state.proposals.find(item => item.id === candidate.id);
-        if (!p || p.notification.attemptedAt !== now) return { value: false, changed: false };
-        p.notification = { state: 'sent', messageId, attemptedAt: now };
-        return { value: p.state !== 'pending' };
-      });
-      if (decidedDuringSend) void refreshCard(candidate.id);
-    } finally { notifying = false; }
-  }
-
   type Start = { status: string; id?: string };
   async function launch(key?: string, actor?: string): Promise<Start> {
     if (closed) return { status: 'paused' };
@@ -334,74 +577,189 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
         const initial = reconcile();
         controller = cancel;
         if (!initial.owner || (actor && initial.owner !== actor) || !initial.available || !initial.config?.enabled) { respond({ status: 'paused' }); return; }
-        const window = improvementWindow(initial.config, deps.now());
+        const { config: settings, owner } = initial;
+        const window = improvementWindow(settings, deps.now());
         const dueAt = window.dueAt;
+        migratePendingFailure(initial);
+        migratePendingProposals(initial.state);
+        void deliverResults().catch(() => {});
         const oldRun = initial.state.run;
         const resume = oldRun?.state === 'running' && oldRun.date === window.date && oldRun.epoch === initial.state.configEpoch;
         if (oldRun?.state === 'running' && !resume) {
           store.transaction(state => {
-            if (state.run?.id === oldRun.id && state.run?.state === 'running') state.run.state = 'failed';
+            if (state.run?.id === oldRun.id && state.run.state === 'running') {
+              state.run.state = 'failed';
+              state.run.error = 'run_interrupted';
+              delete state.run.progress;
+              store.enqueueResult(state, state.run, state.run.owner ?? owner, { error: state.run.error });
+            }
             return { value: undefined };
           });
+          void deliverResults().catch(() => {});
         }
         if (!key && !resume && (dueAt === undefined || dueAt > deps.now()
           || dueAt <= (initial.state.scheduleSince ?? 0) || initial.state.daily[window.date] !== undefined)) {
           respond({ status: 'not_due' }); return;
         }
-        const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(150_000 + 90_000 * initial.config.skillPaths.length)]);
-        const check = await permission(initial, signal);
-        if (!check.read) { respond({ status: check.readiness.state }); return; }
+        const expansion = expansionFor(settings, initial.bot);
+        const batches = settings.skillPaths.length + Number(settings.teamRole) + Number(!!expansion);
+        const budget = 150_000 + ANALYZER_TIMEOUT_MS * batches;
+        const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(budget)]);
+        const groups = deps.groups();
+        const checkingPermission = permission(initial, signal, groups, { fresh: true });
+        const generation = probeGeneration;
+        const check = await checkingPermission;
         const current = reconcile();
         const epoch = current.state.configEpoch;
-        const owner = initial.owner;
-        if (!valid(epoch, owner) || initial.fingerprint !== current.fingerprint || signal.aborted) {
+        if (generation !== probeGeneration || !valid(epoch, owner) || initial.fingerprint !== current.fingerprint) {
           respond({ status: 'stale' }); return;
         }
         const currentResume = resume && oldRun.epoch === epoch;
+        // No evidence source yet. Leave today's automatic slot unclaimed so a later
+        // binding can run in this window. Previously claimed runs must still settle.
+        if (!key && !currentResume && (waitingForGroups(check.readiness) || !isDeepStrictEqual(groups, deps.groups()))) {
+          respond({ status: 'waiting_for_groups' }); return;
+        }
         const claimed = currentResume ? { status: 'claimed', id: oldRun.id }
-          : store.claim(key ?? window.date, window.date, epoch, deps.now(), key !== undefined);
+          : store.claim(key ?? window.date, window.date, epoch, deps.now(), key !== undefined, owner);
         respond(key && currentResume ? { status: 'busy', id: claimed.id } : claimed);
         if (claimed.status !== 'claimed' || !claimed.id) return;
         const runId = claimed.id;
+        const manual = currentResume ? initial.state.daily[oldRun.date] !== oldRun.id : key !== undefined;
+        const progress = (next: NonNullable<ImprovementRun['progress']>) => {
+          try {
+            store.transaction(state => {
+              if (state.run?.id !== runId || state.run.state !== 'running') return { value: undefined, changed: false };
+              state.run.progress = next;
+              return { value: undefined };
+            });
+          } catch { /* Progress is display only; never fail the run over it. */ }
+        };
+        let startWriteAttempted = false;
+        let startDelivery: Promise<unknown> | undefined;
+        // An interrupted start can reuse the same UUID while the run is still active.
+        if (manual && !resultDeliveryBlocked(store.read(), owner)
+          && (!currentResume || !oldRun.startedNoticeSent && deps.now() - oldRun.startedAt < noticeUuidWindowMs)) {
+          startDelivery = deps.notifyStarted?.(owner, runId, () => {
+            const run = currentRun(runId, epoch, owner, 'running');
+            const allowed = !!run && !run.startedNoticeSent && !resultDeliveryBlocked(store.read(), owner)
+              && (!currentResume || deps.now() - run.startedAt < noticeUuidWindowMs);
+            if (allowed) startWriteAttempted = true;
+            return allowed;
+          }, signal).then(() => {
+            store.transaction(state => {
+              if (state.run?.id !== runId || state.configEpoch !== epoch
+                || state.run.state !== 'running') {
+                return { value: undefined, changed: false };
+              }
+              state.run.startedNoticeSent = true;
+              return { value: undefined };
+            });
+          }).catch(() => {});
+        }
+        progress({ stage: 'reading' });
         try {
-          const settings = initial.config;
+          if (signal.aborted) throw new Error('run_timeout');
+          if (!check.read) throw new Error(check.readiness.state);
           const analyzer = deps.analyzer(settings.analyzer, current.bot, dataDir);
           const targets = readImprovementTargets(appId, dataDir, settings.teamRole, settings.skillPaths.filter(path => applyOptions.allowedSkills().has(path)));
           if (targets.length !== settings.skillPaths.length + Number(settings.teamRole)) throw new Error('skill_not_allowed');
-          const { evidence, coverage } = await deps.collect({ appId, owner, from: window.startAt,
-            to: deps.now(), groups: deps.groups(), sessions: deps.sessions(), expansion: expansionFor(settings, current.bot),
-            read: check.read, protection, signal });
-          if (!valid(epoch, owner)) throw new Error('authority_changed');
-          const edits = await analyzeImprovement({
-            analyze: (system, payload, analysisSignal) => {
+          // The next automatic window owns the scheduled boundary itself.
+          const end = !manual && dueAt !== undefined ? dueAt - 1 : deps.now();
+          const provider: AnalyzerProvider = {
+            analyze: async (system, payload, analysisSignal) => {
               if (!valid(epoch, owner)) throw new Error('authority_changed');
-              return analyzer.analyze(system, payload, analysisSignal);
+              // Follow the Bot's live launch for each model call, including directory selection.
+              const active = settings.analyzer.kind === 'bot-cli' || (process.platform === 'darwin' && settings.analyzer.kind === 'isolated-cli')
+                ? deps.analyzer(settings.analyzer, deps.bot(), dataDir, () => {
+                  if (!valid(epoch, owner)) throw new Error('authority_changed');
+                  return deps.bot();
+                }) : analyzer;
+              const result = await active.analyze(system, payload, analysisSignal);
+              if (!valid(epoch, owner)) throw new Error('authority_changed');
+              return result;
             },
-          }, targets, evidence, signal);
+          };
+          if (expansion) prepareImprovementTargets(targets, settings.analyzer.kind);
+          const { evidence, coverage } = await deps.collect({ appId, botOpenId: deps.botOpenId?.(), owner, from: window.startAt,
+            to: end, groups: deps.groups(), sessions: deps.sessions(), expansion,
+            read: check.read, protection, signal,
+            traceBot: settings.analyzer.kind === 'bot-cli' ? current.bot : undefined,
+            selectExpansionChats: expansion
+              ? payload => selectImprovementChats(provider, payload, signal, settings.reviewPrompt)
+              : undefined });
+          if (!valid(epoch, owner)) throw new Error('authority_changed');
+          const dropped: DroppedEdit[] = [];
+          const budgetGaps = new Set(coverage.chatsSkipped.filter(gap => gap.reason === 'evidence_budget').map(gap => gap.chatId));
+          const edits = await analyzeImprovement(provider, targets, evidence, signal, dropped,
+            (done, total) => progress({ stage: 'analyzing', done, total }), {
+              reviewPrompt: settings.reviewPrompt, analyzerKind: settings.analyzer.kind,
+              onEvidenceOmitted: omitted => {
+                coverage.truncated = true;
+                for (const { chatId } of omitted) {
+                  if (!chatId || budgetGaps.has(chatId)) continue;
+                  budgetGaps.add(chatId);
+                  coverage.chatsSkipped.push({ chatId, reason: 'evidence_budget' });
+                }
+              },
+            });
           signal.throwIfAborted();
+          if (startWriteAttempted) await startDelivery;
           store.transaction(state => {
-            if (state.run?.id !== runId || state.run.state !== 'running' || !valid(epoch, owner)) {
-              return { value: undefined, changed: false };
+            if (state.run?.id !== runId || state.run.state !== 'running' || closed) return { value: undefined, changed: false };
+            if (!valid(epoch, owner)) {
+              store.supersedeRun(state);
+              return { value: undefined };
+            }
+            state.run.coverage = coverage;
+            delete state.run.progress;
+            if (!evidence.length && !coverage.chatsRead
+              && coverage.chatsSkipped.some(gap => gap.reason === 'history_permission_denied')) {
+              state.run.state = 'failed';
+              state.run.error = 'history_permission_denied';
+              store.enqueueResult(state, state.run, owner, { error: state.run.error });
+              return { value: undefined };
             }
             state.run.state = 'done';
-            state.run.coverage = coverage;
             if (edits.length) {
               const ids = new Set(edits.flatMap(edit => edit.evidenceIds));
               store.addProposal(state, { id: runId, version: sha256(JSON.stringify(edits)), nonce: randomUUID(),
                 epoch, owner, createdAt: deps.now(), state: 'pending', edits, coverage,
-                evidence: evidence.filter(e => ids.has(e.id)).map(({ text: _text, context: _context, ...ref }) => ref),
-                notification: { state: 'pending' } });
+                evidence: evidence.filter(e => ids.has(e.id))
+                  .map(({ text: _text, context: _context, archivedTrace: _archive, ...ref }) => ref),
+                notification: { state: 'pending' }, ...(dropped.length ? { dropped: dropped.slice(0, 12) } : {}) });
+              store.enqueueResult(state, state.run, owner, { proposal: true });
+            } else {
+              store.enqueueResult(state, state.run, owner, { coverage });
             }
             return { value: undefined };
           });
-          void deliver().catch(() => {});
+          void deliverResults().catch(() => {});
         } catch (error) {
+          // If the start card already reached the send path, settle its receipt
+          // first. A restart during that send can then still resume the run.
+          if (startWriteAttempted) await startDelivery;
+          const failure = signal.aborted && !cancel.signal.aborted ? 'run_timeout' : stableFailure(error);
+          const output = (error as { analyzerOutput?: unknown } | undefined)?.analyzerOutput;
+          if (typeof output === 'string') {
+            try {
+              atomicWriteFileSync(`${store.path}.last-rejected-output.json`,
+                JSON.stringify({ runId, at: deps.now(), error: failure, output: output.slice(0, 250_000) }, null, 1), { mode: 0o600 });
+            } catch { /* Diagnostics must never change the run outcome. */ }
+          }
           store.transaction(state => {
             if (closed || state.run?.id !== runId || state.run.state !== 'running') return { value: undefined, changed: false };
-            state.run.state = valid(epoch, owner) ? 'failed' : 'superseded';
-            state.run.error = stableFailure(error);
+            if (valid(epoch, owner)) {
+              state.run.state = 'failed';
+              state.run.error = failure;
+              delete state.run.progress;
+              store.enqueueResult(state, state.run, owner, { error: failure });
+            } else {
+              store.supersedeRun(state);
+            }
             return { value: undefined };
           });
+          void deliverResults().catch(() => {});
         }
       }, { maxWaitMs: 20, minStaleAgeMs: 1000 }).catch(error => {
         respond({ status: error instanceof FileLockTimeoutError ? 'busy' : 'temporarily_unavailable' });
@@ -434,35 +792,113 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     });
   }
 
-  function processApplies(): void {
-    if (!recoverInterrupted(applyOptions) || !eligible(deps.bot())) return;
-    for (const proposal of store.read().proposals) {
+  let publishingSkills = false;
+  async function processPublications(): Promise<void> {
+    if (publishingSkills || closed) return;
+    const jobs = store.read().proposals.filter(p => p.publicationTracePending || p.publications?.some(publicationPending));
+    if (!jobs.length) return;
+    publishingSkills = true;
+    try {
+      for (const proposal of jobs) {
+        if (closed) break;
+        await processSkillPublications({
+          store,
+          current: (p, job) => {
+            if (!valid(p.epoch, p.owner)) return;
+            const configured = publishing();
+            const target = p.edits.find(edit => edit.targetId === job.targetId)?.target;
+            if (target?.kind === 'skill' && configured?.paths.has(target.path)) return configured.registries[job.registry];
+          },
+          trace: p => recordOncallSkillPublication(deps.bot(), p),
+        }, proposal.id);
+        if (proposal.publications?.some(publicationPending)) void refreshCard(proposal.id);
+      }
+    } catch (error) {
+      if (!(error instanceof FileLockTimeoutError)) logger.warn('[oncall-improvement] skill publication unavailable');
+    } finally {
+      publishingSkills = false;
+      void deliverResults().catch(() => {});
+    }
+  }
+
+  function processApproved(proposals: ImprovementState['proposals']): void {
+    for (const proposal of proposals) {
       if (proposal.state === 'approved') applyImprovement(applyOptions, proposal.id);
     }
+    void processPublications().catch(() => {});
+  }
+
+  function processApplies(): void {
+    if (!recoverInterrupted(applyOptions) || !eligible(deps.bot())) return;
+    processApproved(store.read().proposals);
   }
 
   function status(owner: string, before?: string) {
     const ctx = reconcile();
+    const storedRun = ctx.state.run;
+    const run = storedRun?.owner && storedRun.owner !== owner ? undefined : storedRun;
     const owned = ctx.state.proposals.filter(p => p.owner === owner).reverse();
     const offset = before ? owned.findIndex(p => p.id === before) + 1 : 0;
     const page = owned.slice(offset, offset + 6);
     const visible = page.flatMap(entry => store.loadProposal(entry) ?? []);
+    const botCliUnavailableReason = currentBotCliUnavailableReason(ctx.bot, dataDir);
+    const resultDelivery = { blocked: 0, retired: 0, unconfirmed: 0 };
+    const now = deps.now();
+    const parked = resultDeliveryBlocked(ctx.state, owner);
+    for (const notice of ctx.state.resultNotices ?? []) {
+      if (notice.owner !== owner) continue;
+      if (noticeIsUnconfirmed(notice, now)) resultDelivery.unconfirmed++;
+      else if (parked || notice.retiredAt !== undefined) resultDelivery.retired++;
+      else if (notice.blocked) resultDelivery.blocked++;
+    }
     return {
       config: ctx.config ?? null, available: ctx.available, readiness: readiness ?? null,
+      botCliEligible: !botCliUnavailableReason, botCliUnavailableReason,
       nextAt: ctx.config?.enabled && ctx.available ? improvementWindow(ctx.config, deps.now()).nextAt : null,
       pendingCount: owned.filter(entry => entry.state === 'pending').length,
-      candidates: candidates(), run: ctx.state.run ?? null,
+      candidates: candidates(), run: run ?? null, resultDelivery,
+      ...(run?.id ? { runHasProposal: owned.some(entry => entry.id === run.id) } : {}),
       cursorExpired: !!before && offset === 0,
       nextCursor: owned.length > offset + page.length ? page.at(-1)?.id : undefined,
       proposals: visible.map(p => ({
         id: p.id, version: p.version, createdAt: p.createdAt, state: p.state, coverage: p.coverage, evidence: p.evidence,
-        notification: p.notification.state, error: p.error, hasSnapshot: !!p.snapshots?.length, selected: p.selected,
+        notification: p.notification.state, error: p.error, hasSnapshot: !!p.snapshots?.length, selected: p.selected, dropped: p.dropped,
+        publications: p.publications,
         snapshot: p.snapshots?.map(s => ({ kind: s.file.kind, path: s.file.kind === 'skill' ? s.file.path : undefined,
           existed: s.before !== null, expectedNewSha256: s.expectedNewSha256 })),
         edits: p.edits.map(e => ({ targetId: e.targetId, kind: e.target.kind, path: e.target.kind === 'skill' ? e.target.path : undefined,
           rationale: e.rationale, evidenceIds: e.evidenceIds, diff: e.diff })),
       })),
     };
+  }
+
+  async function authorizeDraft(settings: OncallSelfImprovementConfig) {
+    const bot = deps.bot(), owner = deps.owner();
+    if (!eligible(bot) || !owner) throw new Error('owner_required');
+    const fingerprint = draftAuthority();
+    const current = () => !closed && draftAuthority() === fingerprint;
+    const { auth, diagnostics, canAuthorize } = await inspectDraft(bot, owner, settings, 'grant');
+    if (!current()) throw new Error('configuration_changed');
+    if (!canAuthorize) return { readiness: auth.readiness, diagnostics, canAuthorize };
+    const scopes = authorizationScopes(settings, bot.ownerGroupFollow);
+    if (auth.readiness.source === 'local') {
+      const brand = normalizeBrand(bot.brand);
+      return { readiness: auth.readiness, diagnostics, canAuthorize,
+        authUrl: generateAuthUrl(appId, bot.larkAppSecret, brand, scopes, owner, bot.openApiBaseUrl).authUrl };
+    }
+    const result = await askPlatformToAuthorize({ botConfig: bot, openId: owner, scopes, tools: ['lark-cli'], isCurrent: current });
+    if (!current()) throw new Error('configuration_changed');
+    const page = auth.authorizeUrl ?? platformAuthorizeUrl();
+    if (result.kind === 'ready') {
+      const rechecked = await deps.credential(bot, owner, deps.groups(), settings, AbortSignal.timeout(28_000), deps.now());
+      if (!current()) throw new Error('configuration_changed');
+      const canReauthorize = canAuthorizeDraft(rechecked.readiness, diagnostics);
+      return { readiness: rechecked.readiness, diagnostics,
+        canAuthorize: canReauthorize, delivery: result.kind,
+        ...(canReauthorize && page ? { authUrl: platformIncrementalAuthorizeUrl(page, scopes) } : {}) };
+    }
+    return { readiness: auth.readiness, diagnostics, canAuthorize, delivery: result.kind,
+      ...(result.kind === 'legacy' && page ? { authUrl: platformIncrementalAuthorizeUrl(page, scopes) } : {}) };
   }
 
   return {
@@ -474,7 +910,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       const current = () => !closed && draftAuthority() === fingerprint;
       const result = await repairOncallPermissions({ bot: ctx.bot, settings, current });
       if (!current()) throw new Error('configuration_changed');
-      const checked = await inspectDraft(ctx.bot, ctx.owner, settings);
+      const checked = await inspectDraft(ctx.bot, ctx.owner, settings, 'grant');
       if (!current()) throw new Error('configuration_changed');
       return { ...result, readiness: checked.auth.readiness, diagnostics: checked.diagnostics,
         canAuthorize: result.ok && checked.canAuthorize };
@@ -513,6 +949,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     },
     decide,
     processApplies,
+    retryResultDelivery,
     refreshCard,
     run: launch,
     configChanged: reconcile,
@@ -528,32 +965,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       if (closed || draftAuthority() !== fingerprint) throw new Error('configuration_changed');
       return { readiness: auth.readiness, diagnostics, canAuthorize };
     },
-    async authorizeDraft(settings: OncallSelfImprovementConfig) {
-      const bot = deps.bot(), owner = deps.owner();
-      if (!eligible(bot) || !owner) throw new Error('owner_required');
-      const fingerprint = draftAuthority();
-      const current = () => !closed && draftAuthority() === fingerprint;
-      const { auth, diagnostics, canAuthorize } = await inspectDraft(bot, owner, settings);
-      if (!current()) throw new Error('configuration_changed');
-      if (!canAuthorize) return { readiness: auth.readiness, diagnostics, canAuthorize };
-      const scopes = requiredScopes(settings);
-      if (auth.readiness.source === 'local') {
-        const brand = normalizeBrand(bot.brand);
-        return { readiness: auth.readiness, diagnostics, canAuthorize,
-          authUrl: generateAuthUrl(appId, bot.larkAppSecret, brand, scopes, owner, bot.openApiBaseUrl).authUrl };
-      }
-      const result = await askPlatformToAuthorize({ botConfig: bot, openId: owner, scopes, tools: ['lark-cli'], isCurrent: current });
-      if (!current()) throw new Error('configuration_changed');
-      if (result.kind === 'ready') {
-        const rechecked = await deps.credential(bot, owner, deps.groups(), settings, AbortSignal.timeout(28_000), deps.now());
-        if (!current()) throw new Error('configuration_changed');
-        return { readiness: rechecked.readiness, diagnostics,
-          canAuthorize: rechecked.readiness.state === 'user_authorization_required', delivery: result.kind };
-      }
-      const page = auth.authorizeUrl ?? platformAuthorizeUrl();
-      return { readiness: auth.readiness, diagnostics, canAuthorize, delivery: result.kind,
-        ...(result.kind === 'legacy' && page ? { authUrl: platformIncrementalAuthorizeUrl(page, scopes) } : {}) };
-    },
+    authorizeDraft,
     async completeAuthorization(callbackUrl: string, settings?: OncallSelfImprovementConfig) {
       const bot = deps.bot(), owner = deps.owner();
       if (!eligible(bot) || !owner) throw new Error('owner_required');
@@ -579,28 +991,10 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     },
     async requestAuthorization() {
       const ctx = reconcile();
-      const auth = await permission(ctx, AbortSignal.timeout(28_000));
-      if (!ctx.config || !ctx.owner || !valid(ctx.state.configEpoch, ctx.owner) || auth.readiness.state !== 'user_authorization_required') {
-        return { readiness: auth.readiness };
+      if (!ctx.config?.enabled || !ctx.owner || !ctx.available) {
+        return { readiness: (await permission(ctx, AbortSignal.timeout(28_000))).readiness };
       }
-      const scopes = requiredScopes(ctx.config);
-      if (auth.readiness.source === 'local') {
-        const brand = normalizeBrand(ctx.bot.brand);
-        return { readiness: auth.readiness, authUrl: generateAuthUrl(appId, ctx.bot.larkAppSecret, brand, scopes, ctx.owner, ctx.bot.openApiBaseUrl).authUrl };
-      }
-      const result = await askPlatformToAuthorize({ botConfig: ctx.bot, openId: ctx.owner, scopes, tools: ['lark-cli'],
-        isCurrent: () => valid(ctx.state.configEpoch, ctx.owner!) });
-      const page = auth.authorizeUrl ?? platformAuthorizeUrl();
-      if (result.kind === 'ready' && valid(ctx.state.configEpoch, ctx.owner)) {
-        const rechecked = await permission(reconcile(), AbortSignal.timeout(28_000));
-        if (rechecked.readiness.state === 'user_authorization_required') {
-          readiness = { ...rechecked.readiness, state: 'app_permissions_required' };
-          return { readiness, delivery: result.kind };
-        }
-        return { readiness: rechecked.readiness, delivery: result.kind };
-      }
-      return { readiness: auth.readiness, delivery: result.kind,
-        ...(result.kind === 'legacy' && page ? { authUrl: platformIncrementalAuthorizeUrl(page, scopes) } : {}) };
+      return authorizeDraft(ctx.config);
     },
     rollback(id: string, owner: string, version: string) {
       return deps.owner() === owner && rollbackImprovement(applyOptions, id, owner, version);
@@ -608,17 +1002,20 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     async tick() {
       if (closed || !recoverInterrupted(applyOptions) || !eligible(deps.bot())) return;
       const ctx = reconcile();
-      if (!ctx.config && !ctx.state.proposals.length) return;
-      for (const proposal of ctx.state.proposals) {
-        if (proposal.state === 'approved') applyImprovement(applyOptions, proposal.id);
-      }
-      void deliver().catch(() => {});
+      if (!ctx.config && !ctx.state.proposals.length && !ctx.state.resultNotices?.length) return;
+      processApproved(ctx.state.proposals);
+      migratePendingFailure(ctx);
+      migratePendingProposals(ctx.state);
+      void deliverResults().catch(() => {});
       if (ctx.available && ctx.owner && ctx.config?.enabled) {
         const due = improvementWindow(ctx.config, deps.now());
         const canRun = ctx.state.run?.state === 'running' || (due.dueAt !== undefined && due.dueAt <= deps.now()
           && due.dueAt > (ctx.state.scheduleSince ?? 0) && ctx.state.daily[due.date] === undefined);
-        if (canRun && (!readiness || readiness.state === 'ready' || deps.now() - readiness.checkedAt >= 60_000)) void launch();
-        else if (!running && !checking && (!readiness || deps.now() - readiness.checkedAt >= 120_000)) {
+        const refreshDue = !readiness || deps.now() - readiness.checkedAt >= 120_000
+          || waitingForGroups(readiness) && ((canRun && due.dueAt !== undefined && readiness.checkedAt < due.dueAt)
+            || !isDeepStrictEqual(checkedGroups, deps.groups()));
+        if (canRun && (ctx.state.run?.state === 'running' || !waitingForGroups(readiness) || refreshDue)) void launch();
+        else if (!running && !checking && refreshDue) {
           await permission(ctx, AbortSignal.timeout(28_000));
         }
       }
@@ -644,13 +1041,10 @@ export function startOncallImprovement(appId: string, dataDir: string) {
     recover();
     return { stop() { clearTimeout(timer); } };
   }
-  const card = (proposal: ImprovementProposal) => {
-    const path = `/#/bot-defaults?bot=${encodeURIComponent(appId)}&section=oncall-self-improve`;
-    const url = buildPlatformDashboardLoginUrl(path);
-    return buildOncallImprovementCard(proposal, localeForBot(appId) === 'en', url?.startsWith('https://') ? url : undefined);
-  };
+  const card = (proposal: ImprovementProposal) =>
+    buildOncallImprovementCard(proposal, localeForBot(appId) === 'en', improvementDashboardUrl(appId));
   const runtime = createOncallImprovementRuntime(appId, dataDir, {
-    bot: () => getBot(appId).config, owner: () => getStrictOwnerOpenId(appId),
+    bot: () => getBot(appId).config, botOpenId: () => getBotOpenId(appId), owner: () => getStrictOwnerOpenId(appId),
     groups: () => listOncallChats(appId).map(chat => chat.chatId),
     sessions: listSessionsStrict, now: Date.now, credential: checkOncallImprovementCredential,
     collect: collectImprovementEvidence, analyzer: analyzerFor,
@@ -676,13 +1070,42 @@ export function startOncallImprovement(appId: string, dataDir: string) {
     notify: (proposal, current) => sendUserMessage(appId, proposal.owner,
       card(proposal), 'interactive',
       proposal.id, undefined, { beforeWrite: () => { if (!current()) throw new Error('stale_proposal'); } }),
+    notifyStarted: (owner, runId, current, signal) => sendUserMessage(appId, owner,
+      buildOncallImprovementStartedCard(localeForBot(appId) === 'en', improvementDashboardUrl(appId)),
+      'interactive', `started-${runId}`, { signal }, { beforeWrite: () => { if (!current()) throw new Error('owner_changed'); } }),
+    notifyResult: (notice, beforeWrite) => {
+      const english = localeForBot(appId) === 'en';
+      const url = improvementDashboardUrl(appId);
+      const card = notice.coverage
+        ? buildOncallImprovementEmptyCard(notice.coverage, english, url)
+        : notice.publication ? buildSkillPublicationCard(notice.publication, english, url)
+          : buildOncallImprovementFailureCard(notice.error, english, url);
+      return sendUserMessage(appId, notice.owner, card, 'interactive',
+        notice.legacyUuid ?? `result-${notice.runId}`, undefined, { beforeWrite });
+    },
   });
   runtimes.set(appId, runtime);
   const tick = () => { void runtime.tick().catch(() => logger.warn('[oncall-improvement] background operation unavailable')); };
   const timer = setInterval(tick, 5000);
   timer.unref?.();
   tick();
-  return { stop() { clearInterval(timer); runtime.stop(); if (runtimes.get(appId) === runtime) runtimes.delete(appId); } };
+  let sweeping = false;
+  let stopped = false;
+  const sweep = async () => {
+    if (sweeping || stopped) return;
+    sweeping = true;
+    try {
+      const bot = getBot(appId).config;
+      if (bot.defaultOncall?.traceRetentionDays) {
+        await expireOncallTraces(bot, listSessionsStrict(), id => stopped || getBot(appId).config !== bot ? undefined : getSessionFresh(id), Date.now());
+      }
+    } catch { logger.warn('[oncall-trace] retention check unavailable'); }
+    finally { sweeping = false; }
+  };
+  const retention = setInterval(sweep, 3600_000);
+  retention.unref?.();
+  void sweep();
+  return { stop() { stopped = true; clearInterval(retention); clearInterval(timer); runtime.stop(); if (runtimes.get(appId) === runtime) runtimes.delete(appId); } };
 }
 
 export async function saveOncallImprovementConfig(appId: string, owner: string, raw: unknown) {
@@ -700,10 +1123,17 @@ export async function saveOncallImprovementConfig(appId: string, owner: string, 
     projectSkillSelected = allowedCandidates.some(candidate => candidate.scope === 'project' && draft.skillPaths.includes(candidate.path));
   }
   if (draft?.enabled) {
-    prepareImprovementTargets(readImprovementTargets(appId, config.session.dataDir, draft.teamRole, draft.skillPaths));
+    prepareImprovementTargets(readImprovementTargets(appId, config.session.dataDir, draft.teamRole, draft.skillPaths), draft.analyzer.kind);
   }
   const result = await rmwBotEntry(appId, entry => {
     if (getStrictOwnerOpenId(appId) !== owner) throw new Error('owner_required');
+    if (draft?.analyzer.kind === 'bot-cli') {
+      // A disk owner change can precede hot reload of the registry.
+      if (entry.ownerOpenId !== bot.config.ownerOpenId || entry.ownerUnionId !== bot.config.ownerUnionId
+        || !isDeepStrictEqual(entry.allowedUsers, bot.config.allowedUsers)) throw new Error('owner_required');
+      const reason = draft.enabled && currentBotCliConfigReason({ ...bot.config, ...entry }, config.session.dataDir);
+      if (reason) throw new Error(reason);
+    }
     // The allowlist was scanned against this entry's original workspace. Never mix
     // project paths from that stale draft with a newer working directory published while waiting for the config lock.
     if (projectSkillSelected && entry.defaultOncall?.workingDir !== scannedWorkingDir) throw new Error('configuration_changed');
@@ -724,7 +1154,7 @@ export async function saveOncallImprovementConfig(appId: string, owner: string, 
       if (skillPaths.length > 12) throw new Error('invalid_skill_path');
       value = { ...draft, skillPaths };
     }
-    if (value?.enabled && value.playbookSkillName) prepareImprovementTargets(readImprovementTargets(appId, config.session.dataDir, value.teamRole, value.skillPaths));
+    if (value?.enabled && value.playbookSkillName) prepareImprovementTargets(readImprovementTargets(appId, config.session.dataDir, value.teamRole, value.skillPaths), value.analyzer.kind);
     if (value) entry.oncallSelfImprovement = value;
     else delete entry.oncallSelfImprovement;
     return { write: true, result: value };
@@ -734,4 +1164,19 @@ export async function saveOncallImprovementConfig(appId: string, owner: string, 
   const runtime = getOncallImprovementRuntime(appId);
   runtime?.configChanged();
   return runtime?.check();
+}
+
+/**
+ * Where the card buttons open this bot's self-improvement section. The central
+ * platform's login link when remote access is on; otherwise the Dashboard's
+ * own address (LAN, Devbox or reverse proxy). Neither carries the Dashboard
+ * token: the browser's existing login or the platform's SSO lets the owner in.
+ */
+export function improvementDashboardUrl(appId: string,
+  platform = buildPlatformDashboardLoginUrl, origin = resolveDashboardOrigin): string | undefined {
+  const path = `/#/bot-defaults?bot=${encodeURIComponent(appId)}&section=oncall-self-improve`;
+  const login = platform(path);
+  if (login?.startsWith('https://')) return login;
+  const base = origin();
+  return base && /^https?:\/\//.test(base) ? base + path : undefined;
 }

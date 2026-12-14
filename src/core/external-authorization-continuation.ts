@@ -52,6 +52,13 @@ export interface ExternalAuthorizationContinuationDeps {
   callerOf(ds: DaemonSession, turnId: string): TrustedCaller | undefined;
   mayTalk(ds: DaemonSession, caller: TrustedCaller): boolean;
   transferring(ds: DaemonSession): boolean;
+  /** Backends whose CLI keeps the blocked turn's context. Defaults to Remote Runner. */
+  supportsBackend?(ds: DaemonSession): boolean;
+  prompt?(turnIds: readonly string[]): string;
+  /** Host-only internal task continuation; never supplied by message/tool input. */
+  validateInternalCaller?(ds: DaemonSession, caller: TrustedCaller, turnId: string): boolean;
+  continuationTurnId?(admittedTurnId: string): string;
+  prepareIdentity?(ds: DaemonSession, turnId: string): Promise<void>;
 }
 
 function defaultExternalAuthorizationCaller(ds: DaemonSession, turnId: string): TrustedCaller | undefined {
@@ -81,18 +88,27 @@ function resolveExternalAuthorizationCaller(
 ): ExternalAuthorizationContinuationDecision {
   const skip = (reason: ExternalAuthorizationContinuationOutcome): ExternalAuthorizationContinuationDecision => ({ kind: 'skip', reason });
   const caller = deps.callerOf(ds, completion.turnId);
-  if (!caller || caller.senderType !== 'user' || !caller.requestUserOpenId) return skip('no_human_caller');
-  if (caller.requestUserOpenId !== completion.wait.openId
+  const internal = !!caller && deps.validateInternalCaller?.(ds, caller, completion.turnId) === true;
+  if (!caller || !internal && (caller.senderType !== 'user' || !caller.requestUserOpenId)) return skip('no_human_caller');
+  if ((!internal && caller.requestUserOpenId !== completion.wait.openId)
     || !completion.wait.turnIds.includes(completion.turnId)
-    || matchingExternalAuthorizationTurns(ds, completion.wait, deps.callerOf).length !== completion.wait.turnIds.length) {
+    || completion.wait.turnIds.some(id => {
+      const c = deps.callerOf(ds,id);
+      return !c || !(deps.validateInternalCaller?.(ds,c,id) || c.senderType === 'user'
+        && c.requestUserOpenId === completion.wait.openId && c.requestLarkAppId === ds.larkAppId);
+    })) {
     return skip('caller_mismatch');
   }
   if (!deps.mayTalk(ds, caller)) return skip('caller_not_allowed');
   return {
     kind: 'continue',
     caller,
-    prompt: externalAuthorizationContinuationPrompt(completion.wait.turnIds),
+    prompt: (deps.prompt ?? externalAuthorizationContinuationPrompt)(completion.wait.turnIds),
   };
+}
+
+function isRemoteRunner(ds: DaemonSession): boolean {
+  return (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner';
 }
 
 export function decideExternalAuthorizationContinuation(
@@ -102,14 +118,14 @@ export function decideExternalAuthorizationContinuation(
 ): ExternalAuthorizationContinuationDecision {
   const skip = (reason: ExternalAuthorizationContinuationOutcome): ExternalAuthorizationContinuationDecision => ({ kind: 'skip', reason });
   if (ds.session.status !== 'active') return skip('session_not_active');
-  if ((ds.initConfig?.backendType ?? ds.session.backendType) !== 'remote-runner') return skip('not_remote_runner');
+  if (!(deps.supportsBackend ?? isRemoteRunner)(ds)) return skip('not_remote_runner');
   if (!ds.worker || ds.worker.killed || ds.worker.connected === false || ds.workerReady === false) return skip('worker_not_ready');
   if (deps.transferring(ds) || remoteRetirementAdmissionPhase(ds)) return skip('transferring');
   if (ds.activeInteractiveTurn || ds.preparingInteractiveTurn) return skip('turn_in_progress');
   return resolveExternalAuthorizationCaller(ds, completion, deps);
 }
 
-const productionDeps: ExternalAuthorizationContinuationDeps = {
+export const externalAuthorizationContinuationDeps: ExternalAuthorizationContinuationDeps = {
   callerOf: defaultExternalAuthorizationCaller,
   // This continuation was already admitted as the original actor. A group
   // mention requirement must not swallow it; an explicit block still does.
@@ -163,7 +179,7 @@ export interface ExternalAuthorizationContinuationDispatch {
 export async function continueAfterExternalAuthorization(
   ds: DaemonSession,
   completion: ExternalAuthorizationCompletion,
-  deps: ExternalAuthorizationContinuationDeps = productionDeps,
+  deps: ExternalAuthorizationContinuationDeps = externalAuthorizationContinuationDeps,
   dispatch?: ExternalAuthorizationContinuationDispatch,
 ): Promise<ExternalAuthorizationContinuationOutcome> {
   const initialFence = dispatch?.fence();
@@ -178,7 +194,8 @@ export async function continueAfterExternalAuthorization(
     if (decision.kind === 'skip') return decision.reason!;
     const { caller, prompt } = decision;
     const admittedTurnId = externalContinuationAdmittedTurnId(ds, completion.turnId) ?? completion.turnId;
-    const turnId = externalAuthorizationContinuationTurnId(admittedTurnId);
+    const turnId = deps.continuationTurnId?.(admittedTurnId) ?? externalAuthorizationContinuationTurnId(admittedTurnId);
+    if (!TURN_ID_RE.test(turnId) || turnId === completion.turnId) return 'wait_superseded';
     const now = new Date().toISOString();
     const prior = {
       replyTargets: ds.session.replyTargets,
@@ -233,7 +250,7 @@ export async function continueAfterExternalAuthorization(
         ...priorReply,
         rootMessageId,
         senderOpenId: caller!.requestUserOpenId,
-        participants: priorReply?.participants ?? [{ openId: caller!.requestUserOpenId!, isBot: false }],
+        participants: priorReply?.participants ?? (caller!.requestUserOpenId ? [{ openId: caller!.requestUserOpenId, isBot: caller!.senderType !== 'user' }] : []),
         updatedAt: now,
       },
     };
@@ -259,7 +276,7 @@ export async function continueAfterExternalAuthorization(
     };
     try {
       sessionStore.updateSession(ds.session);
-      await prepareFailedTurnRecoveryIdentity(ds, turnId);
+      await (deps.prepareIdentity ?? prepareFailedTurnRecoveryIdentity)(ds, turnId);
       const beforeReserve = checkBeforeSend();
       if (beforeReserve) { rollback(); return beforeReserve; }
       if (dispatch && !await dispatch.reserve(turnId)) { rollback(); return 'wait_superseded'; }

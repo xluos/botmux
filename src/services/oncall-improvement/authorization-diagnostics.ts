@@ -5,20 +5,22 @@ import {
   prepareFeishuWebSession, type OpenPlatformScopeEntry,
 } from '../../setup/open-platform-automation.js';
 import { resolveOAuthRedirectUri } from '../../utils/user-token.js';
-import { requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
+import { larkScopeSatisfies } from '../../utils/lark-scope-match.js';
+import { authorizationScopes, requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
 import { z } from 'zod';
 
 const names: Record<string, { zh: string; en: string }> = {
   'im:message:readonly': { zh: '获取单聊、群组消息', en: 'Read direct and group messages' },
   'im:message.group_msg:get_as_user': { zh: '以用户身份获取群聊消息', en: 'Read group messages as a user' },
   'offline_access': { zh: '持续访问已授权的数据', en: 'Maintain access to authorized data' },
+  'im:chat.members:write_only': { zh: '邀请机器人入群（自动跟随）', en: 'Invite the bot to groups (auto-follow)' },
   'im:chat:read': { zh: '查看群信息', en: 'Read group information' },
 };
 
 type ScopeStatus = 'granted' | 'missing' | 'pending_publication' | 'unknown';
 export interface AuthorizationDiagnostics {
   appPermissions: { status: ScopeStatus; scopes: Array<{
-    scope: string; name: { zh: string; en: string }; status: ScopeStatus; url: string | null;
+    scope: string; followOnly?: boolean; name: { zh: string; en: string }; status: ScopeStatus; url: string | null;
   }> };
   redirect: { status: 'configured' | 'missing' | 'unknown'; url: string | null; settingsUrl: string | null };
   publication: { status: 'published' | 'unpublished' | 'draft' | 'in_review' | 'unknown' };
@@ -52,12 +54,8 @@ async function readConsoleSnapshot(appId: string, signal: AbortSignal): Promise<
   return { redirects: extractOpenPlatformRedirectUrls(safe), scopes: extractOpenPlatformScopeEntries(scopes), publication };
 }
 
-function matchesScope(required: string, granted: string): boolean {
-  return required === granted || (required === 'im:chat:read' && granted === 'im:chat');
-}
-
 function consoleUserScopeStatus(entries: OpenPlatformScopeEntry[] | undefined, scope: string): ScopeStatus {
-  const statuses = new Set(entries?.filter(entry => matchesScope(scope, entry.name) && entry.bucket !== 'tenant')
+  const statuses = new Set(entries?.filter(entry => larkScopeSatisfies(scope, entry.name) && entry.bucket !== 'tenant')
     .flatMap(entry => {
       const status = entry.userStatus ?? (entry.bucket === 'user' && entry.tenantStatus === undefined ? entry.status : undefined);
       return status === undefined ? [] : [status];
@@ -75,7 +73,7 @@ export async function oncallAuthorizationDiagnostics(bot: BotConfig, settings: O
   const brand = normalizeBrand(bot.brand);
   const hosts = larkHosts(brand, bot.openApiBaseUrl);
   const app = `${hosts.console}/app/${encodeURIComponent(bot.larkAppId)}`;
-  const requested = requiredScopes(settings);
+  const requested = authorizationScopes(settings, bot.ownerGroupFollow);
   const redirectUrl = source === 'local' ? resolveOAuthRedirectUri() : null;
   async function readTenantScopes() {
     if (source !== 'local') return;
@@ -94,14 +92,14 @@ export async function oncallAuthorizationDiagnostics(bot: BotConfig, settings: O
   const [rows, consoleSnapshot] = await Promise.all([readTenantScopes(), source === 'local' && brand === 'feishu'
     ? readConsole(bot.larkAppId, signal).catch(() => undefined) : undefined]);
   const scopes = requested.map(scope => {
-    const matching = rows?.filter(row => matchesScope(scope, row.scope_name));
+    const matching = rows?.filter(row => larkScopeSatisfies(scope, row.scope_name));
     let status = consoleUserScopeStatus(consoleSnapshot?.scopes, scope);
     if (matching?.some(row => row.scope_type === 'user' && (row.grant_status === 1 || row.grant_status === 2))) {
       status = 'granted';
     } else if (status === 'unknown' && matching && matching.every(row => row.scope_type !== undefined)) {
       status = 'missing';
     }
-    return { scope, name: names[scope] ?? { zh: scope, en: scope }, status,
+    return { scope, ...(!requiredScopes(settings).includes(scope) ? { followOnly: true } : {}), name: names[scope] ?? { zh: scope, en: scope }, status,
       url: source === 'local' ? `${app}/auth?q=${encodeURIComponent(scope)}&op_from=openapi&token_type=user` : null };
   });
   return {

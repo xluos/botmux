@@ -255,4 +255,49 @@ describe('/botconfig toggles of default-on switches', () => {
     expect(stored()).toBeUndefined();
     expect(registry.getBot('app_config').config.larkUserOwnerFallback).toBeUndefined();
   });
+
+  it('toggles defaultWorkingDirAutoWorktreeNotify (#4961) with the same default-on semantics', async () => {
+    const { registry, handler } = await fresh();
+    const click = () => handler.handleCardAction({
+      operator: { open_id: 'ou_owner' },
+      action: { value: { action: 'config_toggle', field: 'defaultWorkingDirAutoWorktreeNotify', loc: 'zh' } },
+    }, deps, 'app_config');
+    const stored = () => JSON.parse(readFileSync(configPath, 'utf-8'))[0].defaultWorkingDirAutoWorktreeNotify;
+
+    await click();
+    expect(stored()).toBe(false);
+    expect(registry.getBot('app_config').config.defaultWorkingDirAutoWorktreeNotify).toBe(false);
+    await click();
+    expect(stored()).toBeUndefined();
+    expect(registry.getBot('app_config').config.defaultWorkingDirAutoWorktreeNotify).toBeUndefined();
+  });
+
+  it('the first recap click on an isolated default-off bot opts in and persists true', async () => {
+    const config = JSON.parse(readFileSync(configPath, 'utf8'));
+    config[0].sandbox = 'oncall';
+    writeFileSync(configPath, JSON.stringify(config));
+    const { registry, handler } = await fresh();
+    const click = () => handler.handleCardAction({
+      operator: { open_id: 'ou_owner' },
+      action: { value: { action: 'config_toggle', field: 'replyCardRecap', loc: 'en' } },
+    }, deps, 'app_config');
+    const stored = () => JSON.parse(readFileSync(configPath, 'utf-8'))[0].replyCardRecap;
+
+    await click();
+    expect(stored()).toBe(true);
+    expect(registry.getBot('app_config').config.replyCardRecap).toBe(true);
+    await click();
+    expect(stored()).toBe(false);
+    expect(registry.getBot('app_config').config.replyCardRecap).toBe(false);
+  });
+
+  it('rejects the worktree-notify toggle for a non-admin operator', async () => {
+    const { handler } = await fresh();
+    const result = await handler.handleCardAction({
+      operator: { open_id: 'ou_stranger' },
+      action: { value: { action: 'config_toggle', field: 'defaultWorkingDirAutoWorktreeNotify', loc: 'zh' } },
+    }, deps, 'app_config');
+    expect(result?.toast?.type).toBe('error');
+    expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0]).not.toHaveProperty('defaultWorkingDirAutoWorktreeNotify');
+  });
 });

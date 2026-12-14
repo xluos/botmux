@@ -27,6 +27,7 @@ import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import MarkdownIt from 'markdown-it';
 import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
+import { protectCardMarkdownUrls } from './card-markdown-urls.js';
 import type Token from 'markdown-it/lib/token.mjs';
 import StateInline from 'markdown-it/lib/rules_inline/state_inline.mjs';
 import { t, type Locale } from '../../i18n/index.js';
@@ -90,6 +91,8 @@ const MAX_PROMOTED_CARD_HEADINGS = 6;
  * here: the only real limit is the 30KB card request body, which can only be
  * measured once the whole card exists (see `fitChartsToCardBudget`). */
 const MAX_CARD_CHARTS = 5;
+// https://open.feishu.cn/document/feishu-cards/card-json-v2-components/content-components/table
+const MAX_CARD_TABLES = 5;
 
 interface CardLayoutBudget {
   promotedHeadings: number;
@@ -469,6 +472,12 @@ export interface CardUsageSnapshot {
    *  on): advisor on with its display name, or the CLI's own words when it
    *  set but will not use it. Absent ⇒ no note line. */
   advisorNote?: { kind: 'on'; name: string } | { kind: 'text'; text: string };
+  /** This session's Advisor picker (bots.json `claudeAdvisorButton` on, a
+   *  Claude Code version that takes the per-launch flag). Values are
+   *  `default` | `on:<model>` | `off`. `pending`: the running process does not
+   *  carry the saved choice yet; `nextStart`: no live process, so the next
+   *  start applies it. Absent ⇒ no picker. */
+  advisorControl?: { choices: string[]; selected: string; pending: boolean; nextStart?: true };
   /** bots.json `cardFooterExtension` 命令给出的自定义段（已收成短单行纯文本），
    *  渲染时转义并接在用量段末尾。缺省 ⇒ 与未配置时逐字节相同。 */
   extensionSegments?: string[];
@@ -1572,6 +1581,10 @@ export function buildCardBodyElements(
   // label like `**说明：**正文` shows raw asterisks. Move the punctuation
   // across the delimiter; already-renderable markdown stays byte-identical.
   input = repairCardStrongPunctuation(input);
+  // Protect HTTP(S) URLs with Markdown-special characters (both explicit
+  // `[title](url)` destinations and bare URLs) so Feishu does not truncate
+  // them or render underscores inside URLs as italics.
+  input = protectCardMarkdownUrls(input);
   // Pre-pass: a line that is nothing but 2+ images renders as a side-by-side
   // image row (column_set) instead of stacked full-width images. Everything
   // else flows through the markdown element builder unchanged. Fence-aware so
@@ -1583,7 +1596,28 @@ export function buildCardBodyElements(
     else if (seg.type === 'img') elements.push(singleImageLayout(seg.key, imageMode, seg.alt));
     else elements.push(...buildMarkdownElements(seg.content, layoutBudget));
   }
+  limitCardTables(elements);
   return elements;
+}
+
+// Feishu rejects the entire card on the sixth table. Plain text also keeps
+// chart data literal when a chart falls back to a table during byte fitting.
+function limitCardTables(elements: any[]): void {
+  let count = 0;
+  for (const [index, element] of elements.entries()) {
+    if (element.tag !== 'table') continue;
+    count++;
+    if (count <= MAX_CARD_TABLES) continue;
+    const columns: { name: string; display_name: string }[] = element.columns;
+    const lines = [columns.map(column => column.display_name).join(' | ')];
+    for (const row of element.rows) {
+      lines.push(columns.map(column => row[column.name]).join(' | '));
+    }
+    const fallback = { tag: 'div', text: { tag: 'plain_text', content: lines.join('\n') } };
+    const group = chartGroups.get(element);
+    if (group) chartGroups.set(fallback, group);
+    elements[index] = fallback;
+  }
 }
 
 function buildMarkdownElements(
@@ -1596,11 +1630,22 @@ function buildMarkdownElements(
   const lines = input.split('\n');
   const elements: any[] = [];
   const buf: string[] = [];
+  // Indexes of buf entries that are code blocks.
+  const codeParts = new Set<number>();
 
   const flushBuf = () => {
-    const text = buf.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
+    // Collapse extra blank lines in prose only: a code block keeps the blank
+    // lines its author wrote (e.g. PEP 8's two between top-level functions).
+    const text = buf
+      .map((part, idx) => codeParts.has(idx)
+        ? part
+        : part.replace(/\n{3,}/g, '\n\n').replace(/^\n+|\n+$/g, ''))
+      .filter(part => part !== '')
+      .join('\n\n')
+      .trim();
     if (text) elements.push({ tag: 'markdown', content: text });
     buf.length = 0;
+    codeParts.clear();
   };
 
   let i = 0;
@@ -1666,6 +1711,7 @@ function buildMarkdownElements(
       const fence = t.markup || '```';
       const info = (t.info || '').trim();
       const content = t.content.replace(/\n+$/, '');
+      codeParts.add(buf.length);
       buf.push(`${fence}${info}\n${content}\n${fence}`);
       i++;
       continue;
@@ -1804,6 +1850,7 @@ export function fitChartsToCardBudget(
     group.stage = (group.stage + 1) as ChartGroup['stage'];
     const replacement = tagChartGroup(degradedVegaLiteElements(group.degraded, STAGE_ROWS[group.stage]), group);
     elements.splice(largest.start, largest.end - largest.start + 1, ...replacement);
+    limitCardTables(elements);
     bytes = measure();
     if (bytes <= limit) return { bytes, fits: true };
   }

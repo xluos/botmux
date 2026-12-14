@@ -41,6 +41,7 @@ import {
 import { modelPinText } from '../../core/model-pin.js';
 import { BACKGROUND_WAIT_TEMPLATE, RECOVERY_WAIT_TEMPLATE, STREAM_STATUS_TEMPLATE_MAP } from './stream-status-palette.js';
 import type { StreamingCardButtonId } from './streaming-card-buttons.js';
+import { claudeAdvisorModelDisplayName } from './streaming-card-buttons.js';
 import type { SubstituteCardControl } from './substitute-card-control.js';
 import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
@@ -54,6 +55,45 @@ import {
   type RemoteRunnerTurnTodos,
 } from '../../adapters/backend/remote-runner-protocol.js';
 import { remoteReopenHint, type RemoteReopenPlace } from '../../core/remote-runner-reopen.js';
+import { isLocalAddressUrl, redactLocalEndpointSpans, sanitizeLocalAddressText } from './local-address-policy.js';
+
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function sanitizeCardLocalProse(
+  text: string,
+  opts: { locale?: Locale; workingDir?: string; sessionId?: string },
+): string {
+  if (!text) return text;
+  const internalFileLabel = t('card.local_address.internal_file', undefined, opts.locale);
+  const unavailableLinkLabel = t('card.local_address.unavailable_link', undefined, opts.locale);
+  // Whole-span endpoint redaction MUST run before the shared policy: the latter
+  // partially rewrites bracket IPv6 authorities (e.g. mapped/expanded loopback)
+  // into a label plus a leftover `:port/path?viewToken=…`, which would break the
+  // endpoint span and leave the capability token behind.
+  let out = redactLocalEndpointSpans(text, internalFileLabel);
+  out = sanitizeLocalAddressText(out, {
+    ...(opts.workingDir ? { workspaceRoots: [opts.workingDir] } : {}),
+    internalFileLabel,
+    unavailableLinkLabel,
+  });
+  if (opts.workingDir && opts.workingDir !== '/' && out.includes(opts.workingDir)) {
+    const dirRe = new RegExp(
+      `(?<![\\w./@-])${escapeRegExpLiteral(opts.workingDir)}(?![\\w/\\\\-])`,
+      'g',
+    );
+    out = out.replace(dirRe, () => internalFileLabel);
+  }
+  if (opts.sessionId && opts.sessionId.length >= 6 && out.includes(opts.sessionId)) {
+    const sidRe = new RegExp(
+      `(?<![A-Za-z0-9_-])${escapeRegExpLiteral(opts.sessionId)}(?![A-Za-z0-9_-])`,
+      'g',
+    );
+    out = out.replace(sidRe, () => '(redacted)');
+  }
+  return out;
+}
 
 /** select_static 里代表「清回默认 / 未设置」的哨兵值（model / lang 下拉用）。 */
 export const CONFIG_UNSET = '__unset__';
@@ -189,6 +229,7 @@ export function contextCompactThreshold(): number {
 const CONFIG_CARD_BOOLEAN_GROUPS: ReadonlyArray<{ sec: string; keys: readonly string[] }> = [
   { sec: 'card.config.sec.card', keys: ['disableStreamingCard', 'silentTurnReactions', 'writableTerminalLinkInCard', 'privateCard', 'replyCardActions', 'replyCardNextStep', 'replyCardRecap'] },
   { sec: 'card.config.sec.autostart', keys: ['autoStartOnGroupJoin', 'autoStartOnNewTopic'] },
+  { sec: 'card.config.sec.worktree', keys: ['defaultWorkingDirAutoWorktreeNotify'] },
   { sec: 'card.config.sec.security', keys: ['disableCliBypass', 'restrictGrantCommands', 'p2pOpen', 'grantRequestToOwnerDm', 'trustSameOwnerBots', 'larkUserOwnerFallback'] },
 ];
 
@@ -665,6 +706,7 @@ export interface ClosedCardWorktreeCleanup {
 export interface ClosedCardDisplayOptions {
   hideWorkingDir?: boolean;
   hideResumeCommand?: boolean;
+  hideLocalAddresses?: boolean;
 }
 
 export function buildSessionClosedCard(
@@ -681,14 +723,23 @@ export function buildSessionClosedCard(
   remoteReopen?: RemoteReopenPlace & { retentionSeconds?: number },
   display: ClosedCardDisplayOptions = {},
 ): string {
-  const cliName = runtimeDisplayName?.trim() || getCliDisplayName(cliId ?? 'claude-code');
+  const hideLocalAddresses = display.hideLocalAddresses === true;
+  const hideWorkingDir = display.hideWorkingDir === true || hideLocalAddresses;
+  const hideResumeCommand = display.hideResumeCommand === true || hideLocalAddresses;
+  const rawCliName = runtimeDisplayName?.trim() || getCliDisplayName(cliId ?? 'claude-code');
+  const cliName = hideLocalAddresses
+    ? sanitizeCardLocalProse(rawCliName, { locale, workingDir, sessionId })
+    : rawCliName;
+  const displayTitle = hideLocalAddresses && title
+    ? sanitizeCardLocalProse(title, { locale, workingDir, sessionId })
+    : title;
   const actionBase = { root_id: rootId, session_id: sessionId, cli_id: cliId ?? 'claude-code' };
   const body = remoteReopen
-    ? `**${escapeMd(title || cliName)}**\n${remoteReopenHint(remoteReopen, remoteReopen.retentionSeconds, locale)}`
+    ? `**${escapeMd(displayTitle || cliName)}**\n${remoteReopenHint(remoteReopen, remoteReopen.retentionSeconds, locale)}`
     : (() => {
-        const dirLine = workingDir && !display.hideWorkingDir ? `\n${t('card.body.working_dir', undefined, locale)}\`${escapeMd(workingDir)}\`` : '';
+        const dirLine = workingDir && !hideWorkingDir ? `\n${t('card.body.working_dir', undefined, locale)}\`${escapeMd(workingDir)}\`` : '';
         const cmdBlock = cliResumeCommand
-          ? display.hideResumeCommand
+          ? hideResumeCommand
             ? t('card.body.click_resume_only', undefined, locale)
             : `${t('card.body.click_resume_or_run', undefined, locale)}\n\`\`\`\n${cliResumeCommand}\n\`\`\``
           : resumeStartsFresh
@@ -697,7 +748,7 @@ export function buildSessionClosedCard(
             // starts a FRESH session — say so instead of implying history is back.
             ? t('card.body.resume_starts_fresh', { cliName: escapeMd(cliName) }, locale)
             : `${t('card.body.click_resume_only', undefined, locale)}\n${t('card.body.cli_no_cli_resume', { cliName: escapeMd(cliName) }, locale)}`;
-        return `**${escapeMd(title || cliName)}**\n`
+        return `**${escapeMd(displayTitle || cliName)}**\n`
           + `${t('card.body.cli_terminated', { cliName: escapeMd(cliName) }, locale)}${cmdBlock}`
           + dirLine;
       })();
@@ -1074,6 +1125,7 @@ export interface ActivityCardLabel {
   activity: 'working' | 'tool' | 'model_queue';
   elapsedSeconds: number;
   progressAgeSeconds?: number;
+  workerAlive?: true;
   /** Cross-cutting Remote Runner TODO snapshot may ride the same rebuild label. */
   todos?: RemoteRunnerTurnTodos;
   /** Idle replacement label may co-occur on a combined label object. */
@@ -1321,10 +1373,11 @@ function pushStreamBody(
   }
   if (status === 'working' && activity && typeof activity === 'object' && 'activity' in activity) {
     const elapsed = t('card.status.activity_elapsed', { seconds: activity.elapsedSeconds }, locale);
+    const worker = activity.workerAlive ? ` · ${t('card.status.worker_alive', undefined, locale)}` : '';
     const progress = activity.progressAgeSeconds === undefined ? ''
       : ` · ${t('card.status.activity_progress_age', { seconds: activity.progressAgeSeconds }, locale)}`;
     elements.push({ tag: 'markdown', element_id: 'botmux_stream_activity', text_size: 'notation_small_v2',
-      content: `<font color='grey'>${elapsed}${progress}</font>` });
+      content: `<font color='grey'>${elapsed}${worker}${progress}</font>` });
   }
   const todos = remoteTurnTodos(activity);
   if (todos) {
@@ -1557,8 +1610,9 @@ export function buildStreamingCard(
   // 手机上主区行数减少（中文工作中常见 4 行 → 2 行），桌面宽卡排法不变。不用 bisected：
   // 等分半宽列放不下「打开 Web 终端」「Open Web Terminal」等标签，会被截断。
   if (foldedLayout && primaryActions.length > 0) elements.push({ tag: 'action', layout: 'flow', actions: primaryActions });
-  // The Advisor note sits right under the row holding the Advisor button. Plain
-  // text: in the non-bare case it carries the CLI's own words.
+  // The Advisor note (latest `/advisor` result, shown while no picker choice
+  // is saved) sits right under the button row. Plain text: in the non-bare
+  // case it carries the CLI's own words.
   const advisorNote = !adoptMode && !isRemoteCliId(cliId) && usage?.advisorNote
     ? { tag: 'note', elements: [{ tag: 'plain_text', content: usage.advisorNote.kind === 'on'
       ? t('card.advisor.on', { name: usage.advisorNote.name }, locale)
@@ -1659,6 +1713,7 @@ export function buildStreamingCard(
   }
   const effortControl = !adoptMode && usage?.reasoningControl;
   const hasEffortControl = !!effortControl && effortControl.choices.length > 0;
+  const advisorControl = !adoptMode && !isRemoteCliId(cliId) ? usage?.advisorControl : undefined;
   let foldedMorePanelElements: any[] | undefined;
   if (!foldedLayout) {
     // Restore the pre-#3101 order without rebuilding callbacks: capability,
@@ -1676,7 +1731,7 @@ export function buildStreamingCard(
     const actions = [...primaryActions, ...morePanelButtons].sort((a, b) => rank(a) - rank(b));
     if (actions.length > 0) elements.push({ tag: 'action', actions });
     if (advisorNote) elements.push(advisorNote);
-  } else if (morePanelButtons.length > 0 || hasEffortControl) {
+  } else if (morePanelButtons.length > 0 || hasEffortControl || !!advisorControl) {
     // Two weighted columns keep labels on one line even on a phone-sized card;
     // an odd last button simply occupies the first column of the final row.
     const panelRows: any[] = [];
@@ -1777,6 +1832,40 @@ export function buildStreamingCard(
     } else {
       elements.push({ tag: 'action', actions: [effortSelect] });
       elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: effortScope }] });
+    }
+  }
+  // Advisor picker (bots.json claudeAdvisorButton): this session only, applied
+  // by an in-place reload. Same shape and placement as the effort picker.
+  if (advisorControl) {
+    const advisorTitle = t('card.advisor.select', undefined, locale);
+    const advisorLabel = (choice: string) => choice === 'default' ? t('card.advisor.option_default', undefined, locale)
+      : choice === 'off' ? t('card.advisor.option_off', undefined, locale)
+        : t('card.advisor.option_on', { name: claudeAdvisorModelDisplayName(choice.slice('on:'.length)) }, locale);
+    const advisorSelect = {
+      tag: 'select_static',
+      placeholder: { tag: 'plain_text', content: advisorTitle },
+      initial_option: advisorControl.selected,
+      options: advisorControl.choices.map(choice => ({
+        text: { tag: 'plain_text', content: `${advisorTitle}: ${advisorLabel(choice)}` },
+        value: choice,
+      })),
+      value: { action: 'set_claude_advisor', ...actionBase, expected_advisor: advisorControl.selected },
+    };
+    const advisorScope = t(!advisorControl.pending ? 'card.advisor.scope'
+      : advisorControl.nextStart ? 'card.advisor.pending_next_start' : 'card.advisor.pending_reload', undefined, locale);
+    if (foldedMorePanelElements) {
+      foldedMorePanelElements.push({
+        ...advisorSelect,
+        width: 'fill',
+        margin: '6px 0px 0px 0px',
+      }, {
+        tag: 'markdown',
+        text_size: 'notation',
+        content: advisorScope,
+      });
+    } else {
+      elements.push({ tag: 'action', actions: [advisorSelect] });
+      elements.push({ tag: 'note', elements: [{ tag: 'plain_text', content: advisorScope }] });
     }
   }
 
@@ -2527,6 +2616,11 @@ export function buildGrantCard(o: GrantCardOpts, locale?: Locale): string {
                       default_value: quota === undefined ? '' : String(quota),
                       placeholder: { tag: 'plain_text', content: t('card.grant.quota_placeholder', undefined, locale) },
                     },
+                    {
+                      tag: 'markdown',
+                      text_size: 'notation',
+                      content: `<font color="grey">${t('card.grant.quota_hint', { max: MAX_GRANT_QUOTA }, locale)}</font>`,
+                    },
                   ],
                 },
               ],
@@ -2649,6 +2743,14 @@ export interface TurnFailedCardOpts {
   /** Human to @-mention in the body. Omitted → no mention (never @ a bot). */
   mentionOpenId?: string;
   terminalUrl?: string;
+  /** Buttons hidden via BotConfig.hiddenStreamingCardButtons (e.g. 'terminal'). */
+  hiddenButtons?: readonly StreamingCardButtonId[];
+  /** BotConfig.hideLocalAddresses: omit local terminal URLs and scrub local
+   *  host paths / local URLs / raw session ids from rendered prose. */
+  hideLocalAddresses?: boolean;
+  /** Session working directory for workspace-relative / literal redaction when
+   *  `hideLocalAddresses` is enabled. */
+  workingDir?: string;
   locale?: Locale;
 }
 
@@ -2668,6 +2770,8 @@ export interface TurnFailedCardOpts {
  *     `<at>`，放那儿等于不 @。 */
 export function buildTurnFailedCard(o: TurnFailedCardOpts): string {
   const { locale } = o;
+  const hideLocalAddresses = o.hideLocalAddresses === true;
+  const proseOpts = { locale, workingDir: o.workingDir, sessionId: o.sessionId };
   const actionBase = {
     root_id: o.rootId,
     session_id: o.sessionId,
@@ -2691,7 +2795,8 @@ export function buildTurnFailedCard(o: TurnFailedCardOpts): string {
     errorCode: `\`${(o.errorCode ?? o.status).replace(/[`<>]/g, '')}\``,
   }, locale));
   if (o.reason) {
-    lines.push(t('card.turn_failed.reason', { reason: escapeMd(o.reason) }, locale));
+    const safeReason = hideLocalAddresses ? sanitizeCardLocalProse(o.reason, proseOpts) : o.reason;
+    lines.push(t('card.turn_failed.reason', { reason: escapeMd(safeReason) }, locale));
   }
   if (o.failedAt) {
     lines.push(t('card.turn_failed.field_when', {
@@ -2699,7 +2804,8 @@ export function buildTurnFailedCard(o: TurnFailedCardOpts): string {
     }, locale));
   }
   if (o.task) {
-    const trimmed = o.task.length > 80 ? `${o.task.slice(0, 80)}…` : o.task;
+    const safeTask = hideLocalAddresses ? sanitizeCardLocalProse(o.task, proseOpts) : o.task;
+    const trimmed = safeTask.length > 80 ? `${safeTask.slice(0, 80)}…` : safeTask;
     lines.push(t('card.turn_failed.field_task', { task: escapeMd(trimmed) }, locale));
   }
   if (o.continuations !== undefined && o.continuations > 0) {
@@ -2774,13 +2880,15 @@ export function buildTurnFailedCard(o: TurnFailedCardOpts): string {
       },
     });
   }
-  if (o.terminalUrl) {
+  const hideTerminal = o.hiddenButtons?.includes('terminal') === true;
+  if (o.terminalUrl && !hideTerminal && !(hideLocalAddresses && isLocalAddressUrl(o.terminalUrl))) {
     actions.push(urlButton(t('card.btn.open_terminal', undefined, locale), 'default', terminalMultiUrl(o.terminalUrl)));
   }
   if (actions.length > 0) elements.push({ tag: 'action', actions });
 
+  const displayCliName = hideLocalAddresses ? sanitizeCardLocalProse(o.cliName, proseOpts) : o.cliName;
   return JSON.stringify(wideCard({
-    header: cardHeader(t(titleKey, { cliName: plainTitle(o.cliName) }, locale), 'red'),
+    header: cardHeader(t(titleKey, { cliName: plainTitle(displayCliName) }, locale), 'red'),
     elements,
   }));
 }
@@ -2829,6 +2937,14 @@ export interface RecoveryFailedCardOpts {
     | { kind: 'purge_images'; turnId: string }
     | { kind: 'none'; reason: 'no_input' | 'scheduled' | 'unsupported' };
   terminalUrl?: string;
+  /** Buttons hidden via BotConfig.hiddenStreamingCardButtons (e.g. 'terminal'). */
+  hiddenButtons?: readonly StreamingCardButtonId[];
+  /** BotConfig.hideLocalAddresses: omit local terminal URLs and scrub local
+   *  host paths / local URLs / raw session ids from rendered prose. */
+  hideLocalAddresses?: boolean;
+  /** Session working directory for workspace-relative / literal redaction when
+   *  `hideLocalAddresses` is enabled. */
+  workingDir?: string;
   locale?: Locale;
 }
 
@@ -2843,6 +2959,8 @@ export interface RecoveryFailedCardOpts {
  *  3. 发起人与管理员都能点（handler 校验），点过后卡片原地换成「已由谁重试」。 */
 export function buildRecoveryFailedCard(o: RecoveryFailedCardOpts): string {
   const { locale } = o;
+  const hideLocalAddresses = o.hideLocalAddresses === true;
+  const proseOpts = { locale, workingDir: o.workingDir, sessionId: o.sessionId };
   const lines: string[] = [];
   if (o.mentionOpenId) lines.push(`<at id=${o.mentionOpenId}></at>`);
   if (o.repeatedFailures !== undefined && o.repeatedFailures > 1) {
@@ -2855,7 +2973,8 @@ export function buildRecoveryFailedCard(o: RecoveryFailedCardOpts): string {
     }, locale));
   }
   if (o.task) {
-    lines.push(t('card.recovery_failed.field_task', { task: escapeMd(o.task) }, locale));
+    const safeTask = hideLocalAddresses ? sanitizeCardLocalProse(o.task, proseOpts) : o.task;
+    lines.push(t('card.recovery_failed.field_task', { task: escapeMd(safeTask) }, locale));
   }
   if (o.unprocessedQueuedCount !== undefined && o.unprocessedQueuedCount > 0) {
     lines.push(t('card.recovery_failed.field_queued_unprocessed', {
@@ -2955,14 +3074,16 @@ export function buildRecoveryFailedCard(o: RecoveryFailedCardOpts): string {
       },
     });
   }
-  if (o.terminalUrl) {
+  const hideTerminal = o.hiddenButtons?.includes('terminal') === true;
+  if (o.terminalUrl && !hideTerminal && !(hideLocalAddresses && isLocalAddressUrl(o.terminalUrl))) {
     actions.push(urlButton(t('card.btn.open_terminal', undefined, locale), 'default', terminalMultiUrl(o.terminalUrl)));
   }
   if (actions.length > 0) elements.push({ tag: 'action', actions });
 
+  const displayCliName = hideLocalAddresses ? sanitizeCardLocalProse(o.cliName, proseOpts) : o.cliName;
   return JSON.stringify(wideCard({
     header: cardHeader(t(o.continuationOff ? 'card.recovery_failed.title_off' : 'card.recovery_failed.title',
-      { cliName: plainTitle(o.cliName) }, locale), 'red'),
+      { cliName: plainTitle(displayCliName) }, locale), 'red'),
     elements,
   }));
 }

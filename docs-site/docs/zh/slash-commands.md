@@ -19,7 +19,7 @@
 | `/lane close` | 安全关闭本人的独立 principal lane：有运行中/排队任务或未提交文件时拒绝，回收前先推送未发布提交，且不会自动合并或删除分支 |
 | `/retry` | 重试最近一个失败或被中断的 turn（10s 冷却） |
 | `/rewind [n\|n confirm]` | 回退会话上下文：不带参数列出最近检查点；`n` 预览、`n confirm` 回退到第 n 轮之前。仅 Claude Code，执行前自动备份 transcript，下条消息冷启动续上下文 |
-| `/idlecompact [on\|off\|分钟]` | 本会话闲置自动压缩：开启后 CLI 闲置 N 分钟（默认 55，可设 1–59）自动发送 `/compact`，趁 1 小时提示缓存未过期压缩上下文；上下文低于 100k tokens 时跳过。后台任务（如 CI 守望脚本）在跑时照样压缩，任务继续运行、回报照常送达；Claude Code 会话的缓存按最后一次实际请求计时（后台任务唤醒、定时任务也算），错过时机后若有新请求重新读热缓存，会在那时补压。不带参数查看状态，等价于流式卡片「⏲️ 闲置自动压缩」按钮。仅 Claude Code 与 tmux 后端的 Codex |
+| `/idlecompact [on\|off\|分钟]` | 本会话闲置自动压缩：开启后 CLI 闲置 N 分钟（默认 55，可设 1–59）自动发送 `/compact`，趁 1 小时提示缓存未过期压缩上下文；上下文低于 100k tokens 时跳过。后台任务（如 CI 守望脚本）在跑时照样压缩，任务继续运行、回报照常送达；Claude Code 会话的缓存按最后一次实际请求计时（后台任务唤醒、定时任务也算），错过时机后若有新请求重新读热缓存，会在那时补压。不带参数查看状态，等价于流式卡片「⏲️ 闲置自动压缩」按钮。支持 Claude Code、tmux/hc 后端且未开 RPC 输入的 Codex，以及 Qoder CLI（remote-runner、adopted 等会话除外）。Bot 或全局可设成默认开启、调整通知，见 [`idleAutoCompact`](/global-settings#idle-auto-compact) |
 | `/queue <消息>` | Codex App 活会话：将文字消息作为独立一轮排队，等当前任务结束后执行；空闲时直接开始。支持多行纯文本，暂不支持富文本和附件；需命令操作权限（可通过 canTalkDaemonCommands 授权）。无会话、尚未就绪或其它 CLI 会明确拒绝。开启 trigger-user 按人凭证时会在接纳前刷新本轮身份；但后续消息可覆盖单槽凭证，等待轮的 bytedcli/lark-cli 仍可能被 turn-mismatch 拒绝，需要重试。 |
 | `/stop` | 中断当前 turn，保留会话；等价于流式卡片里的「停止」按钮 |
 | `/restart` | 重启 CLI 进程（保留 session 上下文） |
@@ -211,6 +211,10 @@ step_model_switching = true
 此功能支持受 Botmux 管理的本地 PTY / tmux 会话，要求原生菜单提供 `s session` 操作和 `thread_settings_applied` 设置确认记录（已在 Codex 0.162.1 验证）。RPC 输入、远程后端、wrapper、adopt、sandbox/read-isolation 不使用此路径。遇到未发送草稿、其它菜单、输入冲突或无法确认的界面时会拒绝操作；不会清空草稿或重启任务。用户仍可直接使用 `/model` 手动选择。
 
 Claude Code 等其它 CLI 的 `/effort` 仍按下面的透传规则处理。
+
+## Qoder CLI 会话内调整权限模式
+
+在已有的 Qoder CLI 会话中，发送 `/mode` 可查看当前权限模式；发送 `/mode <default|acceptEdits|auto|dontAsk|yolo>`（支持别名 `accept_edits`、`dont_ask`、`bypass_permissions`）可通过 ACP 零重启热切权限模式。当会话正忙或 ACP 尚未拉起时，切换会自动排队并在本轮结束后 / 下一轮开始前生效。若机器人或会话启用了 `disableCliBypass`，切换至 `yolo` 会被拦截。
 
 ## 🔀 透传给底层 CLI
 

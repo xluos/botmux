@@ -1,3 +1,4 @@
+import { internalTaskExecutionPrincipal, type InternalTaskAuthorityContext, type InternalTaskExecutor } from '../services/internal-task-authority.js';
 import { attestCurrentExecutionLoopbackPeer, currentTurnPeerAttestationStable,
   type CurrentTurnPeerAttestationInput, type ProcessIdentity } from './current-actor-attestation.js';
 import { resolveDaemonCurrentExecution } from './current-execution.js';
@@ -17,7 +18,7 @@ import type { BytedcliFrozenAuthority } from './bytedcli-executor.js';
 import { isBytedcliWriteLike, applyBytedcliOperationDeclarations, BytedcliOperationPolicyError, type BytedcliOperation } from './bytedcli-operation-policy.js';
 import type { BytedcliExecErrorCode } from '../cli/bytedcli-exec-protocol.js';
 import type { DaemonSession } from './types.js';
-import {effectiveScheduleChatIds} from '../services/schedule-store.js';
+import { scheduledTaskExecutionChatMatches } from './schedule-execution-target.js';
 import {isAutoCompletedSchedule} from '../services/schedule-until-done.js';
 import {isManualScheduledTurn} from './scheduled-turn-provenance.js';
 import type { RequestOwnedIdentityQueryOptions } from '../im/lark/identity-cache.js';
@@ -26,6 +27,8 @@ import { parseBytedcliOperationPolicy, resolveBytedcliOperationRule } from './by
 import type { BytedcliHostOperationPolicySnapshot } from './bytedcli-host-operation-policy.js';
 import { bytedcliSafeFingerprint } from './bytedcli-broker-credentials.js';
 import { validGitPushHost } from './git-push-operation.js';
+import { messageListenerExecutionForTurn, resolveMessageListenerExecution } from '../services/message-listener-identity.js';
+import type { MessageListenerConfig } from '../bot-registry.js';
 export interface BytedcliAuthorityDependencies {
   readonly daemonBootId: string; readonly dataDir: string;
   readonly findSession: CurrentTurnPeerAttestationInput['findSession'];
@@ -33,9 +36,14 @@ export interface BytedcliAuthorityDependencies {
   readonly policy: (ds: DaemonSession) => TriggerUserAuthConfig | undefined;
   readonly contains: (ds: DaemonSession) => boolean;
   readonly canTalk: (ds: DaemonSession, openId?: string, memberUnionId?: string) => boolean;
+  readonly canOperate?: (ds: DaemonSession, openId: string, memberUnionId?: string) => boolean;
+  readonly messageListener?: (ds: DaemonSession) => MessageListenerConfig | undefined;
+  readonly messageListenerGroupRevision?: (ds: DaemonSession) => string | undefined;
   readonly identity: (app: string, openId: string,options?:RequestOwnedIdentityQueryOptions) => Promise<{openId:string;type:'user';email?:string} | undefined>;
   readonly unionIdentity: (app: string, unionId: string,options?:RequestOwnedIdentityQueryOptions) => Promise<{openId:string;email?:string} | undefined>;
   readonly schedule: (app: string, taskId: string) => ScheduleAuthorityRecord | undefined;
+  readonly internalAuthority?: (executor: InternalTaskExecutor) => InternalTaskAuthorityContext | undefined;
+  readonly internalSourcePolicy?: (appId: string) => TriggerUserAuthConfig | undefined;
   readonly procRoot?: string;
   readonly authEpoch?: typeof readCliAuthEpoch; readonly bindingKey?: typeof activePlatformCredentialBindingKey;
   readonly operationPolicy?: () => BytedcliHostOperationPolicySnapshot;
@@ -70,6 +78,17 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
   if(context?.signal.aborted)return fail('cancelled');
   if(context?.freezeGeneration && !context.freezeGeneration(execution.workerGeneration))return fail('execution_stale');
   const ds = proof.ds, worker = ds.worker;
+  const internalExecutor = { appId: ds.larkAppId, sessionId, turnId: execution.turnId, workerGeneration: execution.workerGeneration };
+  const internal = deps.internalAuthority?.(internalExecutor);
+  if (internal?.status === 'blocked') return fail('execution_unverified');
+  const internalOrigin = internal && internalTaskExecutionPrincipal(internal, internalExecutor);
+  if (internal?.status === 'verified' && !internalOrigin) return fail('execution_unverified');
+  const internalCurrent = () => {
+    if (!internalOrigin || !internal || internal.status !== 'verified') return true;
+    const live = deps.internalAuthority?.(internalExecutor);
+    return live?.status === 'verified' && live.authorityId === internal.authorityId
+      && !!internalTaskExecutionPrincipal(live, internalExecutor);
+  };
   const identityTurn = execution.identityTurnId ?? execution.turnId;
   // This broker uses machine or stored actor grants. Neither is the credential
   // that a managed webhook supplied for its own execution.
@@ -95,13 +114,34 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
     }
   } catch(error) { return fail(error instanceof BytedcliOperationPolicyError ? error.code : 'operation_policy_invalid'); }
   const fingerprint = bytedcliSafeFingerprint([policyKey, globalSnapshot.revision]);
+  if (internalOrigin && (operation.effect === 'read' || isBytedcliWriteLike(operation.effect))) executionIdentity = 'actor';
   const needsActor = executionIdentity === 'actor' || operation.effect === 'auth';
   if (!deps.contains(ds)) return fail('broker_containment_unavailable');
+  const currentListenerExecution = messageListenerExecutionForTurn(ds.session, identityTurn);
+  const listenerExecution = currentListenerExecution ? structuredClone(currentListenerExecution) : undefined;
   const caller = callerFor(ds,identityTurn), callerKey = stable(caller);
-  const delegated = currentLarkToolDelegation(deps.dataDir,sessionId,identityTurn), delegationKey = stable(delegated);
+  // A verified internal task carries its own signed principal and is selected
+  // before the listener creator below; a stale listener marker must not block it.
+  if (needsActor && !internalOrigin && caller?.observedByListener && !listenerExecution) return fail('actor_required');
+  const listener = listenerExecution ? resolveMessageListenerExecution({ execution: listenerExecution,
+    turnId: identityTurn, larkAppId: ds.larkAppId, listener: deps.messageListener?.(ds),
+    groupRevision: deps.messageListenerGroupRevision?.(ds) }) : { kind: 'none' as const };
+  if (needsActor && listenerExecution && (listener.kind !== 'verified' || operation.effect === 'auth')) return fail('actor_required');
+  const listenerCreator = listener.kind === 'verified' ? listener.creator : undefined;
+  const listenerGate = () => {
+    if (!listenerExecution || !needsActor) return true;
+    const currentExecution = messageListenerExecutionForTurn(ds.session, identityTurn);
+    const current = resolveMessageListenerExecution({ execution: currentExecution,
+      turnId: identityTurn, larkAppId: ds.larkAppId, listener: deps.messageListener?.(ds),
+      groupRevision: deps.messageListenerGroupRevision?.(ds) });
+    return stable(currentExecution) === stable(listenerExecution) && current.kind === 'verified'
+      && stable(current.creator) === stable(listenerCreator)
+      && (deps.canOperate ?? deps.canTalk)(ds, current.creator.openId, current.creator.unionId);
+  };
+  const delegated = listenerExecution ? undefined : currentLarkToolDelegation(deps.dataDir,sessionId,identityTurn), delegationKey = stable(delegated);
   const taskId = parseScheduledTurnId(identityTurn);
   // Business delegation/scheduled run scopes do not grant personal auth control.
-  if (operation.effect === 'auth' && (delegated || taskId || isOwnerActorTurnId(identityTurn) || caller?.senderType !== 'user')) return fail('actor_required');
+  if (operation.effect === 'auth' && (internalOrigin || delegated || taskId || isOwnerActorTurnId(identityTurn) || caller?.senderType !== 'user')) return fail('actor_required');
   const record = taskId ? deps.schedule(ds.larkAppId,taskId) : undefined;
   const schedule = record ? structuredClone(record) : undefined;
   const scheduledCaller = schedule ? trustedCallerForScheduledTask(schedule.task,ds.larkAppId) : undefined;
@@ -113,31 +153,35 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
     catch { return false; }
     if(operation.effect==='read' && !needsActor){
       if(!current || current.task.id!==taskId || (current.task.larkAppId && current.task.larkAppId!==ds.larkAppId))return false;
-      try{if(!effectiveScheduleChatIds(current.task).includes(ds.chatId))return false;}catch{return false;}
+      if(!scheduledTaskExecutionChatMatches(current.task,ds.chatId,identityTurn,ds.session))return false;
       if(current.task.enabled===false && !((current.state==='completed'&&isAutoCompletedSchedule(current.task))
         ||(current.state==='paused'&&isManualScheduledTurn(current.task,identityTurn))))return false;
       return true;
     }
-    const admission = authorizeScheduledTurn({turnId:identityTurn, sessionLarkAppId:ds.larkAppId,sessionChatId:ds.chatId,
+    const admission = authorizeScheduledTurn({turnId:identityTurn, sessionLarkAppId:ds.larkAppId,sessionChatId:ds.chatId,executionSession:ds.session,
       loadTask:()=>current?.task,isOwnerAllowed:(_app,id)=>deps.canTalk(ds,id),
       isScheduledTurnLive:()=>currentTurnPeerAttestationStable(proof,input)});
     return !('error' in admission);
   };
-  const conversationGate = () => deps.canTalk(ds,delegated?.targetOpenId ?? scheduledCaller?.requestUserOpenId ?? caller?.requestUserOpenId,
+  const conversationGate = () => internalOrigin ? internalCurrent() : listenerExecution && needsActor ? listenerGate() : deps.canTalk(ds,delegated?.targetOpenId ?? scheduledCaller?.requestUserOpenId ?? caller?.requestUserOpenId,
     delegated?.unionId ?? scheduledCaller?.requestUserUnionId ?? caller?.requestUserUnionId);
   if (!scheduleGate() || !conversationGate()) return fail('permission_denied');
   if (delegated && (delegated.denialReason || !delegated.targetOpenId || !delegated.tools.includes('bytedcli'))) return fail('delegation_revoked');
-  const source = credentialSourceOf(policy,'bytecloud');
-  const credentialOpenId = delegated?.credentialOpenId ?? (taskId && schedule
+  const internalSourcePolicy = internalOrigin ? deps.internalSourcePolicy?.(internalOrigin.appId) : undefined;
+  const source = credentialSourceOf(internalOrigin ? internalSourcePolicy : policy,'bytecloud');
+  const credentialOpenId = internalOrigin?.userOpenId ?? listenerCreator?.openId ?? delegated?.credentialOpenId ?? (taskId && schedule
     ? schedule.credentialOpenId || trustedCallerForScheduledTask(schedule.task,ds.larkAppId)?.requestUserOpenId
     : caller?.requestUserOpenId);
   const epochReader = deps.authEpoch ?? readCliAuthEpoch;
   const bindingReader = deps.bindingKey ?? activePlatformCredentialBindingKey;
   const epoch = needsActor && credentialOpenId ? epochReader(credentialOpenId) : undefined;
-  const personKey = delegated?.unionId ?? scheduledCaller?.requestUserUnionId ?? caller?.requestUserUnionId ?? (credentialOpenId ? personOf(credentialOpenId)?.unionId : undefined);
+  const personKey = internalOrigin?.userUnionId ?? listenerCreator?.unionId ?? delegated?.unionId ?? scheduledCaller?.requestUserUnionId ?? caller?.requestUserUnionId ?? (credentialOpenId ? personOf(credentialOpenId)?.unionId : undefined);
   const personEpoch = needsActor && personKey ? epochReader(personKey) : undefined;
   const binding = bindingReader();
   const synchronousCheck = ():BytedcliExecErrorCode | undefined => {
+    if (!internalCurrent()) return 'delegation_revoked';
+    if (!listenerGate()) return 'delegation_revoked';
+    if (internalOrigin && stable(deps.internalSourcePolicy?.(internalOrigin.appId)) !== stable(internalSourcePolicy)) return 'policy_changed';
     if (!currentTurnPeerAttestationStable(proof,input) || ds.worker !== worker
       || (ds.managedTurnOrigin?.identityTurnId ?? ds.managedTurnOrigin?.turnId) !== identityTurn
       || stable(callerFor(ds,identityTurn)) !== callerKey) return 'execution_stale';
@@ -150,7 +194,7 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
     if (!deps.contains(ds)) return 'broker_containment_unavailable';
     if (!conversationGate()) return 'permission_denied';
     if (!scheduleGate()) return 'delegation_revoked';
-    const currentDelegation=currentLarkToolDelegation(deps.dataDir,sessionId,identityTurn);
+    const currentDelegation=listenerExecution ? undefined : currentLarkToolDelegation(deps.dataDir,sessionId,identityTurn);
     if (stable(currentDelegation) !== delegationKey || currentDelegation?.recheck !== delegated?.recheck
       || currentDelegation?.taskAuthorized !== delegated?.taskAuthorized) return 'delegation_revoked';
     if (needsActor && credentialOpenId && epochReader(credentialOpenId) !== epoch) return 'authorization_revoked';
@@ -166,16 +210,18 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
   if(context?.signal.aborted)return fail('cancelled');
   let actor:BytedcliFrozenAuthority['actor'];
   if (needsActor) {
-    if (isOwnerActorTurnId(identityTurn) || (!delegated && (scheduledCaller ?? caller)?.senderType !== 'user')
-      || (taskId && (!schedule?.runScopes.includes('bytedcli') || !trustedCallerForScheduledTask(schedule.task,ds.larkAppId)))) return fail('actor_required');
-    const unionId = delegated?.unionId ?? scheduledCaller?.requestUserUnionId ?? caller?.requestUserUnionId;
+    if (!internalOrigin && !listenerCreator && (isOwnerActorTurnId(identityTurn) || (!delegated && (scheduledCaller ?? caller)?.senderType !== 'user')
+      || (taskId && (!schedule?.runScopes.includes('bytedcli') || !trustedCallerForScheduledTask(schedule.task,ds.larkAppId))))) return fail('actor_required');
+    const unionId = internalOrigin?.userUnionId ?? listenerCreator?.unionId ?? delegated?.unionId ?? scheduledCaller?.requestUserUnionId ?? caller?.requestUserUnionId;
     if (!credentialOpenId) return fail('actor_required');
-    const identity = delegated && unionId
+    const identity = internalOrigin
+      ? await deps.identity(internalOrigin.appId, internalOrigin.userOpenId, context ? { signal: context.signal } : undefined)
+      : delegated && unionId
       ? await deps.unionIdentity(ds.larkAppId,unionId,context?{signal:context.signal}:undefined)
       : await deps.identity(ds.larkAppId,credentialOpenId,context?{signal:context.signal}:undefined);
     if(context?.signal.aborted)return fail('cancelled');
     const after = await recheck(); if (after) return fail(after);
-    if (!identity || identity.openId !== (delegated?.targetOpenId ?? credentialOpenId)) return fail('actor_identity_unverified');
+    if (!identity || identity.openId !== (internalOrigin?.userOpenId ?? delegated?.targetOpenId ?? credentialOpenId)) return fail('actor_identity_unverified');
     let verifiedEmail:string;
     try { verifiedEmail=normalizeActorEmail(identity.email); } catch { return fail('actor_identity_unverified'); }
     actor=Object.freeze({verifiedEmail,credentialOpenId,source,...(unionId?{unionId}:{})});
@@ -185,7 +231,7 @@ export async function resolveBytedcliAuthority(deps:BytedcliAuthorityDependencie
     // Authenticated sentinel: ordinary topics do not have dispatch attempts.
     dispatchAttempt:execution.dispatchAttempt ?? 0,policyFingerprint:fingerprint,
     ...(executionIdentity ? { executionIdentity } : {}),operationPolicy,...(actor?{actor}:{}),
-    ...(actor && !delegated && !taskId && caller?.senderType === 'user'
+    ...(actor && !listenerExecution && !internalOrigin && !delegated && !taskId && caller?.senderType === 'user'
       ? { personalAuthOpenId: actor.credentialOpenId } : {}),
     ...(operation.execution === 'host-git' ? { gitHost: policy!.gitHost!.toLowerCase() } : {}),recheck,current:synchronousCheck})};
 }

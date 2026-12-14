@@ -1,13 +1,12 @@
 import { assertMessageTopicAvailable, createTopicMessageLookupCache, TopicSendError, type TopicMessageLookup } from '../../cli/topic-send-guard.js';
-import { closeSync, constants as fsConstants, openSync, readFileSync, writeFileSync, createWriteStream, createReadStream, mkdirSync, mkdtempSync, rmSync, statSync, existsSync, lstatSync, renameSync, unlinkSync, realpathSync } from 'node:fs';
+import { readFileSync, writeFileSync, createWriteStream, createReadStream, mkdirSync, mkdtempSync, rmSync, statSync, existsSync, lstatSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, extname, basename, join, sep } from 'node:path';
+import { dirname, extname, basename, join } from 'node:path';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 import type { Client } from '@larksuiteoapi/node-sdk';
-import { larkSdk } from './lark-sdk.js';
-import { getBotClient, getBotUploadClient, getAllBots, getBot, formatLarkError, LarkTransportDisabledError } from '../../bot-registry.js';
+import { createDetachedLarkClient, getBotClient, getBotUploadClient, getAllBots, getBot, formatLarkError, LarkTransportDisabledError, type BotConfig } from '../../bot-registry.js';
 import { loadBotConfigs, LARK_REQUEST_TIMEOUT_MS } from '../../bot-registry.js';
 import { config } from '../../config.js';
 import { emitHookEvent, type ManagedHookOrigin } from '../../services/hook-runner.js';
@@ -22,7 +21,6 @@ import { botsInfoObjectEntries, isBotsInfoRouteEntry } from '../../services/bots
 import type { GroupContextDeliveryBinding } from '../../services/group-context-delivery-store.js';
 import { resolveTeamRoleFile } from '../../core/role-resolver.js';
 import { type Brand, larkHosts, normalizeBrand, sdkDomain } from './lark-runtime-hosts.js';
-import { larkCredentialParams, type LarkClientAssertionConfig } from './client-assertion.js';
 import { canonicalMobileKey, isMobileEntry, normalizeMobileEntry } from '../../setup/bot-config-editor.js';
 import { stampBotmuxCallbackMarkers } from './callback-button-marker.js';
 import { prepareLocalAddressContent, sanitizeLocalAddressNode } from './local-address-policy.js';
@@ -40,6 +38,7 @@ import {
   LARK_CODE_EPHEMERAL_DELETED,
   LARK_CODE_EPHEMERAL_NOT_GROUP,
   LARK_CODE_MESSAGE_DELETED,
+  LARK_CODE_MESSAGE_INVISIBLE,
   LARK_CODE_MESSAGE_RECALL_EXPIRED,
   LARK_CODE_MESSAGE_UPDATE_EXPIRED,
   LARK_CODE_MESSAGE_WITHDRAWN,
@@ -49,6 +48,7 @@ import {
   classifyContactErrorCode,
   type DefinitiveContactErrorCode,
 } from './lark-errors.js';
+import { getVisibleThreadMessage, rememberVisibleThreadMessage } from './visible-thread-fallback.js';
 import type { ChatContext } from '../../types.js';
 import { downloadResourceWithRange, getResourceErrorCode, isResourceSizeLimitError, LARK_RESOURCE_SIZE_LIMIT_CODE, ResourceTooLargeError, type ResourceStream } from './resource-range-download.js';
 import { fdWriteAll } from './async-fd.js';
@@ -68,33 +68,33 @@ import {
 // by every onboarding / allowedUsers write path) can use the same no-body GET
 // without importing this whole client graph. Re-exported for existing callers.
 import { larkGet, larkRequestDeadline, LarkCallTimeoutError, withLarkCallTimeout, type LarkRequestOptions } from './lark-get.js';
+import { parseThreadMessagePosition, threadPositionCache } from './thread-position-cache.js';
+import { assertExistingAncestorWithinRoot, assertWithinRoot, writeViaRename, type DownloadDirGuard } from '../../core/attachment-write.js';
+export { assertDownloadDirUnchanged, type DownloadDirGuard } from '../../core/attachment-write.js';
 export { larkGet, type LarkRequestOptions };
 
+/** One descending page contains the exact latest native topic position. */
+export async function getLatestThreadPosition(larkAppId: string, threadId: string, options?: LarkRequestOptions): Promise<number | undefined> {
+  if (!/^omt_[\w-]+$/.test(threadId)) return undefined;
+  const res = await larkGet(getBotClient(larkAppId), '/open-apis/im/v1/messages', {
+    container_id_type: 'thread', container_id: threadId, sort_type: 'ByCreateTimeDesc', page_size: 1,
+  }, options);
+  if (res?.code !== 0) throw larkApiError('get latest thread position', res);
+  threadPositionCache.observeMessage(larkAppId, threadId, res.data?.items?.[0]?.message_id);
+  return parseThreadMessagePosition(res.data?.items?.[0]?.thread_message_position);
+}
+
 // Cached lightweight Lark clients for all configured bots (for isInChat checks).
-//
-// These clients exist solely for the is_in_chat probe below, where failures are
-// EXPECTED for configured bots that can't be checked against this chat
-// (other-tenant bot → 232010, app missing im:chat scopes → 99991672). The SDK's
-// generic request() dumps the full AxiosError through its logger before
-// rethrowing, so with the default console logger every probe miss splashed a
-// ~100-line stack/config blob into `botmux bots list` stdout / daemon logs.
-// Silencing via loggerLevel is impossible — the SDK's LoggerProxy does
-// `params.loggerLevel || LoggerLevel.info` and `LoggerLevel.fatal` is 0/falsy —
-// so route the SDK's own logging to a condensed debug line instead. The probe's
-// catch below stays the primary reporter (also one debug line per miss).
-const fmtProbe = (msg: any[]) => msg.map((m) => formatLarkError(m) ?? (typeof m === 'string' ? m : String(m))).join(' ');
-const probeLarkLogger = {
-  fatal: (...msg: any[]) => logger.debug(`[lark:isInChat] ${fmtProbe(msg)}`),
-  error: (...msg: any[]) => logger.debug(`[lark:isInChat] ${fmtProbe(msg)}`),
-  warn:  (...msg: any[]) => logger.debug(`[lark:isInChat] ${fmtProbe(msg)}`),
-  info:  (..._msg: any[]) => { /* 'client ready' × every configured bot — noise */ },
-  debug: (..._msg: any[]) => { /* dropped */ },
-  trace: (..._msg: any[]) => { /* dropped */ },
-};
+// Detached clients retain the redacting debug logger: probe misses are expected
+// for other-tenant bots and must not splash Axios config into daemon logs.
 let allBotClients: Array<{ appId: string; cliId: string; client: InstanceType<typeof Client> }> | null = null;
 let allBotClientsFingerprint: string | null = null;
 
-function loadAllBotClientConfigs(): Array<{ larkAppId: string; larkAppSecret: string; cliId: string; brand?: string; openApiBaseUrl?: string; clientAssertion?: LarkClientAssertionConfig }> {
+type AllBotProbeConfig = Pick<BotConfig,
+  'larkAppId' | 'larkAppSecret' | 'cliId' | 'brand' | 'openApiBaseUrl' | 'clientAssertion' | 'larkTransport'
+>;
+
+function loadAllBotClientConfigs(): AllBotProbeConfig[] {
   // Exclude apiOnly (core-only) bots from every Lark-client consumer: they have
   // a synthetic appId + (possibly empty) secret and never connect to Feishu, so
   // instantiating a Client for them is useless AND actively harmful — a NORMAL
@@ -123,16 +123,17 @@ function getAllBotClients(opts: { refresh?: boolean } = {}) {
     const fingerprint = JSON.stringify(cfgs.map(cfg => [
       cfg.larkAppId,
       cfg.cliId,
-      cfg.clientAssertion ? JSON.stringify(cfg.clientAssertion) : cfg.larkAppSecret,
+      cfg.larkTransport?.mode === 'hosted'
+        ? JSON.stringify(cfg.larkTransport)
+        : cfg.clientAssertion ? JSON.stringify(cfg.clientAssertion) : cfg.larkAppSecret,
       normalizeBrand(cfg.brand as any),
       sdkDomain(normalizeBrand(cfg.brand as any), cfg.openApiBaseUrl),
     ]));
     if (!allBotClients || allBotClientsFingerprint !== fingerprint) {
-      const { Client } = larkSdk();
       allBotClients = cfgs.map((cfg) => ({
         appId: cfg.larkAppId,
         cliId: cfg.cliId,
-        client: new Client({ appId: cfg.larkAppId, ...larkCredentialParams(cfg), domain: sdkDomain(normalizeBrand(cfg.brand as any), cfg.openApiBaseUrl), logger: probeLarkLogger }),
+        client: createDetachedLarkClient(cfg),
       }));
       allBotClientsFingerprint = fingerprint;
     }
@@ -148,7 +149,7 @@ export function __testOnly_resetAllBotClients(): void {
 
 /**
  * Find the first locally-configured (non-apiOnly) bot that is a member of
- * `chatId`, using the QUIET probe clients (probeLarkLogger) — so misses for
+ * `chatId`, using quiet detached probe clients — so misses for
  * bots not in the chat don't splash AxiosError blobs to stdout/logs the way a
  * plain getBotClient()+isInChat loop does.
  *
@@ -446,6 +447,8 @@ export async function sendMessage(
 
     const messageId = res.data?.message_id;
     if (!messageId) throw new Error('No message_id in response');
+    threadPositionCache.markDirty(larkAppId, res.data?.thread_id);
+    threadPositionCache.observeMessage(larkAppId, res.data?.thread_id, messageId);
     if (msgType === 'interactive') recordCardSnapshot(messageId, body, { larkAppId, chatId });
     logger.info(`Sent message ${messageId} to chat ${chatId}`);
     await recordPublishedGroupContext(larkAppId, res.data, body, msgType, chatId, options?.groupContextAuthorOrigin, { conversationScope: 'main' });
@@ -504,44 +507,116 @@ export async function replyMessage(
       ? JSON.stringify({ text: content })
       : msgType === 'interactive' ? stampBotmuxCallbackMarkers(content) : content;
 
+    const sendReply = (targetMessageId: string) => c.im.v1.message.reply({
+      path: { message_id: targetMessageId },
+      data: {
+        msg_type: msgType as any,
+        content: body,
+        ...(replyInThread ? { reply_in_thread: true } : {}),
+        uuid: wireUuid,
+      },
+    });
+
+    let effectiveTargetId = messageId;
     let res: any;
-    try {
-      res = await c.im.v1.message.reply({
-        path: { message_id: messageId },
-        data: {
-          msg_type: msgType as any,
-          content: body,
-          ...(replyInThread ? { reply_in_thread: true } : {}),
-          uuid: wireUuid,
-        },
-      });
-    } catch (err: any) {
-      onReplyRejected(err);
-      if (getLarkErrorCode(err) === LARK_CODE_MESSAGE_WITHDRAWN) {
-        throw withdrawnWriteError(larkAppId, messageId);
+    const tryFallbackForInvisibleRoot = async (): Promise<any | undefined> => {
+      if (!replyInThread) return undefined;
+      const fallbackId = getVisibleThreadMessage(larkAppId, messageId);
+      if (!fallbackId || fallbackId === messageId) return undefined;
+      logger.warn(
+        `[lark] Reply target ${messageId} is invisible to bot (${LARK_CODE_MESSAGE_INVISIBLE}); `
+        + `retrying in-thread reply via visible thread message ${fallbackId}`,
+      );
+      // Unconditional same-thread proof for the remembered anchor. The map is
+      // rebuilt from event/session data and a stale or cross-chat entry must
+      // never redirect a reply into another thread/group: legacy policy has no
+      // pre-send guard, so verify the fallback's own root here for every
+      // policy and fail closed on any mismatch or unreadable state.
+      const fallbackDetail = await topicLookup.lookup(larkAppId, fallbackId);
+      const fallbackItem = (fallbackDetail?.items ?? []).find(
+        (item: { message_id?: string }) => item.message_id === fallbackId,
+      ) as { deleted?: boolean; root_id?: string } | undefined;
+      // Live Feishu message reads carry an explicit `deleted: false`; a missing
+      // or non-boolean marker is an unconfirmed state and must fail closed,
+      // matching readAvailableMessage's `deleted === false` contract.
+      if (!fallbackItem || fallbackItem.deleted !== false || fallbackItem.root_id !== messageId) {
+        throw new TopicSendError(
+          'TOPIC_SEND_CHECK_FAILED',
+          `回退消息 ${fallbackId} 不属于原话题 ${messageId} 或状态无法确认，停止发送；不要改发其他位置。`,
+        );
       }
-      throw err;
+      await assertMessageWriteAllowed(larkAppId, fallbackId, topicLookup.lookup);
+      // The fallback is a second real provider attempt: the beforeWrite source
+      // authority fence must be revalidated immediately before it (its
+      // contract covers every provider attempt, not just the first reply).
+      await options?.beforeWrite?.(topicLookup.lookup);
+      effectiveTargetId = fallbackId;
+      let retryRes: any;
+      try {
+        retryRes = await sendReply(fallbackId);
+      } catch (retryErr: any) {
+        onReplyRejected(retryErr);
+        if (getLarkErrorCode(retryErr) === LARK_CODE_MESSAGE_WITHDRAWN) {
+          throw withdrawnWriteError(larkAppId, fallbackId);
+        }
+        throw retryErr;
+      }
+      if (retryRes.code !== 0) {
+        const retryError = larkApiError('reply message', retryRes);
+        onReplyRejected(retryError);
+        if (retryRes.code === LARK_CODE_MESSAGE_WITHDRAWN) throw withdrawnWriteError(larkAppId, fallbackId);
+        throw retryError;
+      }
+      return retryRes;
+    };
+
+    try {
+      res = await sendReply(messageId);
+    } catch (err: any) {
+      if (getLarkErrorCode(err) === LARK_CODE_MESSAGE_INVISIBLE) {
+        const retried = await tryFallbackForInvisibleRoot();
+        if (retried) res = retried;
+      }
+      if (!res) {
+        onReplyRejected(err);
+        if (getLarkErrorCode(err) === LARK_CODE_MESSAGE_WITHDRAWN) {
+          throw withdrawnWriteError(larkAppId, messageId);
+        }
+        throw err;
+      }
     }
 
     if (res.code !== 0) {
-      const error = larkApiError('reply message', res);
-      onReplyRejected(error);
-      if (res.code === LARK_CODE_MESSAGE_WITHDRAWN) throw withdrawnWriteError(larkAppId, messageId);
-      throw error;
+      if (res.code === LARK_CODE_MESSAGE_INVISIBLE) {
+        const retried = await tryFallbackForInvisibleRoot();
+        if (retried) res = retried;
+      }
+      if (res.code !== 0) {
+        const error = larkApiError('reply message', res);
+        onReplyRejected(error);
+        if (res.code === LARK_CODE_MESSAGE_WITHDRAWN) throw withdrawnWriteError(larkAppId, messageId);
+        throw error;
+      }
     }
 
     const replyId = res.data?.message_id;
     if (!replyId) throw new Error('No message_id in reply response');
+    threadPositionCache.markDirty(larkAppId, res.data?.thread_id);
+    threadPositionCache.observeMessage(larkAppId, res.data?.thread_id, replyId);
+    if (replyInThread) {
+      const threadRoot = typeof res.data?.root_id === 'string' && res.data.root_id ? res.data.root_id : messageId;
+      rememberVisibleThreadMessage(larkAppId, threadRoot, replyId);
+    }
     if (msgType === 'interactive') {
       recordCardSnapshot(replyId, body, {
         larkAppId,
         ...(typeof hookContext?.chatId === 'string' ? { chatId: hookContext.chatId } : {}),
       });
     }
-    logger.info(`Replied ${replyId} to message ${messageId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
-    await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: messageId }, body, msgType,
+    logger.info(`Replied ${replyId} to message ${effectiveTargetId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
+    await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: effectiveTargetId }, body, msgType,
       typeof hookContext?.chatId === 'string' ? hookContext.chatId : undefined, options?.groupContextAuthorOrigin,
-      replyInThread ? { conversationScope: 'thread' } : {}, messageId);
+      replyInThread ? { conversationScope: 'thread' } : {}, effectiveTargetId);
     await emitOutboundHookIfAllowed(options, 'outbound.reply', {
         ...hookContext,
         larkAppId,
@@ -1025,6 +1100,8 @@ export async function sendUserMessageReceipt(
 
       const messageId = res.data?.message_id;
       if (!messageId) throw new Error('No message_id in response');
+      threadPositionCache.markDirty(larkAppId, res.data?.thread_id);
+      threadPositionCache.observeMessage(larkAppId, res.data?.thread_id, messageId);
       logger.info(`Sent DM ${messageId} to user ${openId}`);
       return { messageId, chatId: res.data?.chat_id };
     },
@@ -1346,38 +1423,140 @@ export async function getChatNameAndMode(
  *                perspective (chat-scope by default) */
 export type ChatMode = 'group' | 'topic' | 'p2p';
 
+type ChatModeResolveResult =
+  | { mode: ChatMode }
+  | { mode: 'unknown'; failure: 'api' | 'unrecognized' | 'transport' | 'unexpected' };
+
+// System/network error codes that mean the request never reached a definitive
+// answer. Used both for the structured `.code` (and wrapped `cause.code`) and
+// for codes embedded in a plain Error message (some layers drop `.code` and keep
+// only e.g. `read ECONNRESET` in the message text).
+const CHAT_MODE_TRANSPORT_CODES = new Set([
+  'ECONNABORTED',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EAI_AGAIN',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'EPIPE',
+  'ENOTFOUND',
+  'ERR_NETWORK',
+]);
+const CHAT_MODE_TRANSPORT_CODE_IN_MESSAGE_RE = new RegExp(
+  `\\b(?:${[...CHAT_MODE_TRANSPORT_CODES].join('|')}|UND_ERR_[A-Z0-9_]+)\\b`,
+  'i',
+);
+const CHAT_MODE_UNDICI_CODE_RE = /^UND_ERR_[A-Z0-9_]+$/;
+
+/** One structured code layer (top-level `.code` or a wrapped `cause.code`). */
+function isTransientTransportCode(code: unknown): code is string {
+  if (typeof code !== 'string') return false;
+  const upper = code.toUpperCase();
+  return CHAT_MODE_TRANSPORT_CODES.has(upper) || CHAT_MODE_UNDICI_CODE_RE.test(upper);
+}
+
+/** One error layer in a wrapping chain (top-level error or a `cause`). */
+type ChatModeErrorLayer = {
+  name?: unknown;
+  code?: unknown;
+  status?: unknown;
+  message?: unknown;
+  response?: { status?: unknown } | null;
+  cause?: unknown;
+};
+
+/** Walk an error's `cause` chain (bounded against cycles). The SDK/axios can
+ *  wrap the transport failure, so every signal is checked on every layer: a
+ *  non-transient outer layer (e.g. outer HTTP 400) must not mask a transient
+ *  inner layer (5xx / timeout name / reset code / disconnect text). */
+function chatModeErrorLayers(error: unknown): ChatModeErrorLayer[] {
+  const layers: ChatModeErrorLayer[] = [];
+  let current: unknown = error;
+  for (let depth = 0; current && depth < 6; depth++) {
+    const layer = current as ChatModeErrorLayer;
+    layers.push(layer);
+    current = layer.cause;
+  }
+  return layers;
+}
+
+function isTransientChatModeTransportError(error: unknown): boolean {
+  const layers = chatModeErrorLayers(error);
+  if (layers.some(layer => layer?.name === 'LarkCallTimeoutError' || layer?.name === 'TimeoutError')) {
+    return true;
+  }
+  // HTTP 5xx (e.g. 502/503/504 gateway errors) on ANY layer are transient
+  // infrastructure failures, distinct from an HTTP 200 response carrying a
+  // non-zero Lark business code (classified as failure='api'). Checking every
+  // status rather than the first numeric one keeps an outer 4xx from masking an
+  // inner 5xx.
+  if (layers.some(layer => {
+    const statuses = [layer?.response?.status, layer?.status];
+    return statuses.some(status => typeof status === 'number' && status >= 500 && status < 600);
+  })) {
+    return true;
+  }
+  // Check EVERY code layer: a non-transport outer code (e.g. axios
+  // ERR_BAD_REQUEST) must not mask a transient inner cause code
+  // (ECONNRESET / UND_ERR_SOCKET). Structured codes and message tokens share
+  // the same transient-code definition.
+  if (layers.some(layer => isTransientTransportCode(layer?.code))) return true;
+  for (const layer of layers) {
+    const message = String(layer?.message ?? '');
+    if (CHAT_MODE_TRANSPORT_CODE_IN_MESSAGE_RE.test(message)) return true;
+    if (/timeout|timed out|network error|connection (?:timed out|reset|refused|closed)|socket hang up|socket disconnected|fetch failed/.test(message.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** `strict` records provenance: true only when the mode came from a successful
- *  chat.get classification (getChatModeStrict / getChatContext). getChatMode's
- *  lenient `unknown → group` fallback stores strict:false so callers that need
- *  proof (e.g. the substitute-card topicGroups gate) never treat a failed
- *  lookup as a confirmed flat group. */
+ *  chat.get classification (getChatModeStrict / getChatContext). Lenient
+ *  getChatMode fallbacks are not cached, so callers that need proof (e.g. the
+ *  substitute-card topicGroups gate) never treat a failed lookup as a confirmed
+ *  flat group. */
 const chatModeCache = new BoundedMap<string, { mode: ChatMode; cachedAt: number; strict: boolean }>(1000);
 const CHAT_MODE_TTL_MS = 5 * 60 * 1000; // 5 min — chat_mode can change when a group is converted to topic mode
 
-/** Resolve the conversational topology of a chat (话题群 vs 普通群 vs p2p).
- *
- *  Cached per (appId, chatId) for 5 minutes. Errors fall back to 'group' so a
- *  flaky Lark API doesn't break message routing — chat-scope is the safer
- *  default than incorrectly forcing a thread, since users can always reply
- *  in-thread to escape it.
- *
- *  Calling this with a chat that's already known to be p2p (from
- *  message.chat_type === 'p2p') is fine but wasteful — prefer skipping the
- *  call in that case. */
 /**
- * Resolve a chat's mode by hitting the API directly. Returns `'unknown'` when
- * the chat type can't be confirmed (non-zero code or thrown) — it does NOT guess
- * `'group'`. Use this for privacy-critical gates that must fail closed (private
- * `/card`). Always queries the API (no cache read), but populates the shared
- * cache on success so a following {@link getChatMode} hits it.
+ * In-flight strict lookups keyed by (appId, chatId). Concurrent callers and
+ * overlapping events share one request. The entry is dropped on settlement;
+ * serial stages of one durable event instead retain a ChatModeEventAttempt until
+ * that event's consumer ends, so a settled failure never becomes a global
+ * negative cache.
  */
-export async function getChatModeStrict(larkAppId: string, chatId: string): Promise<ChatMode | 'unknown'> {
+const chatModeInFlight = new Map<string, Promise<ChatModeResolveResult>>();
+
+/**
+ * Hit chat.get directly and classify the outcome. Concurrent callers for the
+ * same (appId, chatId) share one in-flight lookup. Returns `'unknown'` with a
+ * failure category (`api` / `unrecognized` / `transport` / `unexpected`) when
+ * the chat type can't be confirmed — it does NOT guess `'group'`. Always
+ * queries the API (no cache read), but populates the shared cache on success so
+ * a following {@link getChatMode} hits it. The category lets the lenient
+ * {@link getChatMode} distinguish a reusable transport failure from a definitive
+ * API/parse rejection.
+ */
+function resolveChatModeStrict(larkAppId: string, chatId: string): Promise<ChatModeResolveResult> {
+  const key = `${larkAppId}::${chatId}`;
+  const existing = chatModeInFlight.get(key);
+  if (existing) return existing;
+  const pending = resolveChatModeStrictOnce(larkAppId, chatId).finally(() => {
+    if (chatModeInFlight.get(key) === pending) chatModeInFlight.delete(key);
+  });
+  chatModeInFlight.set(key, pending);
+  return pending;
+}
+
+async function resolveChatModeStrictOnce(larkAppId: string, chatId: string): Promise<ChatModeResolveResult> {
   try {
     const c = getBotClient(larkAppId);
     const res = await larkGet(c, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
     if (res.code !== 0) {
       logger.warn(`getChatModeStrict(${chatId}) failed: ${res.msg} (code: ${res.code})`);
-      return 'unknown';
+      return { mode: 'unknown', failure: 'api' };
     }
     // 'p2p' (single chat) lives in chat_mode, NOT chat_type. chat_type is the
     // group's visibility (public/private) and is undefined for p2p — checking it
@@ -1402,19 +1581,41 @@ export async function getChatModeStrict(larkAppId: string, chatId: string): Prom
       // privacy-critical callers. (getChatMode still maps 'unknown'→'group' for
       // lenient routing, so non-strict consumers are unaffected.)
       logger.warn(`getChatModeStrict(${chatId}) unrecognized chat_mode='${rawMode}' — returning 'unknown'`);
-      return 'unknown';
+      return { mode: 'unknown', failure: 'unrecognized' };
     }
     chatModeCache.set(`${larkAppId}::${chatId}`, { mode, cachedAt: Date.now(), strict: true });
-    return mode;
+    return { mode };
   } catch (err: any) {
     logger.warn(`getChatModeStrict(${chatId}) errored: ${err?.message ?? err}`);
-    return 'unknown';
+    return {
+      mode: 'unknown',
+      failure: isTransientChatModeTransportError(err) ? 'transport' : 'unexpected',
+    };
   }
+}
+
+/**
+ * Public strict entry point: the classified mode from a direct chat.get, or
+ * `'unknown'` when it can't be confirmed. Use for privacy-critical gates that
+ * must fail closed (private `/card`). Never guesses `'group'`; always hits the
+ * API and refreshes the shared cache on success.
+ */
+export async function getChatModeStrict(larkAppId: string, chatId: string): Promise<ChatMode | 'unknown'> {
+  return (await resolveChatModeStrict(larkAppId, chatId)).mode;
 }
 
 export function getCachedChatMode(larkAppId: string, chatId: string): ChatMode | undefined {
   const cached = chatModeCache.get(`${larkAppId}::${chatId}`);
   if (cached && Date.now() - cached.cachedAt < CHAT_MODE_TTL_MS) return cached.mode;
+  return undefined;
+}
+
+/** Like {@link getCachedChatMode}, but only returns modes proven by a successful
+ *  strict chat.get. A lenient `unknown → group` fallback is never evidence that
+ *  the chat is flat, so feature gates that must fail closed use this. */
+export function getCachedChatModeStrict(larkAppId: string, chatId: string): ChatMode | undefined {
+  const cached = chatModeCache.get(`${larkAppId}::${chatId}`);
+  if (cached && cached.strict && Date.now() - cached.cachedAt < CHAT_MODE_TTL_MS) return cached.mode;
   return undefined;
 }
 
@@ -1428,34 +1629,118 @@ export function getLastKnownChatMode(
   return { mode: cached.mode, fresh: Date.now() - cached.cachedAt < CHAT_MODE_TTL_MS };
 }
 
-/** Like {@link getCachedChatMode}, but only returns modes proven by a successful
- *  strict chat.get. A lenient `unknown → group` fallback is never evidence that
- *  the chat is flat, so feature gates that must fail closed use this. */
-export function getCachedChatModeStrict(larkAppId: string, chatId: string): ChatMode | undefined {
-  const cached = chatModeCache.get(`${larkAppId}::${chatId}`);
-  if (cached && cached.strict && Date.now() - cached.cachedAt < CHAT_MODE_TTL_MS) return cached.mode;
-  return undefined;
+export interface ChatModeResolution {
+  mode: ChatMode;
+  /** True when the mode is an unconfirmed 'group' fallback (cold cache or non-transport failure). */
+  fallback: boolean;
+  /** True when a transient transport error reused a previously strict-confirmed mode. */
+  stale?: boolean;
 }
 
+const REAL_GET_CHAT_MODE = Symbol.for('botmux.lark.realGetChatMode');
+const REAL_GET_CHAT_MODE_WITH_FALLBACK = Symbol.for('botmux.lark.realGetChatModeWithFallback');
+
+type ChatModeResolver = (larkAppId: string, chatId: string) => Promise<ChatModeResolveResult>;
+
+async function resolveChatModeLenientWithMeta(
+  larkAppId: string,
+  chatId: string,
+  options: { forceRefresh?: boolean },
+  resolve: ChatModeResolver,
+): Promise<ChatModeResolution> {
+  const cacheKey = `${larkAppId}::${chatId}`;
+  const cached = chatModeCache.get(cacheKey);
+  if (!options.forceRefresh && cached && Date.now() - cached.cachedAt < CHAT_MODE_TTL_MS) {
+    return { mode: cached.mode, fallback: false };
+  }
+  // Lenient default: an unconfirmed chat is treated as 'group' (a flat group is
+  // the safer routing default than wrongly forcing threads). getChatModeStrict
+  // already cached the result on success. A transport failure can reuse the last
+  // successful strict topology even after its TTL; other unknowns keep the cold
+  // default. Never cache the lenient fallback, so one failed lookup cannot poison
+  // routing for the next five minutes.
+  const resolved = await resolve(larkAppId, chatId);
+  if (resolved.mode !== 'unknown') return { mode: resolved.mode, fallback: false };
+  if (resolved.failure === 'transport') {
+    const lastKnown = chatModeCache.get(cacheKey);
+    if (lastKnown?.strict) {
+      logger.warn(`getChatMode(${chatId}) transport failed; using last confirmed mode '${lastKnown.mode}'`);
+      return { mode: lastKnown.mode, fallback: false, stale: true };
+    }
+  }
+  const mode: ChatMode = 'group';
+  logger.warn(`getChatMode(${chatId}) unconfirmed; falling back to 'group'`);
+  return { mode, fallback: true };
+}
+
+/** Resolve the conversational topology of a chat (话题群 vs 普通群 vs p2p),
+ *  returning provenance metadata (`fallback`, `stale`) alongside `mode` so
+ *  callers like the event dispatcher can surface unconfirmed fallbacks in logs. */
+export async function getChatModeWithFallback(
+  larkAppId: string,
+  chatId: string,
+  options: { forceRefresh?: boolean } = {},
+): Promise<ChatModeResolution> {
+  return resolveChatModeLenientWithMeta(larkAppId, chatId, options, resolveChatModeStrict);
+}
+Object.defineProperty(getChatModeWithFallback, REAL_GET_CHAT_MODE_WITH_FALLBACK, { value: true });
+
+/** Resolve the conversational topology of a chat (话题群 vs 普通群 vs p2p).
+ *
+ *  Cached per (appId, chatId) for 5 minutes. Any unconfirmed lookup falls back
+ *  to 'group' so a flaky Lark API doesn't break message routing — chat-scope is
+ *  the safer default than incorrectly forcing a thread, since users can always
+ *  reply in-thread to escape it. That fallback is deliberately NOT cached, so
+ *  the next message re-confirms. A transport failure may instead reuse the last
+ *  previously confirmed strict topology, even past its TTL; other failure kinds
+ *  (non-zero API code, unrecognized mode, unexpected error) keep the cold
+ *  'group' default.
+ *
+ *  Calling this with a chat that's already known to be p2p (from
+ *  message.chat_type === 'p2p') is fine but wasteful — prefer skipping the
+ *  call in that case. */
 export async function getChatMode(
   larkAppId: string,
   chatId: string,
   options: { forceRefresh?: boolean } = {},
 ): Promise<ChatMode> {
-  const cacheKey = `${larkAppId}::${chatId}`;
-  const cached = chatModeCache.get(cacheKey);
-  if (!options.forceRefresh && cached && Date.now() - cached.cachedAt < CHAT_MODE_TTL_MS) {
-    return cached.mode;
-  }
-  // Lenient default: an unconfirmed chat is treated as 'group' (a flat group is
-  // the safer routing default than wrongly forcing threads). getChatModeStrict
-  // already cached the result on success; cache the fallback on 'unknown' too.
-  const strict = await getChatModeStrict(larkAppId, chatId);
-  if (strict !== 'unknown') return strict;
-  const mode: ChatMode = 'group';
-  logger.warn(`getChatMode(${chatId}) unconfirmed; falling back to 'group'`);
-  chatModeCache.set(cacheKey, { mode, cachedAt: Date.now(), strict: false });
-  return mode;
+  return (await resolveChatModeLenientWithMeta(larkAppId, chatId, options, resolveChatModeStrict)).mode;
+}
+Object.defineProperty(getChatMode, REAL_GET_CHAT_MODE, { value: true });
+
+/**
+ * One durable event's process-local topology attempt. The raw result retains its
+ * failure category so strict and lenient consumers can share the same chat.get
+ * without weakening the strict gate or losing transport-only stale reuse.
+ *
+ * There is deliberately no forceRefresh method: conversion checks later in the
+ * same event must still issue a fresh query. The registry releases this object
+ * when the consumer attempt ends; a later event/retry acquires a fresh one.
+ */
+export interface ChatModeEventAttempt {
+  readonly larkAppId: string;
+  readonly chatId: string;
+  resolveStrict(): Promise<ChatMode | 'unknown'>;
+  resolveLenient(): Promise<ChatMode>;
+  resolveLenientWithFallback?(): Promise<ChatModeResolution>;
+}
+
+export function createChatModeEventAttempt(larkAppId: string, chatId: string): ChatModeEventAttempt {
+  let pending: Promise<ChatModeResolveResult> | undefined;
+  const resolve = (): Promise<ChatModeResolveResult> => {
+    // Unlike the global single-flight map, the event attempt keeps a settled
+    // failure until the consumer ends. This is what covers the serial
+    // warmer → ordering → routing sequence without creating a negative cache.
+    pending ??= resolveChatModeStrict(larkAppId, chatId);
+    return pending;
+  };
+  return {
+    larkAppId,
+    chatId,
+    resolveStrict: async () => (await resolve()).mode,
+    resolveLenient: async () => (await resolveChatModeLenientWithMeta(larkAppId, chatId, {}, resolve)).mode,
+    resolveLenientWithFallback: () => resolveChatModeLenientWithMeta(larkAppId, chatId, {}, resolve),
+  };
 }
 
 /**
@@ -2294,38 +2579,6 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
   logger.info(`Downloaded ${type} ${fileKey} → ${savePath} (via User Token)`);
 }
 
-/** The directory a download was validated against: same inode at rename time,
- *  and (when confined) still resolving under the attachment root. */
-export interface DownloadDirGuard { dev: number; ino: number; root?: string }
-
-function assertWithinRoot(real: string, root: string, shown: string): void {
-  if (real !== root && !real.startsWith(root.endsWith(sep) ? root : `${root}${sep}`)) {
-    throw new Error(`Refusing to download outside ${root}: ${shown}`);
-  }
-}
-
-/** Containment of the deepest EXISTING ancestor of `dir`, so mkdir -p cannot be
- *  steered through a planted symlink higher up (attachments/<appId>). */
-function assertExistingAncestorWithinRoot(dir: string, root: string): void {
-  let probe = dir;
-  while (!existsSync(probe)) {
-    const parent = dirname(probe);
-    if (parent === probe) break;
-    probe = parent;
-  }
-  assertWithinRoot(realpathSync(probe), root, dir);
-}
-
-/** Re-check the validated directory right before publishing a file into it. */
-export function assertDownloadDirUnchanged(dir: string, guard: DownloadDirGuard | undefined): void {
-  if (!guard) return;
-  const st = lstatSync(dir);
-  if (st.isSymbolicLink() || !st.isDirectory() || st.dev !== guard.dev || st.ino !== guard.ino) {
-    throw new Error(`Download directory changed while writing: ${dir}`);
-  }
-  if (guard.root) assertWithinRoot(realpathSync(dir), guard.root, dir);
-}
-
 async function downloadWithAppToken(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, guard?: DownloadDirGuard, maxBytes?: number, signal?: AbortSignal): Promise<void> {
   const c = getBotClient(larkAppId);
   // Route through client.request() (empty-GET-body guard) instead of the
@@ -2406,46 +2659,6 @@ async function downloadWithUserToken(userToken: string, messageId: string, fileK
     throw new ResourceTooLargeError(maxBytes, buf.length);
   }
   await writeViaRename(savePath, async (fd) => { await fdWriteAll(fd, buf); }, guard);
-}
-
-/** Write to a fresh sibling descriptor, then rename it over `savePath`: a
- *  symlink already sitting at `savePath` is replaced, never written through.
- *  The descriptor is opened synchronously immediately after the directory
- *  check. If the directory is replaced afterwards, the staging pathname cannot
- *  name an external file created by an attacker, and the final rename fails
- *  closed instead of publishing bytes outside the validated directory. */
-async function writeViaRename(savePath: string, write: (fd: number) => Promise<void>, guard?: DownloadDirGuard): Promise<void> {
-  const dir = dirname(savePath);
-  const before = lstatSync(dir);
-  if (before.isSymbolicLink() || !before.isDirectory()) throw new Error(`Refusing to download into a non-directory: ${dir}`);
-  // Same directory the caller validated before the network wait (a later lstat
-  // alone would accept a swapped-in external directory as a fresh baseline).
-  const expected: DownloadDirGuard = guard ?? { dev: before.dev, ino: before.ino };
-  assertDownloadDirUnchanged(dir, expected);
-  // Staging name independent of the destination name: a valid 250-char file
-  // name plus a suffix would exceed NAME_MAX. Open NOW, before any await.
-  const tmp = join(dir, `.botmux-dl-${process.pid}-${randomBytes(4).toString('hex')}.part`);
-  const fd = openSync(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
-  let renamed = false;
-  try {
-    // `write` owns no descriptor lifecycle: it must never close `fd`, so this
-    // function is its single closer. A WriteStream/pipeline would close the fd
-    // on error even with autoClose:false, leaving the finally to close a number
-    // another open() may have recycled in between.
-    await write(fd);
-    // Rename only into that same directory. If an attacker swaps it after this
-    // check, `tmp` no longer resolves to the descriptor's original directory,
-    // so there is no external staging file for the rename to publish.
-    assertDownloadDirUnchanged(dir, expected);
-    renameSync(tmp, savePath);
-    renamed = true;
-  } finally {
-    try { closeSync(fd); } catch { /* already closed */ }
-    if (!renamed) {
-      // Never unlink through a replacement directory.
-      try { assertDownloadDirUnchanged(dir, expected); unlinkSync(tmp); } catch { /* */ }
-    }
-  }
 }
 
 async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadDirGuard, maxBytes?: number, signal?: AbortSignal): Promise<void> {
@@ -3720,7 +3933,7 @@ export type ChatBotMember = {
 
 type ChatBotListApiItem = { botId: string; botName: string };
 type ChatBotListApiResult =
-  | { ok: true; items: ChatBotListApiItem[] }
+  | { ok: true; items: ChatBotListApiItem[]; /** Raw rows dropped for missing/empty bot_id or bot_name. */ malformed: number }
   | { ok: false; reason: string; cacheable: boolean; timeoutMs?: number };
 
 /**
@@ -3774,13 +3987,18 @@ async function listChatBotsViaMembersBots(
     if (res?.code !== 0) return { ok: false, reason: `code=${res?.code ?? 'unknown'} msg=${res?.msg ?? ''}`, cacheable: false };
     const rawItems = res?.data?.items;
     if (!Array.isArray(rawItems)) return { ok: false, reason: 'invalid_items', cacheable: true };
-    const items = rawItems
-      .map((it: any) => ({
-        botId: String(it?.bot_id ?? '').trim(),
-        botName: String(it?.bot_name ?? '').trim(),
-      }))
-      .filter((it: ChatBotListApiItem) => it.botId && it.botName);
-    return { ok: true, items };
+    const items: ChatBotListApiItem[] = [];
+    let malformed = 0;
+    for (const it of rawItems as any[]) {
+      const botId = String(it?.bot_id ?? '').trim();
+      const botName = String(it?.bot_name ?? '').trim();
+      // A row missing either identity field cannot be bound or displayed; count
+      // it so callers can mark the snapshot incomplete instead of treating the
+      // filtered list as a complete absence proof.
+      if (!botId || !botName) { malformed++; continue; }
+      items.push({ botId, botName });
+    }
+    return { ok: true, items, malformed };
   } catch (err: any) {
     return {
       ok: false,
@@ -4078,11 +4296,25 @@ function buildChatBotsFromMembersBotsApi(
   }
 
   const out: ChatBotMember[] = [];
-  const seenOpenIds = new Set<string>();
+  // De-duplicate raw rows by observer-scoped bot_id first, then count live
+  // display names. open_id is app-scoped and two DISTINCT bots can share a
+  // display name in the observer's view; when a live name is not unique,
+  // name-based binding to a uniquely-named configured app would attach BOTH
+  // open_ids to that one app (a false identity). Such rows may only bind via
+  // the trusted open_id map below.
+  const liveRows = new Map<string, ChatBotListApiItem>();
   for (const item of items) {
-    if (seenOpenIds.has(item.botId)) continue;
+    if (!liveRows.has(item.botId)) liveRows.set(item.botId, item);
+  }
+  const liveNameCounts = new Map<string, number>();
+  for (const item of liveRows.values()) {
     const key = norm(item.botName);
-    const matches = configuredByName.get(key) ?? [];
+    liveNameCounts.set(key, (liveNameCounts.get(key) ?? 0) + 1);
+  }
+  for (const item of liveRows.values()) {
+    const key = norm(item.botName);
+    const liveNameUnique = (liveNameCounts.get(key) ?? 0) === 1;
+    const matches = liveNameUnique ? (configuredByName.get(key) ?? []) : [];
     const bound = (matches.length === 1 ? matches[0] : undefined) ?? configuredByOpenId.get(item.botId);
     const crossHit = crossRef.get(key);
     const isSelf = bound?.larkAppId === currentLarkAppId;
@@ -4101,12 +4333,32 @@ function buildChatBotsFromMembersBotsApi(
       mentionable: true,
       mentionSource,
     });
-    seenOpenIds.add(item.botId);
   }
   return out;
 }
 
-export async function listChatBotMembers(larkAppId: string, chatId: string): Promise<ChatBotMember[]> {
+/**
+ * Bot members of a chat with a reliability flag. `reliable` is true only when the
+ * dedicated `/members/bots` discovery succeeded AND every raw row carried a valid
+ * bot_id + bot_name (a malformed row means the snapshot may be incomplete, so it
+ * is reported unreliable even though the valid rows are returned); otherwise the
+ * result is the legacy merge of locally-configured bots plus event-observed bots,
+ * which is a PARTIAL list (pure remote/federation bots are absent). Callers that
+ * use membership absence or name presence as evidence (e.g. invite idempotency /
+ * post-invite read-back) must not treat `reliable:false` rows as a complete
+ * snapshot.
+ *
+ * `options.strict` (from the cross-chat identity resolver) keeps the lookup
+ * live-only: every row must come from this app's `/members/bots` response for
+ * this exact chat; a lookup failure throws instead of falling back to cached
+ * failures or observed history. The reliability flag still reflects malformed
+ * raw rows.
+ */
+export async function listChatBotMembersWithStatus(
+  larkAppId: string,
+  chatId: string,
+  options: { strict?: boolean } = {},
+): Promise<{ members: ChatBotMember[]; reliable: boolean }> {
   // Single name-key normalizer used for EVERY cross-source name match below
   // (cross-ref ⇄ bots-info ⇄ observed). Trim-only: strips incidental leading/
   // trailing whitespace but stays case-sensitive, so two genuinely distinct bots
@@ -4183,6 +4435,17 @@ export async function listChatBotMembers(larkAppId: string, chatId: string): Pro
   const configured: ChatBotMember[] = configuredResults.filter((r): r is ChatBotMember => r !== null);
 
   const discovery = config.chatBotDiscovery;
+  if (options.strict) {
+    // Explicit cross-chat identity lookups are live-only: every returned openId
+    // must come from this app's /members/bots response for this exact chat. Never
+    // fall back to shared self-scoped registry identities or observed history.
+    const apiResult = await listChatBotsViaMembersBots(larkAppId, chatId, discovery?.listBotsApiTimeoutMs ?? 3_000);
+    if (!apiResult.ok) throw new Error(`live members/bots lookup failed for ${larkAppId} in ${chatId}: ${apiResult.reason}`);
+    return {
+      members: buildChatBotsFromMembersBotsApi(apiResult.items, larkAppId, configured, crossRef, norm),
+      reliable: apiResult.malformed === 0,
+    };
+  }
   if (discovery?.listBotsApiEnabled) {
     const failureKey = larkAppId;
     const cachedFailure = listBotsApiFailures.get(failureKey);
@@ -4194,7 +4457,11 @@ export async function listChatBotMembers(larkAppId: string, chatId: string): Pro
       const apiResult = await listChatBotsViaMembersBots(larkAppId, chatId, discovery.listBotsApiTimeoutMs);
       if (apiResult.ok) {
         listBotsApiFailures.delete(failureKey);
-        return buildChatBotsFromMembersBotsApi(apiResult.items, larkAppId, configured, crossRef, norm);
+        return {
+          members: buildChatBotsFromMembersBotsApi(apiResult.items, larkAppId, configured, crossRef, norm),
+          // Malformed raw rows were dropped: the list is not a complete snapshot.
+          reliable: apiResult.malformed === 0,
+        };
       }
       if (apiResult.cacheable) {
         listBotsApiFailures.set(failureKey, { reason: apiResult.reason, expiresAt: now + LIST_BOTS_API_FAILURE_TTL_MS });
@@ -4261,7 +4528,18 @@ export async function listChatBotMembers(larkAppId: string, chatId: string): Pro
     logger.debug(`Failed to load observed bots for ${chatId}: ${err}`);
   }
 
-  return configured;
+  return { members: configured, reliable: false };
+}
+
+/** Bot members of a chat (legacy entries-only shape). Use
+ *  {@link listChatBotMembersWithStatus} when absence is used as evidence.
+ *  Forwards `options.strict` (live-only lookup) to the status-aware implementation. */
+export async function listChatBotMembers(
+  larkAppId: string,
+  chatId: string,
+  options: { strict?: boolean } = {},
+): Promise<ChatBotMember[]> {
+  return (await listChatBotMembersWithStatus(larkAppId, chatId, options)).members;
 }
 
 /** Current application only. Throws on missing scope/unknown membership. */

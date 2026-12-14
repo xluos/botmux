@@ -23,6 +23,7 @@ import { boundSubjectForTransport, subjectFromInputObject } from './cot-subject.
 // provider-retry-hint 同样零依赖（只用语言内建）。
 import { parseProviderRetryAtMs } from './provider-retry-hint.js';
 import { PROMPT_CACHE_KEEPALIVE_TAG } from './prompt-cache-policy.js';
+import { unwrapClaudePastedContent } from '../utils/prompt-display-strip.js';
 
 /** Read the session identity published by one live Claude Code process. */
 export function readClaudeSessionMeta(
@@ -494,9 +495,30 @@ export class ClaudeModelFallbackTracker {
   /** Last serving model reported to the daemon, normalised. `undefined` = none
    *  reported yet for the bound session, so the first one always ships. */
   private reportedServingModel: string | undefined;
+  /** True while `reportedServingModel` was only populated from a historical
+   *  `seed()` scan and has not yet been confirmed by a live `observe()` turn.
+   *  The daemon keeps `statuslineActiveModelStale` raised on `seeded: true`
+   *  observations after a restart/resume, so the FIRST live assistant turn on
+   *  the same model must still ship once (non-seeded) to clear the stale fence,
+   *  while subsequent live turns and repeated seeds remain deduplicated. */
+  private reportedServingModelFromSeed = false;
+  /** Earliest event timestamp (ms) that may count as a genuine LIVE model
+   *  proof for the current bridge generation. Set at watcher start / jsonl
+   *  switches from the stronger of the mark cutoff and the current CLI process
+   *  start. Persisted across drains so a truncation-triggered offset-0 re-read
+   *  cannot feed pre-floor history back as a non-seeded proof. `undefined` = no
+   *  floor (fresh tracker / adopt), in which case every observed event is live. */
+  private liveProofFloorMs: number | undefined;
 
   get boundClaudeSessionId(): string {
     return this.claudeSessionId;
+  }
+
+  /** Raise the live-proof floor to at least `floorMs` (monotonic within a
+   *  generation). A lower/undefined value is ignored. */
+  advanceLiveProofFloor(floorMs: number | undefined): void {
+    if (typeof floorMs !== 'number' || !Number.isFinite(floorMs)) return;
+    this.liveProofFloorMs = Math.max(this.liveProofFloorMs ?? -Infinity, floorMs);
   }
 
   /** Bind to `claudeSessionId`, returning true when that was a SWITCH. A
@@ -511,14 +533,28 @@ export class ClaudeModelFallbackTracker {
   bind(claudeSessionId: string): boolean {
     if (claudeSessionId === this.claudeSessionId) return false;
     this.claudeSessionId = claudeSessionId;
-    this.reset();
+    // A native-session switch resets dedupe/model state but NOT the live-proof
+    // floor: the floor bounds the current CLI PROCESS generation, which is
+    // unchanged by /clear or a pid/fd SID correction. Dropping it here would
+    // let a weaker switch cutoff admit history older than the watcher/process
+    // boundary. A new process generation clears the floor via {@link reset}.
+    this.resetSessionState();
     return true;
   }
 
-  /** Forget everything remembered about the bound session. */
-  reset(): void {
+  /** Forget everything about the bound session while keeping the
+   *  process-generation live-proof floor. */
+  private resetSessionState(): void {
     this.seenUuids.clear();
     this.reportedServingModel = undefined;
+    this.reportedServingModelFromSeed = false;
+  }
+
+  /** Forget everything remembered, including the live-proof floor. Used on
+   *  CLI generation teardown / a fresh spawn. */
+  reset(): void {
+    this.resetSessionState();
+    this.liveProofFloorMs = undefined;
   }
 
   /** Fold newly-drained events in, newest last, and return what the daemon has
@@ -529,7 +565,16 @@ export class ClaudeModelFallbackTracker {
    *  positive "no notice here" the daemon clears on.
    *
    *  Whatever the batch holds, the NEWEST session-scoped record in it decides:
-   *  an older one is only reported when no newer record follows it here. */
+   *  an older one is only reported when no newer record follows it here.
+   *
+   *  `liveProofFloorMs` (see {@link advanceLiveProofFloor}) is used at a jsonl
+   *  switch / restart: the whole drained file is folded (so switch records
+   *  beyond the bounded seed tail are still recovered and the newest-record
+   *  decision stays correct), but assistant models at or before the floor are
+   *  HISTORY and must not act as the non-seeded live confirmation that clears
+   *  the restart stale fence. Under a floor, events without a usable timestamp
+   *  also cannot prove liveness (fail closed); without a floor every event is
+   *  live, matching the default tail-drain path. */
   observe(events: readonly TranscriptEvent[]): ModelFallbackObservation | null {
     let fallback: ClaudeModelFallbackRecord | null | undefined;
     let servingModel: string | undefined;
@@ -561,9 +606,26 @@ export class ClaudeModelFallbackTracker {
         continue;
       }
       const serving = servingModelFromAssistantEvent(ev);
-      if (serving) servingModel = serving;
+      // Under a live-proof floor (restart/switch generation), pre-floor assistant
+      // replies are history and must not be folded as a live (non-seeded)
+      // confirmation of the stale fence. Switch records above are still processed
+      // regardless of the floor.
+      if (serving && this.isLiveServingEvent(ev)) servingModel = serving;
     }
-    return this.report(fallback, servingModel);
+    return this.report(fallback, servingModel, false);
+  }
+
+  /** Whether an assistant event is post-floor LIVE evidence. With no floor set
+   *  every event is live (the default tail-drain / adopt path). With a floor,
+   *  the event must carry a finite timestamp strictly after it; a missing or
+   *  unparseable timestamp fails closed because it cannot prove the current
+   *  process answered. */
+  private isLiveServingEvent(ev: TranscriptEvent): boolean {
+    const floorMs = this.liveProofFloorMs;
+    if (floorMs === undefined) return true;
+    if (typeof ev.timestamp !== 'string') return false;
+    const ms = Date.parse(ev.timestamp);
+    return Number.isFinite(ms) && ms > floorMs;
   }
 
   /** Bind to `claudeSessionId` and report what the transcript tail can show
@@ -587,7 +649,7 @@ export class ClaudeModelFallbackTracker {
       this.acceptSwitch(seeded.fallback.uuid);
       fallback = seeded.fallback;
     }
-    return this.report(fallback, seeded.servingModel)
+    return this.report(fallback, seeded.servingModel, true)
       ?? { claudeSessionId: this.claudeSessionId };
   }
 
@@ -603,15 +665,23 @@ export class ClaudeModelFallbackTracker {
   private acceptSwitch(uuid: string): void {
     this.rememberUuid(uuid);
     this.reportedServingModel = undefined;
+    this.reportedServingModelFromSeed = false;
   }
 
   private report(
     fallback: ClaudeModelFallbackRecord | null | undefined,
     servingModel: string | undefined,
+    seeded = false,
   ): ModelFallbackObservation | null {
     const normalized = normalizeClaudeModelId(servingModel);
-    const servingChanged = normalized !== undefined && normalized !== this.reportedServingModel;
-    if (servingChanged) this.reportedServingModel = normalized;
+    const servingChanged = normalized !== undefined && (
+      normalized !== this.reportedServingModel
+      || (!seeded && this.reportedServingModelFromSeed)
+    );
+    if (servingChanged) {
+      this.reportedServingModel = normalized;
+      this.reportedServingModelFromSeed = seeded;
+    }
     if (fallback === undefined && !servingChanged) return null;
     return {
       claudeSessionId: this.claudeSessionId,
@@ -1481,6 +1551,9 @@ export class BackgroundTaskTracker {
     return this.mainTurnOpen ? 0 : this.pending(nowMs);
   }
 
+  /** Native main-turn state, independent of how many background tasks remain. */
+  hasOpenMainTurn(): boolean { return this.mainTurnOpen; }
+
   /** Background agents dispatched since the latest genuine prompt. */
   pendingTurnAgents(): number {
     let n = 0;
@@ -1991,6 +2064,15 @@ export interface TrailingAnswerOptions {
 export class AbsorbedReplyCollector {
   private readonly run: Array<{ kind: 'text' | 'thinking'; text: string; uuid: string }> = [];
   private complete = false;
+  /** firstResponseOnly: set once a response that wrote output has ended. */
+  private endedResponse: { messageId: unknown } | undefined;
+
+  /** `firstResponseOnly`: only the model's first response to the input counts.
+   *  A tool call before any output ends the run empty (the model went back to
+   *  its own work); a server-run tool counts, and so does any block other than
+   *  text or thinking. The run ends with that response: whatever follows it
+   *  (a Stop-hook continuation, another nudge) is not part of the answer. */
+  constructor(private readonly opts: { firstResponseOnly?: boolean } = {}) {}
 
   /** Feed the next record. Returns true once the reply is complete — output
    *  was written and the model then called a tool, or the turn ended
@@ -2007,20 +2089,34 @@ export class AbsorbedReplyCollector {
     if (isClaudeTurnDurationEvent(ev) || isMeaningfulUserEvent(ev) || isClaudeUserInterruptEvent(ev) || isFoldedQueuedCommandBoundary(ev)) {
       return (this.complete = true);
     }
+    // Claude Code writes each block of one response as its own record, all
+    // carrying that response's id and stop_reason: only those may follow.
+    if (this.endedResponse && !(hasTranscriptRole(ev, 'assistant')
+      && ev.message?.id !== undefined && ev.message.id === this.endedResponse.messageId)) {
+      return (this.complete = true);
+    }
     if (!hasTranscriptRole(ev, 'assistant') || !ev.uuid) return false;
     if (ev.isApiErrorMessage === true || isSyntheticNoModelReplyEvent(ev)) return false;
     const content = ev.message?.content;
     if (!Array.isArray(content)) return false;
     for (const block of content as any[]) {
       if (!block || typeof block !== 'object') continue;
-      if (block.type === 'tool_use') {
-        if (this.run.length > 0) this.complete = true;
+      // firstResponseOnly guards a private turn: any block but the model's
+      // own words is a tool boundary — a server-run tool (`server_tool_use`,
+      // `mcp_tool_use`), its result, or a type not known here.
+      if (block.type === 'tool_use' || (this.opts.firstResponseOnly === true
+        && block.type !== 'text' && block.type !== 'thinking' && block.type !== 'redacted_thinking')) {
+        if (this.run.length > 0 || this.opts.firstResponseOnly === true) this.complete = true;
         return this.complete;
       }
       const text = block.type === 'text' ? block.text : block.type === 'thinking' ? block.thinking : undefined;
       if (typeof text === 'string' && text.trim().length > 0) {
         this.run.push({ kind: block.type, text: text.trim(), uuid: ev.uuid });
       }
+    }
+    const stop = ev.message?.stop_reason;
+    if (this.opts.firstResponseOnly === true && this.run.length > 0 && typeof stop === 'string' && stop !== 'tool_use') {
+      this.endedResponse = { messageId: ev.message?.id };
     }
     return false;
   }
@@ -2064,10 +2160,11 @@ export const ABSORBED_REPLY_MAX_CHARS = 6_000;
 export function absorbedInputReplyText(
   events: readonly TranscriptEvent[],
   absorbedAtUuid: string,
+  opts: { firstResponseOnly?: boolean } = {},
 ): AbsorbedInputReply | undefined {
   const start = events.findIndex(ev => ev?.uuid === absorbedAtUuid);
   if (start < 0) return undefined;
-  const collector = new AbsorbedReplyCollector();
+  const collector = new AbsorbedReplyCollector(opts);
   for (let i = start + 1; i < events.length && !collector.feed(events[i]); i++) { /* feed until complete */ }
   return collector.reply();
 }
@@ -2725,20 +2822,40 @@ export function normaliseForFingerprint(s: string): string {
 
 /**
  * Normalisation candidates for input read back from a CLI transcript.
- * The first candidate is always the legacy identity above. The second drops
- * at most one backslash immediately before each LF/CRLF, tolerating the
- * soft-newline markers that CLIs can leave behind (e.g. Ink paste bursts).
+ * The first two candidates preserve the original raw-text contract: legacy
+ * identity, then at most one backslash dropped before each LF/CRLF. Consumers
+ * such as Cursor rely on those exact positions for soft-newline attribution.
  *
- * The second candidate is comparison-only: never use it to create a mark, a
- * persisted hash, or full-content consumption evidence. In particular, a
- * genuine line-ending backslash remains significant in the first candidate,
- * while N genuine backslashes plus one residual marker still normalise back
- * to N in the second.
+ * Claude's real pasted_content transport shell adds unwrapped legacy/residue
+ * variants only after those raw candidates. Residue variants are comparison-only:
+ * never use them to create a mark, a persisted hash, or consumption evidence.
+ * Exact-consumption roles are exposed separately by the candidate-set view below,
+ * rather than inferred from an appended candidate's array position. A genuine
+ * line-ending backslash remains significant in the raw first candidate throughout.
  */
-export function normaliseTranscriptFingerprintCandidates(s: string): string[] {
+export function normaliseTranscriptFingerprintCandidateSet(s: string): {
+  candidates: string[];
+  /** Complete values that may prove exact consumption (never residue variants). */
+  exactCandidates: string[];
+} {
   const legacy = normaliseForFingerprint(s);
   const withoutSoftNewlineResidue = normaliseForFingerprint(s.replace(/\\(?=\r?\n)/g, ''));
-  return withoutSoftNewlineResidue === legacy ? [legacy] : [legacy, withoutSoftNewlineResidue];
+  const candidates = withoutSoftNewlineResidue === legacy ? [legacy] : [legacy, withoutSoftNewlineResidue];
+  const exactCandidates = [legacy];
+  const unwrapped = unwrapClaudePastedContent(s);
+  if (unwrapped !== s) {
+    const unwrappedLegacy = normaliseForFingerprint(unwrapped);
+    const unwrappedWithoutResidue = normaliseForFingerprint(unwrapped.replace(/\\(?=\r?\n)/g, ''));
+    for (const candidate of [unwrappedLegacy, unwrappedWithoutResidue]) {
+      if (!candidates.includes(candidate)) candidates.push(candidate);
+    }
+    if (!exactCandidates.includes(unwrappedLegacy)) exactCandidates.push(unwrappedLegacy);
+  }
+  return { candidates, exactCandidates };
+}
+
+export function normaliseTranscriptFingerprintCandidates(s: string): string[] {
+  return normaliseTranscriptFingerprintCandidateSet(s).candidates;
 }
 
 /**

@@ -8117,6 +8117,45 @@ describe('Codex App clean-input feature gate', () => {
     }));
   });
 
+  it('derives Qoder images from attachments before staging an attachments-only retry into the activation tail', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'qodercli' }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker, initialStartPending: true, hasHistory: true });
+    Object.assign(ds.session, {
+      cliId: 'qodercli',
+      queuedActivationPending: true,
+      queuedActivationToken: 'opening-token-qoder',
+      queuedActivationInput: { content: 'OPENING_Q' },
+      queuedActivationTurnId: 'turn-opening-q',
+    });
+    const image = { type: 'image' as const, path: '/tmp/attach-only.png', name: 'attach-only.png', resourceKey: 'k' };
+
+    // An attachments-only retry (the shape retry_last_task//retry now send)
+    // must derive localImages at staging time so the durable tail keeps them.
+    expect(sendWorkerInput(ds, {
+      content: 'attachments only',
+      attachments: [image],
+    }, 'turn-qoder-tail')).toBe(true);
+    expect(worker.send).not.toHaveBeenCalled();
+    expect(ds.session.queuedActivationTail?.[0]?.cliInput.localImages).toEqual(['/tmp/attach-only.png']);
+
+    // Promote after the opening ACK: the promoted worker IPC must carry the path.
+    Object.assign(ds.session, {
+      queuedActivationPending: undefined,
+      queuedActivationToken: undefined,
+      queuedActivationInput: undefined,
+      queuedActivationTurnId: undefined,
+      queuedActivationDispatchAttempt: undefined,
+      queuedActivationResume: undefined,
+    });
+    expect(promoteQueuedActivationTail(ds)).toBe(true);
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'message',
+      turnId: 'turn-qoder-tail',
+      localImages: ['/tmp/attach-only.png'],
+    }));
+  });
+
   it('retries the exact pre-init activation sidecar after the live gate flips off', () => {
     let cleanInputEnabled = true;
     vi.mocked(getBot).mockImplementation(() => defaultBot({
@@ -8948,6 +8987,45 @@ describe('bot→bot queue marker', () => {
     const message = worker.send.mock.calls.at(-1)?.[0];
     expect(message).toMatchObject({ turnId: 'om_handoff', queueAfterActiveTurn: true });
     expect(message).not.toHaveProperty('foreignBotInput');
+    expect(message).not.toHaveProperty('steeredBotInput');
+  });
+
+  it('marks a foreign bot\'s @steer input, which goes into the running turn', () => {
+    const { ds, worker } = claudeSession();
+    expect(sendWorkerInput(ds, 'stop now', 'om_steer', {
+      trustedCaller: peerBot, foreignBotSender: true, botSteerRequested: true,
+    })).toBe(true);
+    const message = worker.send.mock.calls.at(-1)?.[0];
+    expect(message).toMatchObject({ turnId: 'om_steer', steeredBotInput: true });
+    expect(message).not.toHaveProperty('queueAfterActiveTurn');
+    expect(message).not.toHaveProperty('foreignBotInput');
+  });
+
+  it('does not mark an @steer that a serial rule still queues', () => {
+    const { ds, worker } = claudeSession();
+    expect(sendWorkerInput(ds, 'node handoff', 'om_handoff', {
+      trustedCaller: peerBot, foreignBotSender: true, botSteerRequested: true, queueAfterActiveTurn: true,
+    })).toBe(true);
+    expect(worker.send.mock.calls.at(-1)?.[0]).not.toHaveProperty('steeredBotInput');
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'claude-code', groupSerialInput: { [ds.chatId]: true } }));
+    expect(sendWorkerInput(ds, 'group fifo', 'om_group', {
+      trustedCaller: { ...peerBot, requestLarkAppId: ds.larkAppId }, foreignBotSender: true, botSteerRequested: true,
+    })).toBe(true);
+    const grouped = worker.send.mock.calls.at(-1)?.[0];
+    expect(grouped).toMatchObject({ turnId: 'om_group', queueAfterActiveTurn: true });
+    expect(grouped).not.toHaveProperty('steeredBotInput');
+  });
+
+  it('does not mark an @steer where the bot→bot rule does not apply', () => {
+    const { ds, worker } = claudeSession();
+    const steer = { trustedCaller: peerBot, foreignBotSender: true as const, botSteerRequested: true as const };
+    const adopted = makeDs({ worker, adoptedFrom: { tmuxTarget: 'bmx-1', originalCliPid: 1 } as any, session: { ...ds.session, cliId: 'claude-code' } });
+    expect(sendWorkerInput(adopted, 'adopted steer', 'om_adopted', steer)).toBe(true);
+    expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({ turnId: 'om_adopted' });
+    expect(worker.send.mock.calls.at(-1)?.[0]).not.toHaveProperty('steeredBotInput');
+    expect(sendWorkerInput(ds, 'durable steer', 'om_durable', { ...steer, dispatchAttempt: 1 })).toBe(true);
+    expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({ turnId: 'om_durable', dispatchAttempt: 1 });
+    expect(worker.send.mock.calls.at(-1)?.[0]).not.toHaveProperty('steeredBotInput');
   });
 });
 
@@ -14085,10 +14163,110 @@ describe('folded-turn reply relay', () => {
   };
   const adopted = { adoptedFrom: { tmuxTarget: 'adopt-folded:0.0', originalCliPid: 23456, cliId: 'claude-code', cwd: REPO } };
   const claudeSession = { session: { ...makeDs().session, cliId: 'claude-code' } } as Partial<DaemonSession>;
-  beforeEach(() => vi.mocked(getBot).mockImplementation(() => defaultBot({ followUpReply: true })));
+  let backgroundDataDir: string;
+  let previousDataDir: string;
+  beforeEach(() => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ followUpReply: true }));
+    previousDataDir = config.session.dataDir;
+    backgroundDataDir = mkdtempSync(join(REPO, 'background-delivery-'));
+    config.session.dataDir = backgroundDataDir;
+  });
+  afterEach(() => {
+    config.session.dataDir = previousDataDir;
+    rmSync(backgroundDataDir, { recursive: true, force: true });
+  });
   const reply = (turnId: string, answer: string, source: 'text' | 'thinking' = 'text', replyUuid = `${turnId}-a1`) =>
     ({ type: 'absorbed_reply', turnId, answer, replyUuid, source });
   const settle = () => new Promise(resolveTick => setTimeout(resolveTick, 20));
+  // 进展卡的行为契约是「纯正文结构」：解析卡片 JSON 后只有一个正文 markdown
+  // 元素，没有卡片 header、heading 标题、分割线、CLI 标签行或回复页脚。
+  // 不钉任何文案/emoji/措辞——翻译或图标调整不应让行为测试变红；结构变异
+  // （进展卡退回 buildContextualReplyCard 的重卡片）仍会被元素数量/类型断言咬红。
+  const expectPlainProgressCard = (rawCard: unknown, answer: string) => {
+    const card = JSON.parse(String(rawCard)) as {
+      header?: unknown;
+      body?: { elements?: Array<Record<string, unknown>> };
+    };
+    expect(card.header).toBeUndefined();
+    const elements = card.body?.elements ?? [];
+    expect(elements).toHaveLength(1);
+    const bodyElement = elements[0];
+    expect(bodyElement.tag).toBe('markdown');
+    expect(bodyElement.text_size).toBeUndefined();
+    expect(String(bodyElement.content)).toContain(answer);
+    expect(elements.some(el => el.tag === 'hr')).toBe(false);
+    expect(elements.some(el => typeof el.element_id === 'string' && el.element_id.startsWith('botmux_reply_footer'))).toBe(false);
+    return card;
+  };
+  // 正对照：折叠追问卡保留上下文 chrome（heading 标题 + 分割线 + 页脚），
+  // 证明上面的结构断言在重卡片出现时确实看得见。
+  const expectContextualFollowUpCardChrome = (rawCard: unknown) => {
+    const card = JSON.parse(String(rawCard)) as { body?: { elements?: Array<Record<string, unknown>> } };
+    const elements = card.body?.elements ?? [];
+    expect(elements.some(el => el.text_size === 'heading-2')).toBe(true);
+    expect(elements.some(el => el.tag === 'hr')).toBe(true);
+    expect(elements.some(el => typeof el.element_id === 'string' && el.element_id.startsWith('botmux_reply_footer'))).toBe(true);
+  };
+
+  it('gates ordinary Antigravity progress on followUpReply, posts a plain progress card, and acknowledges only on success', async () => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', followUpReply: false }));
+    const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_progress')
+      .mockRejectedValueOnce(new Error('transient'));
+    const { ds, worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    // Off by default: ordinary tool progress is not posted.
+    worker.emit('message', { ...reply('om_task', 'Hidden when off'), progress: true, antigravityProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).not.toHaveBeenCalled();
+
+    // Enabled: posts a plain body-only card without contextual title/label/footer chrome.
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', followUpReply: true }));
+    worker.emit('message', { ...reply('om_task', 'Checking implementation'), progress: true, antigravityProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    // 纯正文进展卡：结构断言（无标题/分割线/CLI 标签/页脚），不钉文案。
+    expectPlainProgressCard(sessionReply.mock.calls[0][1], 'Checking implementation');
+    expect(ds.finalOutputDeliveriesInFlight?.size ?? 0).toBe(0);
+    expect(worker.send.mock.calls.some(([msg]: any[]) => msg.type === 'absorbed_reply_delivered')).toBe(false);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sessionReply).toHaveBeenCalledTimes(2);
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'absorbed_reply_delivered', turnId: 'om_task', replyUuid: 'om_task-a1',
+    }));
+  });
+
+  it('stops retrying an ordinary Antigravity progress reply once followUpReply is turned off', async () => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', followUpReply: true }));
+    const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_progress')
+      .mockRejectedValueOnce(new Error('transient'));
+    const { worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    worker.emit('message', { ...reply('om_task', 'Checking implementation'), progress: true, antigravityProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', followUpReply: false }));
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(worker.send.mock.calls.some(([msg]: any[]) => msg.type === 'absorbed_reply_delivered')).toBe(false);
+  });
+
+  it.each(['turn_terminal', 'final_output'] as const)('cancels an Antigravity progress retry at %s', async terminal => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', followUpReply: true }));
+    const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_reply')
+      .mockRejectedValueOnce(new Error('transient'));
+    const { ds, worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    worker.emit('message', { ...reply('om_task', 'STALE_PROGRESS'), progress: true, antigravityProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    worker.emit('message', terminal === 'turn_terminal'
+      ? { type: terminal, sessionId: ds.session.sessionId, turnId: 'om_task', status: 'completed' }
+      : { type: terminal, sessionId: ds.session.sessionId, turnId: 'om_task', lastUuid: 'final', content: 'FINAL' });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(sessionReply.mock.calls.filter(call => String(call[1]).includes('STALE_PROGRESS'))).toHaveLength(1);
+    worker.emit('message', { ...reply('om_task', 'LATE_PROGRESS', 'text', 'late'), progress: true, antigravityProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply.mock.calls.some(call => String(call[1]).includes('LATE_PROGRESS'))).toBe(false);
+  });
 
   it('delivers Antigravity background text without followUpReply and retries through a superseded terminal', async () => {
     vi.useFakeTimers();
@@ -14230,15 +14408,20 @@ describe('folded-turn reply relay', () => {
     expect(sessionReply).toHaveBeenCalledTimes(3);
   });
 
-  it('titles a Codex progress reply as progress, not as an answer to a follow-up, and posts it under that message', async () => {
+  it('renders a Codex progress reply as a plain body-only card distinct from a follow-up answer and posts it under that message', async () => {
     const { sessionReply, worker } = forkWithReply();
     worker.emit('message', reply('om_steer', 'same body'));
     worker.emit('message', { ...reply('om_task', 'same body'), progress: true });
     await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(2));
     expect(sessionReply.mock.calls.map(call => [call[2], call[4]])).toEqual([['interactive', 'om_steer'], ['interactive', 'om_task']]);
-    const [followUpCard, progressCard] = sessionReply.mock.calls.map(call => String(call[1]));
+    const [followUpCardRaw, progressCardRaw] = sessionReply.mock.calls.map(call => call[1]);
+    const followUpCard = String(followUpCardRaw);
+    const progressCard = String(progressCardRaw);
     expect(progressCard).toContain('same body');
     expect(progressCard).not.toBe(followUpCard);
+    // Codex 进展同样渲染为纯正文结构卡；同轮折叠追问卡保留上下文 chrome（正对照）。
+    expectPlainProgressCard(progressCardRaw, 'same body');
+    expectContextualFollowUpCardChrome(followUpCardRaw);
     vi.mocked(getBot).mockImplementation(() => defaultBot());
     worker.emit('message', { ...reply('om_task', 'later', 'text', 'om_task-a2'), progress: true });
     await settle();

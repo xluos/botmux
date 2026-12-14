@@ -172,6 +172,24 @@ describe('resolveCurrentTurnProvenance', () => {
   });
 
   describe('scheduled turns (schedule: prefix)', () => {
+    it('reads the original private execution binding for a persisted recovery continuation', () => {
+      const next = `schedule:${SCHED_TASK_ID}:00000000-0000-4000-8000-000000000002`;
+      const chatId = `schedule-private:${SCHED_TASK_ID}:12345678-1234-1234-1234-123456789abc`;
+      const original = { taskId: SCHED_TASK_ID, runId: 'run-original', turnId: SCHED_TURN_ID };
+      writeMarker('sess-1', next);
+      writeScheduledTask({ chatId: 'schedule-private', executionPosition: 'new-topic',
+        resultDelivery: { users: ['ou_recipient'], chats: [] } });
+      writeSession({ chatId, scope: 'chat', quoteTargetId: undefined, lastCallerOpenId: undefined,
+        scheduledRuns: { [SCHED_TURN_ID]: original, [next]: { ...original, turnId: next, recoveryOfTurnId: SCHED_TURN_ID } } });
+      expect(resolveCurrentTurnProvenance({ dataDir, envSessionId: 'sess-1', startPid: process.pid }))
+        .toMatchObject({ turnId: next, callerOpenId: 'ou_task_owner', chatId });
+      writeSession({ chatId, scope: 'chat', scheduledRuns: {
+        [next]: { ...original, turnId: next, recoveryOfTurnId: SCHED_TURN_ID },
+      } });
+      expect(() => resolveCurrentTurnProvenance({ dataDir, envSessionId: 'sess-1', startPid: process.pid }))
+        .toThrow(CurrentTurnProvenanceError);
+    });
+
     it('authenticates a scheduled turn as the task owner without human inbound fields', () => {
       writeMarker('sess-1', SCHED_TURN_ID);
       // A fresh scheduled session has NO quoteTargetId/lastCallerOpenId.
@@ -686,6 +704,96 @@ describe('resolveCurrentTurnProvenance', () => {
         dataDir,
         envSessionId: 'sess-1',
         startPid: process.pid,
+      })).toThrow(CurrentTurnProvenanceError);
+    });
+  });
+
+  describe('cross-chat followed-thread turns', () => {
+    // The human replied inside a thread of ANOTHER chat that this session
+    // follows; the daemon routed that reply into this session as a turn whose
+    // registry entry carries crossChatOrigin. The live quote slot still names
+    // the previous same-chat turn, so only the registry can name this turn.
+    const origin = {
+      sourceChatId: 'oc_real',
+      followedChatId: 'oc_followed',
+      followedRootMessageId: 'om_followed_root',
+    };
+    const crossEntry = (openId: string, extra: Record<string, unknown> = {}) => ({
+      senderOpenId: openId,
+      participants: [{ openId, isBot: false }],
+      updatedAt: '2026-12-01T08:00:00.000Z',
+      crossChatOrigin: origin,
+      ...extra,
+    });
+    const crossSession = (overrides: Record<string, unknown> = {}) => writeSession({
+      scope: 'chat',
+      chatType: 'group',
+      rootMessageId: undefined,
+      quoteTargetId: 'om_previous_same_chat',
+      lastCallerOpenId: 'ou_owner',
+      replyTargets: { om_cross: crossEntry('ou_owner') },
+      turnReplyContexts: {
+        om_cross: { target: { mode: 'plain', chatId: 'oc_real' }, crossChatOrigin: origin },
+      },
+      ...overrides,
+    });
+
+    it('is refused by default (session-chat consumers must not see it as this chat\'s human)', () => {
+      writeMarker('sess-1', 'om_cross');
+      crossSession();
+      expect(() => resolveCurrentTurnProvenance({
+        dataDir, envSessionId: 'sess-1', startPid: process.pid,
+      })).toThrow(/om_cross.*om_previous_same_chat/);
+    });
+
+    it('authenticates the routed sender with its followed-chat origin when the caller opts in', () => {
+      writeMarker('sess-1', 'om_cross');
+      crossSession();
+      expect(resolveCurrentTurnProvenance({
+        dataDir, envSessionId: 'sess-1', startPid: process.pid, allowCrossChatFollowedTurn: true,
+      })).toEqual({
+        sessionId: 'sess-1',
+        turnId: 'om_cross',
+        callerOpenId: 'ou_owner',
+        larkAppId: 'cli_real',
+        chatId: 'oc_real',
+        chatType: 'group',
+        callerProvenHuman: true,
+        crossChatOrigin: origin,
+      });
+    });
+
+    it('opt-in leaves ordinary same-chat turns unchanged', () => {
+      writeMarker('sess-1', 'om_previous_same_chat');
+      crossSession({ quoteTargetSenderOpenId: 'ou_owner', quoteTargetSenderIsBot: false });
+      const result = resolveCurrentTurnProvenance({
+        dataDir, envSessionId: 'sess-1', startPid: process.pid, allowCrossChatFollowedTurn: true,
+      });
+      expect(result).toMatchObject({ turnId: 'om_previous_same_chat', callerOpenId: 'ou_owner', chatId: 'oc_real' });
+      expect(result?.crossChatOrigin).toBeUndefined();
+    });
+
+    it.each([
+      ['a bot sender', { replyTargets: { om_cross: crossEntry('ou_peer_bot', { participants: [{ openId: 'ou_peer_bot', isBot: true }] }) } }],
+      ['a sender missing from the participant window', { replyTargets: { om_cross: crossEntry('ou_owner', { participants: [] }) } }],
+      ['an origin that is not this session\'s chat', { replyTargets: { om_cross: crossEntry('ou_owner', { crossChatOrigin: { ...origin, sourceChatId: 'oc_elsewhere' } }) } }],
+      ['both registry and context agree on another source chat', {
+        replyTargets: { om_cross: crossEntry('ou_owner', { crossChatOrigin: { ...origin, sourceChatId: 'oc_elsewhere' } }) },
+        turnReplyContexts: { om_cross: { target: { mode: 'plain', chatId: 'oc_real' }, crossChatOrigin: { ...origin, sourceChatId: 'oc_elsewhere' } } },
+      }],
+      ['a missing reply context still anchors the origin to this session chat', {
+        replyTargets: { om_cross: crossEntry('ou_owner', { crossChatOrigin: { ...origin, sourceChatId: 'oc_elsewhere' } }) },
+        turnReplyContexts: {},
+      }],
+      ['a reply context that disagrees with the registry', {
+        turnReplyContexts: { om_cross: { target: { mode: 'plain', chatId: 'oc_real' }, crossChatOrigin: { ...origin, followedChatId: 'oc_other' } } },
+      }],
+      ['a failed-turn recovery redispatch', { failedTurnRecovery: { turnId: 'om_cross' } }],
+    ])('opt-in still fails closed for %s', (_label, overrides) => {
+      writeMarker('sess-1', 'om_cross');
+      crossSession(overrides as Record<string, unknown>);
+      expect(() => resolveCurrentTurnProvenance({
+        dataDir, envSessionId: 'sess-1', startPid: process.pid, allowCrossChatFollowedTurn: true,
       })).toThrow(CurrentTurnProvenanceError);
     });
   });

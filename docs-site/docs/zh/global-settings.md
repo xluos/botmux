@@ -24,8 +24,11 @@
 | 定时任务按某个时区算 | 通用设置 → 定时任务 → 时区 | `scheduleTimeZone` | 跟随主机 |
 | `/g` 建的群自动加前缀 | 通用设置 → 群聊创建 | `groupNamePrefix` | 不加 |
 | Codex 桌面的自动会话标题加前缀 | [仅配置文件](#codex-app-title-prefix) | `codexAppTitlePrefix` | 不加 |
+| 所有会话默认开闲置自动压缩、少发通知 | [仅配置文件](#idle-auto-compact) | `idleAutoCompact` | 关，每条通知都发 |
 | 选仓卡里不显示 worktree | 通用设置 → 仓库选择 | `repoPickerMode` | 仓库 + worktree |
 | 新建的 worktree 放到大数据盘 | 通用设置 → Worktree | `worktreeRoot` | 建在主仓库旁边 |
+| 会话临时构建/工具文件放到大数据盘 | 通用设置 → 会话临时目录 | `sessionTmpRoot` | `~/.cache/botmux/session-tmp` |
+| 回收长期无进程引用的 active 会话临时目录 | 通用设置 → 会话临时目录 | `sessionTmpIdleMaxDays` | 0（关闭） |
 | 模型服务临时出错时让 Claude 自动接着做 | 通用设置 → 暂态故障自动续跑 | `providerRecovery` | 关 |
 | 下载新版走代理 | 系统与维护 → 自动维护 → GitHub 下载代理 | `httpProxy` | 不设 |
 | `/login` 授权后不用手动粘贴链接 | 通用设置 → 访问权限 → OAuth 回调基址 | `oauthRedirectBase` | 不设 |
@@ -107,6 +110,27 @@ Botmux 用首条有效任务的正文给新建的 `codex-app` 会话命名。要
 
 例如，首条任务是「排查图片上传报错」，标题就会是 `botmux：排查图片上传报错`。空格和分隔符按配置保留；前缀最多 24 个 Unicode 码点，整个标题最多 48 个。省略或留空就不加前缀。只影响本机所有 `codex-app` Bot 后续新建会话的自动标题，不改旧会话、已有标题、其他 CLI 或飞书群名。
 
+## 闲置自动压缩默认值 {#idle-auto-compact}
+
+[`/idlecompact`](/slash-commands) 默认要逐个会话打开。想让这台机器上的会话默认就开，或者少发几条压缩通知，在 `~/.botmux/config.json` 顶层加入（保留已有设置）：
+
+```json
+{
+  "idleAutoCompact": { "enabled": true, "minutes": 50, "notify": "compacted" }
+}
+```
+
+| 选项 | 含义 | 默认 |
+|---|---|---|
+| `enabled` | 没单独设置过的会话是否默认开启 | 关 |
+| `minutes` | 这些会话闲置多少分钟后压缩，1–59 | 55 |
+| `notify` | 话题里发哪些通知：`all` 每条都发；`compacted` 不发「上下文太小跳过」，压缩完成和失败（没能写入、被打断）照发；`none` 都不发，只写日志 | `all` |
+
+- 优先级：会话里设过的（`/idlecompact on|off|分钟` 或卡片按钮，包括显式关）> Bot 的 `idleAutoCompact`（bots.json，逐字段覆盖这里）> 这里。
+- 会话的 worker 启动就绪时套用一次默认值；之后每分钟的闲置巡检再核对一次，所以改了配置一分钟内生效，不用重启。默认开的会话和手动开的会话处理完全一样。
+- 注意：`idleSuspendMinutes`（空闲超时休眠）和 `maxLiveWorkers`（常驻会话上限）不会等压缩。要先压再休眠，把 `minutes` 设得比 `idleSuspendMinutes` 小几分钟。反过来，开着闲置自动压缩（手动开或默认开）、跑过一轮的会话，会被运维批量挂起（`botmux maintenance suspend-idle`）、CPU 空转回收和内存压力回收跳过，直到它被休眠或 worker 重启；全局默认开启时这会覆盖所有支持的会话。
+- 只对支持 `/idlecompact` 的会话生效：Claude Code；tmux/hc 后端且未开启 RPC 输入的 Codex；以及 Qoder CLI（不限本地后端，remote-runner、adopted、headless、会议接收等会话除外）。
+
 ## 定时清理空闲会话
 
 会话开多了占内存。想让长期没人用的会话自动关掉 → 打开「通用设置 → 定时任务 → 定时自动清理空闲会话」。
@@ -116,7 +140,7 @@ Botmux 用首条有效任务的正文给新建的 `codex-app` 会话命名。要
 | 选项 | 说明 | 默认 |
 |---|---|---|
 | 定时自动清理空闲会话（`enabled`） | 总开关 | 关 |
-| 空闲阈值（`olderThanHours`） | 最后一条消息早于多久才清：24 小时 / 72 小时 / 7 天 三选一 | 7 天（168） |
+| 空闲阈值（`olderThanHours`） | 最后一条消息早于多久才清：24 小时 / 72 小时 / 7 天 / 14 天 / 30 天 五选一 | 7 天（168） |
 | 检查频率（`intervalMinutes`） | 每隔几分钟检查一次，最少 5 分钟 | 60 |
 | 关闭/清理时同步归档 Codex（`archiveCodex`） | 关会话时（手动关闭或空闲清理）顺手归档对应的 Codex 会话，重新打开时恢复 | 关 |
 
@@ -196,6 +220,36 @@ botmux worker-budget unset                           # 清掉自定义，回到�
 - **worktree 存放目录**（通用设置 → Worktree，`worktreeRoot`）：botmux 新建的 worktree 放到这个目录下，例如 `/data00/worktrees`，适合系统盘小、另有大数据盘的机器。目录下按主仓库所在路径分层：`/root/iserver/botmux` 的 worktree 会建成 `/data00/worktrees/root/iserver/botmux-wt-…`，所以不同位置的同名仓库不会冲突。填一个已存在、可写的目录的绝对路径（可以 `~/` 开头）。只影响之后新建的 worktree，已有的留在原处照常使用，之后再换目录也不影响。这个目录之后若不存在或不可写（比如数据盘没挂上、被重新挂成只读），新 worktree 会临时建回主仓库旁边，并在日志里告警。清空保存就恢复为建在主仓库旁边，最多约 2 秒生效。
 
 已记录路径的 `/tw`、`/repo wt` 和已删除工作树的恢复会保留原位置。如果路径位于当前配置的 `worktreeRoot` 下，而该目录已消失或不可写，请先恢复磁盘，再重试。Botmux 用目录是否存在且可写判断可用性。若直接把挂载点设为根目录，卸载后留下的可写空目录也会通过检查。将 `worktreeRoot` 设为数据盘上的子目录，例如 `/data00/worktrees`，并确保卸载后这个子目录消失。
+
+## 会话临时目录 {#session-tmp}
+
+位置：通用设置 → 会话临时目录。每项会话的 `TMPDIR`、临时克隆、构建产物、工具缓存和 Unix socket/FIFO 等运行数据有独立的 backing 目录，同时继续通过 `/tmp/bm<uid>/<alias8>/...` 短路径暴露给工具。
+
+- **`sessionTmpRoot`**：默认未设置，沿用 `~/.cache/botmux/session-tmp`。要迁到数据盘，可填 `/data00/session-tmp` 或 `~/session-tmp`。目录必须位于 BOTMUX_HOME 之外，由当前用户私有（0700）、已存在且可写/可进入；首次使用时必须为空，或由 botmux 写入的专用标记认领。普通非空目录、文件系统根目录、其他用户所有或共享可写目录都会被拒绝。
+- 自定义目录之后消失或不可写时，新启动/恢复会**明确失败**，不会自动创建挂载点，也不会静默退回根盘。正在运行的进程不迁移。已有默认 scratch 的会话先固定原位置；正常关闭或显式休眠回收后，之后的恢复才使用新目录。A → B → C 多次切换不会忘记旧目录，正常关闭和周期 sweep 都会覆盖固定根、历史自定义根及旧默认根。
+- **`sessionTmpIdleMaxDays`**：默认 `0`，完全关闭 active 会话回收。设为大于 0 的整数天数后，仍须同时满足整棵目录树超过阈值、普通 grace 已过、进程表/环境/cwd/打开文件等实时检查可用且零引用、最终复核与 rename 的会话锁检查通过。挂载中的树、枚举失败、无法读取元数据都保留。
+
+⚠️ 休眠回收是有损的容量治理：不会关闭会话，也不会删除 Botmux 会话记录或 CLI 原生会话历史，但 scratch 内的克隆、构建产物、下载、浏览器/工具状态会永久删除；恢复时只自动重建空目录，不会重建这些内容。只有确认这些临时内容可丢弃时才应开启。
+
+Dashboard 与 CLI 使用同一套校验，保存只改配置，不重启 daemon：
+
+```bash
+botmux session-tmp status
+botmux session-tmp root /data00/session-tmp
+botmux session-tmp idle-max-days 30
+# 恢复默认目录 / 关闭休眠回收
+botmux session-tmp root --unset
+botmux session-tmp idle-max-days --unset
+```
+
+等价配置：
+
+```json
+{
+  "sessionTmpRoot": "/data00/session-tmp",
+  "sessionTmpIdleMaxDays": 30
+}
+```
 
 ## 暂态故障自动续跑 {#provider-recovery}
 

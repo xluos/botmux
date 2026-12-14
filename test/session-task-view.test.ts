@@ -78,8 +78,9 @@ describe('restoreFailed task semantics are consistent across column/tone/filter'
 });
 
 // Kimi 复审 P2-1：close→resume 生命周期里，客户端缓存经 session.update 浅合并
-// 会保留旧 restoreFailed:true；后端必须在 close/resume patch 中显式下发 null
-// 清除字段，Store 合并后标记为假值，失败文案不得在 active 会话上重现。
+// 会保留旧 restoreFailed:true；lifecycle patch 必须显式下发 null 清除字段
+// （resume 现在推送完整的 session.spawned 行，不再依赖 patch），Store 合并后
+// 标记为假值，失败文案不得在 active 会话上重现。
 describe('Store clears a stale restoreFailed marker via lifecycle patches', () => {
   it('applies restoreFailed:null on close and resume patches so the label cannot return', () => {
     const store = new Store();
@@ -102,7 +103,16 @@ describe('Store clears a stale restoreFailed marker via lifecycle patches', () =
   });
 });
 
-// PR #4053 后续：previous_turn 等待按实际投递回执 + CLI 能力拆成
+describe('sessionWaitingText queued CLI input', () => {
+  it('shows queued input instead of an unqualified idle label', () => {
+    const waiting = { reason: 'cli_input' as const, sinceMs: 1_000, observedAtMs: 5_000, elapsedSeconds: 4 };
+    expect(sessionWaitingText(waiting, 5_000))
+      .toBe(`${t('sessions.wait.cli_input')} · ${t('sessions.wait.elapsed', { seconds: 4 })}`);
+    expect(sessionTaskStatusText({ status: 'idle', inputPending: true, waiting }, 5_000))
+      .toBe(`${t('sessions.wait.cli_input')} · ${t('sessions.wait.elapsed', { seconds: 4 })}`);
+  });
+});
+
 // Pending / Steer / Queued 三个精确状态，Dashboard 表格徽标与看板卡片行共用
 // sessionWaitingText，且 0 秒首拍不拼接计时前缀。
 describe('sessionWaitingText previous_turn dispatch states', () => {

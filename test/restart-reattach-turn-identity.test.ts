@@ -25,6 +25,7 @@ import { isHumanInboundTurnId, pickTurnReplyTarget } from '../src/core/reply-tar
 import { isPersonActorTurnId, isRunAsTurnId } from '../src/core/workflow-event-turn.js';
 import { prepareScheduledRecoveryRun } from '../src/core/scheduled-send.js';
 import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
+import { hasConfiguredBotOwnerAttestation } from '../src/core/bot-actor-owner-actor.js';
 import { SessionController } from '../src/core/session-controller.js';
 import { trackTurnIdentityPublication } from '../src/core/turn-cli-identity.js';
 import { identityDecisionTurnIsLive } from '../src/core/worker-pool.js';
@@ -102,6 +103,10 @@ function restartedWorld(turnId: string, opts: { endedBeforeRestart?: boolean } =
       triggerUserAuth: { enabled: true, tools: ['lark-cli', 'bytedcli'] } } }),
     identityStorageModelForDaemonSession: (session: any) => session.reportedIdentityModel?.model ?? 'single',
     parseScheduledTurnId, isHumanInboundTurnId, isPersonActorTurnId, isRunAsTurnId, identityDecisionTurnIsLive, trackTurnIdentityPublication, prepareScheduledRecoveryRun,
+    // R3's prepareTurnCliIdentity calls this host-attestation predicate; the
+    // extracted function runs against this injected scope (refresh is mocked).
+    hasConfiguredBotOwnerAttestation,
+    bindHostedTurnSource: () => {},
     scheduleAuthorityStore: { getRecord: () => ({ kind: 'direct', state: 'active',
       task: { id: 'daily_report', larkAppId: appId, chatId: 'oc_chat' } }) },
     scheduler: { admitManualRunTurn: () => false },
@@ -129,6 +134,7 @@ function restartedWorld(turnId: string, opts: { endedBeforeRestart?: boolean } =
     sessionCliId: () => 'claude-code', logger: daemon.logger, t: 'restart-identity', sameWorker, sameTrustedPrincipal,
     currentGatewayCallerOpenId: () => undefined, currentTurnProcessIdentities: () => ['222:cliStart'],
     noteTurnDispatchAttempt: vi.fn(), ensureAutomaticTaskContinuationLease: vi.fn(),
+    hostedTurnProvenance: { bind: vi.fn(), bindMessage: vi.fn(), releaseTurn: vi.fn() },
     cb: { onManagedTurnOrigin: (session: any, id: string) => { restores.push(restoreTurnCliIdentity(session, id)); } } };
   hostEnv.handleLegacyWorkerMessage = loadWorkerPoolClosure('handleLegacyWorkerMessage', hostEnv);
   const host = loadWorkerPoolClosure<(message: any) => Promise<void>>('handleWorkerMessage', hostEnv);

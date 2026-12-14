@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { openTopicIndex, syncTopicIndex, topicIndexPath } from '../src/services/topic-search/index-store.js';
+import { hydrateDocumentRelations, openTopicIndex, syncTopicIndex, topicIndexPath } from '../src/services/topic-search/index-store.js';
 import { searchTopics, showTopic } from '../src/services/topic-search/query.js';
 import { docSchema } from '../src/services/topic-search/documents.js';
 import { createSession, init, updateSession } from '../src/services/session-store.js';
@@ -13,7 +13,7 @@ import * as groupReader from '../src/services/topic-search/group-context.js';
 import * as outputReader from '../src/services/topic-search/output-journal.js';
 import { _resetGroupContextStoreForTest, groupContextDbPath, markGroupContextMessageDeleted,
   pruneGroupContext, upsertGroupContextMessage } from '../src/services/group-context-store.js';
-import { OutputDeliveryJournal } from '../src/services/output-delivery-journal.js';
+import { OutputDeliveryJournal, type OutputDeliveryRecord } from '../src/services/output-delivery-journal.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
@@ -49,7 +49,7 @@ function group(text: string,messageId = 'om_message',extra: { msgType?: string; 
 }
 function documents() {
   const db = openTopicIndex(dataDir,{ readOnly: true });
-  try { return db.prepare('SELECT * FROM docs ORDER BY id').all().map(row => docSchema.parse(row)); }
+  try { return hydrateDocumentRelations(db, db.prepare('SELECT * FROM docs ORDER BY id').all().map(row => docSchema.parse(row))); }
   finally { db.close(); }
 }
 
@@ -129,20 +129,27 @@ describe('topic index synchronization and merge', () => {
         inbound(`om_race_${queue}_${row}`,'rebuild race queue')));
     }
     journal = new OutputDeliveryJournal(dataDir,app);
-    for (let i = 0; i < 2001; i++) {
-      const snapshot = outputSnapshot(app,{ type: 'final_output',sessionId: own.sessionId,
-        turnId: `turn_race_${i}`,lastUuid: `uuid_race_${i}`,content: `final answer ${i}` });
-      journal.accept(snapshot,{ kind: 'im',context: { target: { mode: 'thread',rootMessageId: 'om_root' } },
-        chatId: 'oc_chat',chatType: 'group' });
-      journal.claim(snapshot.id,'owner');
-      journal.complete(snapshot.id,'owner',{ status: 'delivered',messageId: `om_final_race_${i}` });
-    }
+    // Seed two real pages in one transaction to avoid 6,003 durable commits before sync starts.
+    const db = openDatabaseSyncOrThrow(journal.filename);
+    try {
+      db.exec('BEGIN');
+      const insert = db.prepare("INSERT INTO outputs(id,session_id,turn_id,value,state,created_at,updated_at) VALUES(?,?,?,?,'settled',?,?)");
+      for (let i = 0; i < 2001; i++) {
+        const snapshot = outputSnapshot(app,{ type: 'final_output',sessionId: own.sessionId,
+          turnId: `turn_race_${i}`,lastUuid: `uuid_race_${i}`,content: `final answer ${i}` });
+        const record: OutputDeliveryRecord = { ...snapshot,state: 'settled',
+          sink: { kind: 'im',context: { target: { mode: 'thread',rootMessageId: 'om_root' } },chatId: 'oc_chat',chatType: 'group' },
+          receipt: { status: 'delivered',messageId: `om_final_race_${i}` } };
+        insert.run(snapshot.id,own.sessionId,snapshot.output.turnId,JSON.stringify(record),snapshot.createdAt,snapshot.createdAt);
+      }
+      db.exec('COMMIT');
+    } finally { db.close(); }
     const readPage = outputReader.readOutputJournalPage;
     let rebuild: ReturnType<typeof syncTopicIndex> | undefined;
     let scheduled = false;
     vi.spyOn(outputReader,'readOutputJournalPage').mockImplementation((...args) => {
       const page = readPage(...args);
-      if (!scheduled) {
+      if (!scheduled && page.hasMore) {
         scheduled = true;
         setImmediate(() => { rebuild = syncTopicIndex(dataDir,{ rebuild: true }); });
       }
@@ -243,6 +250,41 @@ describe('topic index synchronization and merge', () => {
     expect(documents().find(doc => doc.message_id === 'om_late_1')).toMatchObject({ related_session_ids: null });
   });
 
+  it('updates relation metadata in place without rebuilding the FTS row when text is unchanged', async () => {
+    session('om_target');
+    jsonl('queues/om_source.jsonl',[
+      { messageId: 'om_link', content: 'stable link body', rootId: 'om_target', chatId: 'oc_target', createTime: 1000, senderType: 'user' },
+      { messageId: 'om_other', content: 'untouched other body', rootId: 'om_target', chatId: 'oc_target', createTime: 2000, senderType: 'user' },
+    ]);
+    await syncTopicIndex(dataDir);
+    const beforeLink = documents().find(doc => doc.message_id === 'om_link');
+    const beforeOther = documents().find(doc => doc.message_id === 'om_other');
+    expect(beforeLink).toMatchObject({ anchor: 'om_target', related_session_ids: null });
+    expect(beforeOther?.id).toBeGreaterThan(beforeLink!.id);
+    const ftsRowidsForStableTerm = (): number[] => {
+      const db = openTopicIndex(dataDir,{ readOnly: true });
+      try {
+        return db.prepare("SELECT rowid FROM docs_fts WHERE docs_fts MATCH 'stable' ORDER BY rowid").all()
+          .map(raw => z.object({ rowid: z.number() }).parse(raw).rowid);
+      } finally { db.close(); }
+    };
+    expect(ftsRowidsForStableTerm()).toEqual([beforeLink!.id]);
+
+    const source = session('om_source');
+    await syncTopicIndex(dataDir);
+
+    const afterLink = documents().find(doc => doc.message_id === 'om_link');
+    expect(afterLink?.id).toBe(beforeLink!.id);
+    expect(afterLink).toMatchObject({ anchor: 'om_target', related_session_ids: [source.sessionId], lark_app_id: app });
+    // The higher-id untouched row stays in place too; the previous delete+insert
+    // rebuild would have allocated om_link a fresh id above om_other.
+    expect(documents().find(doc => doc.message_id === 'om_other')?.id).toBe(beforeOther!.id);
+    expect(ftsRowidsForStableTerm()).toEqual([beforeLink!.id]);
+    const visible = searchTopics(dataDir,{ query: 'stable link' },[],{ visibleSessionIds: new Set([source.sessionId]) }).results[0];
+    expect(visible).toMatchObject({ anchor: 'om_target' });
+    expect(visible.relatedSessions?.map(item => item.sessionId)).toEqual([source.sessionId]);
+  });
+
   it('preserves every app link when a non-first source store is unreadable', async () => {
     const appA = 'cli_multi_a'; const appB = 'cli_multi_b';
     init(appA); const sourceA = createSession('oc_source','om_source','source A','group','thread');
@@ -318,6 +360,8 @@ describe('topic index synchronization and merge', () => {
     jsonl(`turn-sends/${own.sessionId}.jsonl`,[{ sessionId: own.sessionId,messageId: 'om_reply',sentAtMs: 2000,previewText: 'reply body' }]);
     const pending = group('group body');
     await syncTopicIndex(dataDir);
+    const replyDocBefore = documents().find(doc => doc.message_id === 'om_reply');
+    expect(replyDocBefore).toMatchObject({ anchor: 'om_fallback' });
     const db = openTopicIndex(dataDir);
     const sql = "SELECT id,kind,anchor FROM entries WHERE kind IN ('reply','final') ORDER BY kind";
     const rowSchema = z.object({ id: z.number(),kind: z.string(),anchor: z.string() });
@@ -344,6 +388,10 @@ describe('topic index synchronization and merge', () => {
         .toEqual(before.map(row => ({ ...row,anchor: 'om_root' })));
     } finally { check.close(); }
     expect(documents().find(doc => doc.kind === 'group')?.anchor).toBe('om_root');
+    // The metadata-only fast path moves the reply doc's anchor in place and keeps its id.
+    const replyDocAfter = documents().find(doc => doc.message_id === 'om_reply');
+    expect(replyDocAfter?.id).toBe(replyDocBefore?.id);
+    expect(replyDocAfter).toMatchObject({ anchor: 'om_root' });
   });
 
   it('keeps explicit reply/final targets through merges and later source-session metadata changes', async () => {

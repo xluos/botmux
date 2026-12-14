@@ -1,3 +1,4 @@
+import { isInternalTaskAuthorityContext } from '../services/internal-task-authority.js';
 import { isWebhookCredentialTurn } from '../core/workflow-event-turn.js';
 import { loopbackFetchImpl } from '../core/loopback-fetch.js';
 import { isBytedcliIdentityRegion, type BytedcliIdentityRegion } from '../platform/bytedcli-grant-regions.js';
@@ -180,9 +181,15 @@ export type IdentityRefusalReason = typeof IDENTITY_REFUSAL_REASONS[number];
  *  (`current_execution_unverified`, `identity_material_unavailable`,
  *  `current_execution_route_unavailable`); `reason` names the failing step. */
 export class CurrentExecutionIdentityError extends Error {
-  constructor(readonly code: string, readonly reason: IdentityRefusalReason, options?: { cause?: unknown }) {
+  readonly authorizeUrl?: string;
+  constructor(
+    readonly code: string,
+    readonly reason: IdentityRefusalReason,
+    options?: { cause?: unknown; authorizeUrl?: string },
+  ) {
     super(code, options);
     this.name = 'CurrentExecutionIdentityError';
+    if (options?.authorizeUrl) this.authorizeUrl = options.authorizeUrl;
   }
 }
 
@@ -191,6 +198,30 @@ function refusalReason(body: unknown): IdentityRefusalReason {
     ? (body as Record<string, unknown>).reason : undefined;
   return typeof reason === 'string' && (IDENTITY_REFUSAL_REASONS as readonly string[]).includes(reason)
     ? reason as IdentityRefusalReason : 'unspecified';
+}
+
+const AUTHORIZE_URL_REASONS = new Set<IdentityRefusalReason>([
+  'bytecloud_region_authorization_required',
+  'codebase_grant_authorization_required',
+]);
+
+/** Accept only a generic, token-free http(s) credentials page URL on the two
+ *  platform re-authorization refusal reasons. */
+function refusalAuthorizeUrl(body: unknown, reason: IdentityRefusalReason): string | undefined {
+  if (!AUTHORIZE_URL_REASONS.has(reason)) return undefined;
+  const raw = body && typeof body === 'object' && !Array.isArray(body)
+    ? (body as Record<string, unknown>).authorizeUrl : undefined;
+  if (typeof raw !== 'string' || !raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:')
+      || parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return undefined;
+    }
+    return parsed.href;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Fetch the identity env BODY for the tool, proven by loopback process
@@ -258,11 +289,70 @@ export async function resolveCurrentExecutionIdentity(options: {
   if (response.status === 404) {
     throw new CurrentExecutionIdentityError('identity_material_unavailable', 'identity_material_unavailable');
   }
-  if (!response.ok) throw new CurrentExecutionIdentityError('current_execution_unverified', refusalReason(body));
+  if (!response.ok) {
+    const reason = refusalReason(body);
+    const authorizeUrl = refusalAuthorizeUrl(body, reason);
+    throw new CurrentExecutionIdentityError('current_execution_unverified', reason,
+      authorizeUrl ? { authorizeUrl } : undefined);
+  }
   if (!isCurrentExecutionIdentityDocument(body)
     || body.sessionId !== options.sessionId || body.larkAppId !== options.larkAppId
     || body.tool !== options.tool) {
     throw new CurrentExecutionIdentityError('current_execution_unverified', 'response_mismatch');
   }
   return body;
+}
+
+/** Separate opt-in endpoint: old execution-document parsers reject unknown fields.
+ * The daemon resolves the socket peer's current worker, never an actor in body. */
+export const CURRENT_INTERNAL_TASK_AUTHORITY_SCHEMA = 'botmux.current-internal-task-authority.v1' as const;
+export const CURRENT_INTERNAL_TASK_AUTHORITY_ROUTE = '/api/current-internal-task-authority';
+export type CurrentInternalTaskAuthorityDocument = {
+  schema: typeof CURRENT_INTERNAL_TASK_AUTHORITY_SCHEMA;
+  larkAppId: string; sessionId: string; turnId: string; workerGeneration: number;
+} & ({ status: 'ordinary' } | { status: 'internal'; authority: import('../services/internal-task-authority.js').InternalTaskAuthorityContext });
+export function isCurrentInternalTaskAuthorityDocument(value: unknown): value is CurrentInternalTaskAuthorityDocument {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const d = value as Record<string, unknown>;
+  if (d.schema !== CURRENT_INTERNAL_TASK_AUTHORITY_SCHEMA || !identifier(d.larkAppId) || !identifier(d.sessionId)
+    || !identifier(d.turnId) || !positive(d.workerGeneration)) return false;
+  if (d.status === 'ordinary') return Object.keys(d).every(key => ['schema', 'status', 'larkAppId', 'sessionId', 'turnId', 'workerGeneration'].includes(key));
+  if (d.status !== 'internal' || !isInternalTaskAuthorityContext(d.authority)
+    || !Object.keys(d).every(key => ['schema', 'status', 'larkAppId', 'sessionId', 'turnId', 'workerGeneration', 'authority'].includes(key))) return false;
+  return d.authority.status === 'blocked' || (d.authority.executor.appId === d.larkAppId
+    && d.authority.executor.sessionId === d.sessionId && d.authority.executor.turnId === d.turnId
+    && d.authority.executor.workerGeneration === d.workerGeneration);
+}
+export async function resolveCurrentInternalTaskAuthority(options: {
+  ipcPort: number; sessionId: string; larkAppId: string; fetchImpl?: typeof fetch;
+}): Promise<CurrentInternalTaskAuthorityDocument> {
+  if (!Number.isSafeInteger(options.ipcPort) || options.ipcPort <= 0 || options.ipcPort > 65535
+    || !identifier(options.sessionId) || !identifier(options.larkAppId)) throw new Error('internal_task_execution_unverified');
+  const response = await (options.fetchImpl ?? loopbackFetchImpl)(`http://127.0.0.1:${options.ipcPort}${CURRENT_INTERNAL_TASK_AUTHORITY_ROUTE}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: options.sessionId }),
+    redirect: 'error', signal: AbortSignal.timeout(5000),
+  });
+  const body: unknown = await response.json();
+  if (!response.ok || !isCurrentInternalTaskAuthorityDocument(body) || body.sessionId !== options.sessionId || body.larkAppId !== options.larkAppId) {
+    throw new Error('internal_task_execution_unverified');
+  }
+  // Blocked is intentionally preserved, not collapsed into ordinary or a retry
+  // against another identity provider. Only the trusted host may say ordinary.
+  return body;
+}
+
+/** Separate opt-in CLI contract consumed by identity adapters. Failed proofs are
+ * machine-readable denials, never a request to try a different default actor. */
+export async function cmdCurrentInternalExecution(args: string[], context: () => { ipcPort: number; sessionId: string; larkAppId: string },
+  options: { fetchImpl?: typeof fetch; write?: (text: string) => void } = {}): Promise<number> {
+  const write = options.write ?? (text => { process.stdout.write(text); });
+  try {
+    if (args.length !== 2 || args[0] !== 'internal' || args[1] !== '--json') throw new Error('invalid_internal_execution_args');
+    const document = await resolveCurrentInternalTaskAuthority({ ...context(), fetchImpl: options.fetchImpl });
+    write(`${JSON.stringify(document)}\n`);
+    return document.status === 'internal' && document.authority.status === 'blocked' ? 2 : 0;
+  } catch {
+    write(`${JSON.stringify({ schema: CURRENT_INTERNAL_TASK_AUTHORITY_SCHEMA, status: 'blocked', error: 'internal_task_execution_unverified' })}\n`);
+    return 2;
+  }
 }

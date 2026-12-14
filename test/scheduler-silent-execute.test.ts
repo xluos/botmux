@@ -30,7 +30,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
-import { setScheduleAuthorityStore } from '../src/core/scheduler.js';
+import { setScheduleAuthorityStore, updateTask } from '../src/core/scheduler.js';
 import { isSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
 import { scheduledTaskTurnOpen } from '../src/core/scheduled-send.js';
 import { turnDispatchedAt } from '../src/core/turn-outcome.js';
@@ -48,6 +48,7 @@ vi.mock('../src/services/schedule-store.js', async (importOriginal) => ({
   getTask: (...a: any[]) => scheduleStoreGetTaskMock(...a),
 }));
 vi.mock('../src/services/session-store.js', () => ({
+  hasInternalTaskSessionBinding: (s: Session) => Object.hasOwn(s, 'internalTask'),
   findActiveThreadSessionsByChat: (chatId: string) => findActiveThreadSessionsByChatMock(chatId),
   registerSessionBridgeSendMarkerCleanupFence: vi.fn(),
   cleanupSessionBridgeSendMarkers: vi.fn(),
@@ -103,6 +104,7 @@ vi.mock('../src/im/lark/client.js', () => ({
   resolveCurrentChatBotOpenIdsByLarkAppIds: vi.fn(async () => ({ ok: true, openIds: [] })),
   addChatGrant: vi.fn(async () => ({ ok: true })),
   removeChatGrant: vi.fn(async () => ({ ok: true })),
+  resolveAllowedUsersWithMap: vi.fn(async (_app: string, users: string[]) => ({ map: new Map(users.map(user => [user, user])) })),
   UserTokenMissingError: class extends Error {},
   getMessageChatId: vi.fn(),
 }));
@@ -235,7 +237,7 @@ import { executeScheduledTask, rememberLastCliInput, restoreActiveSessions } fro
 import { createTaskWithOptionalPrecondition, updateTaskWithOptionalPrecondition } from '../src/core/schedule-precondition-config.js';
 import { executeScheduledTaskWithPrecondition } from '../src/services/schedule-precondition-gate.js';
 import { recordDispatchInputCommit, foldableChatSessionAppIds } from '../src/core/dispatch.js';
-import { sessionKey } from '../src/core/types.js';
+import { sessionKey, sessionAnchorId, storedSessionAnchorId } from '../src/core/types.js';
 import { writeDeferredTopicBinding, removeDeferredTopicBinding } from '../src/core/deferred-topic-binding.js';
 import { config } from '../src/config.js';
 import { assistantOwnerStorePath, setAssistantOwner } from '../src/services/assistant-owner-store.js';
@@ -313,6 +315,55 @@ beforeEach(() => {
   delete (BOT.config as typeof BOT.config & { regularGroupReplyMode?: string }).regularGroupReplyMode;
 });
 
+describe('personal result task execution', () => {
+  it('applies an explicit placement edit to the next run despite an older result route position', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-13T00:00:00Z'));
+      const task = baseTask({ id: 'abcdef12', executionPosition: 'task',
+        resultDelivery: { users: ['ou_a'], chats: [], position: 'task' } });
+      expect(updateTask(task.id, { executionPosition: 'new-topic' })).toMatchObject({ ok: true });
+      const updated = scheduleTasks.get(task.id)!;
+      vi.setSystemTime(new Date(Date.now() + 30_000));
+      const active = new Map<string, DaemonSession>();
+      await executeScheduledTask(updated, active, refreshCliVersion, undefined,
+        { runId: 'run-edit', turnId: 'schedule:abcdef12:00000000-0000-4000-8000-000000000001' });
+      const ds = [...active.values()][0]!;
+      expect(ds.session.scheduledRun?.resultDelivery?.position).toBe('new-topic');
+      expect(ds.chatId).toBe('schedule-private:abcdef12:00000000-0000-4000-8000-000000000001');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['top-level', 'new-topic', 'task'] as const)('executes once for two recipients and restores the %s virtual anchor', async position => {
+    const active = new Map<string, DaemonSession>();
+    await executeScheduledTask(baseTask({ executionPosition: position,
+      resultDelivery: { users: ['ou_a', 'ou_b'], chats: [] } }), active, refreshCliVersion,
+      undefined, { runId: 'personal-run' });
+    expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+    expect(sendMessageMock).not.toHaveBeenCalled();
+    expect(replyMessageMock).not.toHaveBeenCalled();
+    expect(getChatModeMock).not.toHaveBeenCalled();
+    const [key, ds] = [...active.entries()][0]!;
+    expect(key).toBe(sessionKey(sessionAnchorId(ds), APP));
+    expect(key).toBe(sessionKey(storedSessionAnchorId(ds.session), APP));
+    expect(ds.session.chatId).toBe(sessionAnchorId(ds));
+    expect(ds.session.scheduledRun?.resultDelivery).toEqual({ users: ['ou_a', 'ou_b'], chats: [], position });
+    expect(ds.session.deferredScheduleRun).toBeUndefined();
+  });
+
+  it('keeps two private tasks in separate execution conversations', async () => {
+    const active = new Map<string, DaemonSession>();
+    const first = baseTask({ executionPosition: 'task', resultDelivery: { users: ['ou_a'], chats: [] } });
+    await executeScheduledTask(first, active, refreshCliVersion, undefined, { runId: 'first' });
+    await executeScheduledTask({ ...first, id: 'task0002' }, active, refreshCliVersion, undefined, { runId: 'second' });
+    const sessions = [...active.values()].map(ds => ds.session);
+    expect(sessions).toHaveLength(2);
+    expect(new Set(sessions.map(storedSessionAnchorId)).size).toBe(2);
+    expect(new Set(sessions.map(session => session.chatId)).size).toBe(2);
+    expect(forkWorkerMock).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe('retained-topic scheduled send policy', () => {
   it.each(['TOPIC_SEND_BLOCKED', 'TOPIC_SEND_CHECK_FAILED', 'network'] as const)(
     'does not escape into a new topic or start a worker after %s under stop', async kind => {
@@ -385,6 +436,32 @@ describe('executeScheduledTask — silent thread fire', () => {
     expect(prepareTurnIdentity).toHaveBeenCalledWith(
       expect.objectContaining({ session: expect.objectContaining({ sessionId: 'sess-1' }) }),
       expect.stringMatching(/^schedule:task0001:/),
+    );
+  });
+
+  it('persists an exact frozen reply target for fresh and continued fixed-topic turns', async () => {
+    const active = new Map<string, DaemonSession>();
+    const task = baseTask({ rootMessageId: ROOT, scope: 'thread',
+      ownerOpenId: 'ou_creator', ownerUnionId: 'on_creator', creatorLarkAppId: APP });
+    await executeScheduledTask(task, active, refreshCliVersion);
+    const ds = active.get(sessionKey(ROOT, APP))!;
+    const firstTurnId = forkedTurnId();
+    expect(ds.session.turnReplyContexts?.[firstTurnId]).toEqual({
+      target: { mode: 'thread', rootMessageId: ROOT },
+    });
+    expect(store.get(ds.session.sessionId)?.turnReplyContexts?.[firstTurnId]).toEqual(
+      ds.session.turnReplyContexts?.[firstTurnId],
+    );
+
+    await executeScheduledTask(task, active, refreshCliVersion);
+    const secondFork = forkWorkerMock.mock.calls.at(-1)!;
+    const secondTurnId = (typeof secondFork[2] === 'string' ? secondFork[2] : secondFork[2].turnId) as string;
+    expect(secondTurnId).not.toBe(firstTurnId);
+    expect(ds.session.turnReplyContexts?.[secondTurnId]).toEqual({
+      target: { mode: 'thread', rootMessageId: ROOT },
+    });
+    expect(store.get(ds.session.sessionId)?.turnReplyContexts?.[secondTurnId]).toEqual(
+      ds.session.turnReplyContexts?.[secondTurnId],
     );
   });
 
@@ -2222,28 +2299,26 @@ describe('independent PR2 round2 schedule admission', () => {
   });
 });
 
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { precheckTraexRuntime as realRuntimePrecheck, computeTraexInstallSignature } from '../src/services/traex-runtime-gate.js';
-import { resolveTraexRuntimeDomain } from '../src/services/traex-runtime-domain.js';
-import { acquireTraexRuntimeStart } from '../src/services/traex-runtime-registry.js';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 
-/** Make the shared-domain registry unreadable at its relocated path. The old
- *  in-skills file is no longer read, so fixtures must target the coordination
- *  root (which resolve creates). */
-function writeBrokenTraexRegistry(traeHome: string): void {
-  mkdirSync(join(traeHome, 'skills'), { recursive: true });
-  const resolved = resolveTraexRuntimeDomain(traeHome);
-  if (resolved.kind !== 'ready') throw new Error(`domain not ready: ${resolved.reason}`);
-  writeFileSync(resolved.domain.registryPath, '{broken');
+/** Plant malformed legacy registry files at both historical locations. */
+function writeBrokenTraexRegistry(traeHome: string): string[] {
+  const metadata = join(traeHome, '.botmux-traex-runtime');
+  const skills = join(traeHome, 'skills');
+  mkdirSync(metadata, { recursive: true });
+  mkdirSync(skills, { recursive: true });
+  const files = [join(metadata, 'legacy-domain.json'), join(skills, '.botmux-traex-runtime.json')];
+  for (const file of files) writeFileSync(file, '{broken');
+  return files;
 }
-describe('independent PR2 round2 unknown schedule gate', () => {
-  it('keeps a run waiting when the actual registry cannot be read', async () => {
+describe('legacy runtime residue does not block scheduling', () => {
+  it('dispatches a previously parked run and leaves legacy registry bytes untouched', async () => {
     const isolated = mkdtempSync(join(tmpdir(), 'pr2-schedule-unknown-'));
     const home = join(isolated, 'home');
     const release = join(isolated, 'release');
     mkdirSync(join(home, 'skills'), { recursive: true });
     mkdirSync(release);
-    writeBrokenTraexRegistry(home);
+    const residue = writeBrokenTraexRegistry(home);
     writeFileSync(join(release, 'traex'), 'fake-executable');
     const priorHome = process.env.TRAE_HOME;
     const priorId = BOT.config.cliId;
@@ -2252,14 +2327,19 @@ describe('independent PR2 round2 unknown schedule gate', () => {
       process.env.TRAE_HOME = home;
       BOT.config.cliId = 'traex';
       (BOT.config as any).cliPathOverride = join(release, 'traex');
-      expect(realRuntimePrecheck({ traeHome: home, releaseDir: release }).state).toBe('unknown');
+      const parked = baseTask({ rootMessageId: ROOT, scope: 'thread', silent: true });
+      parked.deferredRun = {
+        runId: 'run-unknown', since: '2026-01-01T00:00:00.000Z', reason: 'traex_runtime',
+        targets: { [CHAT]: 'waiting' }, targetTurnIds: { [CHAT]: 'schedule:task0001:unknown' },
+      };
       const outcome = await executeScheduledTask(
-        baseTask({ rootMessageId: ROOT, scope: 'thread', silent: true }),
+        parked,
         new Map(), refreshCliVersion, undefined,
         { runId: 'run-unknown', turnId: 'schedule:task0001:unknown' },
       );
-      expect(outcome).toBe('deferred');
-      expect(forkWorkerMock).not.toHaveBeenCalled();
+      expect(outcome).toBe('dispatched');
+      expect(forkWorkerMock).toHaveBeenCalledOnce();
+      for (const file of residue) expect(readFileSync(file, 'utf8')).toBe('{broken');
     } finally {
       if (priorHome === undefined) delete process.env.TRAE_HOME;
       else process.env.TRAE_HOME = priorHome;
@@ -2285,8 +2365,8 @@ describe('independent PR2 r3 deferred retry', () => {
   });
 });
 
-describe('independent PR2 r3 per-bot schedule domain', () => {
-  it('does not report dispatched when the target bot cache is unreadable but ambient cache is free', async () => {
+describe('per-bot legacy runtime residue', () => {
+  it('dispatches through the target bot even when its legacy registry is unreadable', async () => {
     const isolated = mkdtempSync(join(tmpdir(), 'pr2-schedule-bot-domain-'));
     const targetHome = join(isolated, 'target-home');
     const ambientHome = join(isolated, 'ambient-home');
@@ -2302,15 +2382,13 @@ describe('independent PR2 r3 per-bot schedule domain', () => {
       BOT.config.cliId = 'traex';
       (BOT.config as any).cliPathOverride = join(release, 'traex');
       (BOT.config as any).env = {TRAE_HOME:targetHome};
-      expect(realRuntimePrecheck({ traeHome: targetHome, releaseDir: release }).state).toBe('unknown');
-      expect(realRuntimePrecheck({ traeHome: ambientHome, releaseDir: release }).state).toBe('free');
       const result = await executeScheduledTask(
         baseTask({rootMessageId:ROOT, scope:'thread', silent:true}),
         new Map(), refreshCliVersion, undefined,
         {runId:'run-bot-cache', turnId:'schedule:task0001:bot-cache'},
       );
-      expect(result).toBe('deferred');
-      expect(forkWorkerMock).not.toHaveBeenCalled();
+      expect(result).toBe('dispatched');
+      expect(forkWorkerMock).toHaveBeenCalledOnce();
     } finally {
       if (priorHome === undefined) delete process.env.TRAE_HOME; else process.env.TRAE_HOME = priorHome;
       Object.assign(BOT.config, prior);
@@ -2345,7 +2423,7 @@ describe('independent PR2 r7 actual session runtime classification', () => {
       (BOT.config as any).cliPathOverride = join(release, 'traex');
       (BOT.config as any).env = {TRAE_HOME:targetHome};
       // The retained session froze a non-TRAE CLI; the bot default must not
-      // pull it into the TRAE shared-cache precheck.
+      // affect its scheduling path.
       const session: Session = {
         sessionId: 'sess-nontraex', chatId: CHAT, rootMessageId: ROOT, title: 'x',
         status: 'active', createdAt: '2026-01-01T00:00:00.000Z', cliId: 'claude-code',
@@ -2394,7 +2472,7 @@ describe('retained TRAE scheduling uses the actual session launch', () => {
     };
   }
 
-  it.each([true, false])('uses the frozen launcher classification, not the changed bot default (script=%s)', async script => {
+  it.each([true, false])('starts the retained session without classifying its launcher again (script=%s)', async script => {
     const isolated = mkdtempSync(join(tmpdir(), 'traex-frozen-launcher-'));
     const home = join(isolated, 'home');
     const selectedPath = join(isolated, 'selected');
@@ -2413,8 +2491,8 @@ describe('retained TRAE scheduling uses the actual session launch', () => {
       const outcome = await executeScheduledTask(
         baseTask({ rootMessageId: ROOT, scope: 'thread', silent: true }), active, refreshCliVersion,
       );
-      expect(outcome).toBe(script ? 'dispatched' : 'deferred');
-      expect(forkWorkerMock).toHaveBeenCalledTimes(script ? 1 : 0);
+      expect(outcome).toBe('dispatched');
+      expect(forkWorkerMock).toHaveBeenCalledOnce();
     } finally {
       Object.assign(BOT.config, prior);
       rmSync(isolated, { recursive: true, force: true });
@@ -2439,7 +2517,7 @@ describe('retained TRAE scheduling uses the actual session launch', () => {
     expect(forkWorkerMock).not.toHaveBeenCalled();
   });
 
-  it('cold-resume prechecks the session-frozen release A when the Bot now points at B', async () => {
+  it('cold-resumes the retained session when the Bot points at another release', async () => {
     const isolated = mkdtempSync(join(tmpdir(), 'pr2-session-release-'));
     const home = join(isolated, 'home');
     const releaseA = join(isolated, 'release-a');
@@ -2453,18 +2531,7 @@ describe('retained TRAE scheduling uses the actual session launch', () => {
       BOT.config.cliId = 'traex';
       (BOT.config as any).cliPathOverride = join(releaseB, 'traex');
       (BOT.config as any).env = { TRAE_HOME: home };
-      const domain = resolveTraexRuntimeDomain(home);
-      expect(domain.kind).toBe('ready');
-      if (domain.kind !== 'ready') return;
-      const signatureA = computeTraexInstallSignature(releaseA);
-      const started = await acquireTraexRuntimeStart(domain.domain, {
-        occupantId: 'runtime-a', comboKey: 'content-a',
-        ...(signatureA ? { installSignature: signatureA } : {}),
-        cliPid: process.pid, workerPid: process.pid, daemonPid: process.pid,
-      });
-      expect(started.decision).toBe('start');
-      expect(realRuntimePrecheck({ traeHome: home, releaseDir: releaseA }).state).toBe('compatible');
-      expect(realRuntimePrecheck({ traeHome: home, releaseDir: releaseB }).state).toBe('blocked');
+      writeBrokenTraexRegistry(home);
 
       const existing = retainedSession(join(releaseA, 'traex'), false);
       const active = new Map<string, DaemonSession>([[sessionKey(ROOT, APP), existing]]);
@@ -2480,7 +2547,7 @@ describe('retained TRAE scheduling uses the actual session launch', () => {
     }
   });
 
-  it('injects into a live worker without a new-exec precheck', async () => {
+  it('injects into a live worker while leaving legacy registry bytes untouched', async () => {
     const isolated = mkdtempSync(join(tmpdir(), 'pr2-live-no-precheck-'));
     const home = join(isolated, 'home');
     const releaseA = join(isolated, 'release-a');
@@ -2496,7 +2563,6 @@ describe('retained TRAE scheduling uses the actual session launch', () => {
       BOT.config.cliId = 'traex';
       (BOT.config as any).cliPathOverride = join(releaseB, 'traex');
       (BOT.config as any).env = { TRAE_HOME: home };
-      expect(realRuntimePrecheck({ traeHome: home, releaseDir: releaseA }).state).toBe('unknown');
       const existing = retainedSession(join(releaseA, 'traex'), true);
       const active = new Map<string, DaemonSession>([[sessionKey(ROOT, APP), existing]]);
       const outcome = await executeScheduledTask(
@@ -2512,46 +2578,13 @@ describe('retained TRAE scheduling uses the actual session launch', () => {
     }
   });
 
-  it('does not skip the runtime precheck for a pre-ready worker', async () => {
-    const isolated = mkdtempSync(join(tmpdir(), 'pr2-pre-ready-precheck-'));
-    const home = join(isolated, 'home');
-    const release = join(isolated, 'release');
-    mkdirSync(join(home, 'skills'), { recursive: true });
-    mkdirSync(release, { recursive: true });
-    writeBrokenTraexRegistry(home);
-    writeFileSync(join(release, 'traex'), 'release-a');
-    const prior = { cliId: BOT.config.cliId, cliPathOverride: BOT.config.cliPathOverride, env: (BOT.config as any).env };
-    try {
-      BOT.config.cliId = 'traex';
-      (BOT.config as any).cliPathOverride = join(release, 'traex');
-      (BOT.config as any).env = { TRAE_HOME: home };
-      const existing = retainedSession(join(release, 'traex'), true);
-      existing.workerReady = false;
-      const active = new Map<string, DaemonSession>([[sessionKey(ROOT, APP), existing]]);
-      expect(await executeScheduledTask(
-        baseTask({ rootMessageId: ROOT, scope: 'thread', silent: true }), active, refreshCliVersion,
-      )).toBe('deferred');
-      expect(sendWorkerInputMock).not.toHaveBeenCalled();
-      expect(forkWorkerMock).not.toHaveBeenCalled();
-
-      existing.workerReady = true;
-      expect(await executeScheduledTask(
-        baseTask({ rootMessageId: ROOT, scope: 'thread', silent: true }), active, refreshCliVersion,
-      )).toBe('dispatched');
-      expect(sendWorkerInputMock).toHaveBeenCalledOnce();
-    } finally {
-      Object.assign(BOT.config, prior);
-      rmSync(isolated, { recursive: true, force: true });
-    }
-  });
-
   it.each([
     ['wrapperCli', (session: Session) => { session.cliLaunchSnapshot!.wrapperCli = 'gateway traex'; }],
     ['forge-traex', (session: Session) => { session.cliLaunchSnapshot!.cliLaunchMode = 'forge-traex'; }],
     ['scratch', (session: Session) => { session.sandbox = 'scratch'; }],
     ['riff', (session: Session) => { session.backendType = 'riff'; }],
     ['mojo', (session: Session) => { session.backendType = 'mojo'; }],
-  ] as const)('skips an unreadable shared-domain precheck for %s', async (_label, mutate) => {
+  ] as const)('starts with legacy runtime residue for %s', async (_label, mutate) => {
     const isolated = mkdtempSync(join(tmpdir(), 'pr2-precheck-excluded-'));
     const home = join(isolated, 'home');
     const release = join(isolated, 'release');
@@ -2564,7 +2597,6 @@ describe('retained TRAE scheduling uses the actual session launch', () => {
       BOT.config.cliId = 'traex';
       (BOT.config as any).cliPathOverride = join(release, 'traex');
       (BOT.config as any).env = { TRAE_HOME: home };
-      expect(realRuntimePrecheck({ traeHome: home, releaseDir: release }).state).toBe('unknown');
       const existing = retainedSession(join(release, 'traex'), false);
       mutate(existing.session);
       const active = new Map<string, DaemonSession>([[sessionKey(ROOT, APP), existing]]);

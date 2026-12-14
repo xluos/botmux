@@ -9,14 +9,51 @@ import { minimaxQuestionnaireCursor, pendingMinimaxQuestionnaires, readMinimaxCo
 import { setTimeout as delay } from 'node:timers/promises';
 
 type Json = Record<string, any>;
+export type MinimaxUserInputMethod = 'elicitation/create' | 'session/request_permission';
+
 export interface MinimaxAcpOptions extends Omit<McodeExecOptions, 'onEvent'> {
   onSession?: (sessionId: string) => void;
   onUpdate?: (update: Json) => void;
-  onUserInput: (method: 'elicitation/create' | 'session/request_permission', params: Json, signal: AbortSignal) => Promise<unknown>;
+  onUserInput: (method: MinimaxUserInputMethod, params: Json, signal: AbortSignal) => Promise<unknown>;
   onInteractionPending?: (waiting: boolean) => void;
+  /** Optional low-level observer invoked for each raw chunk written to the ACP
+   *  subprocess's `stdin.write()`. Intended for diagnostics/tests asserting exact
+   *  write boundaries; zero overhead when omitted. */
+  onStdinWrite?: (chunk: string) => void;
 }
 
 const object = (v: unknown): v is Json => !!v && typeof v === 'object' && !Array.isArray(v);
+
+function selectModelOption(control: Json, requested: string, preferThinking = false): string {
+  const hash = requested.indexOf('#');
+  const model = hash < 0 ? requested : requested.slice(0, hash);
+  const variant = hash < 0 ? undefined : requested.slice(hash + 1);
+  const slash = model.indexOf('/');
+  if (variant === '' || slash < 1 || slash === model.length - 1) throw new Error('mcode_acp_model_invalid');
+
+  const option = Array.isArray(control.configOptions) ? control.configOptions.find(o => o?.id === 'model') : undefined;
+  const legacyPrefix = `m:${encodeURIComponent(model.slice(0, slash))}:${encodeURIComponent(model.slice(slash + 1))}:`;
+  const candidates: Json[] = Array.isArray(option?.options) ? option.options.filter((o: Json) => typeof o?.value === 'string'
+    && (o.value === model || o.value.startsWith(`${model}#`) || o.value.startsWith(legacyPrefix))) : [];
+  const matchesVariant = (candidate: Json, wanted: string) => {
+    const value = candidate.value;
+    if (value === `${model}#${wanted}` || value === `${legacyPrefix}v:${encodeURIComponent(wanted)}`) return true;
+    // New ACP omits the suffix when there is only one variant, but advertises it in metadata.
+    const nativeVariant = candidate._meta?.['minimax-code/model']?.variant;
+    return (value === model && nativeVariant === wanted)
+      || (wanted === 'none-thinking' && (value === `${legacyPrefix}v:` || (value === model && nativeVariant === '')));
+  };
+  const currentCandidate = candidates.find(candidate => candidate.value === option.currentValue);
+  const thinkingCandidate = candidates.find(candidate => matchesVariant(candidate, 'thinking'));
+  const selected = variant !== undefined
+    ? candidates.find(candidate => matchesVariant(candidate, variant))
+    : preferThinking
+      ? thinkingCandidate ?? currentCandidate ?? candidates[0]
+      : currentCandidate ?? thinkingCandidate ?? candidates[0];
+  if (!selected) throw new Error('mcode_acp_model_unavailable');
+  return selected.value;
+}
+
 // Bound retained data, not the cumulative history/tools drained over a long
 // turn. The caller's deadline and owned-process cancellation still bound work.
 const MAX_FRAME_BYTES = 8_000_000;
@@ -39,6 +76,36 @@ export function createMinimaxFrameReader(onLine: (line: string) => void | boolea
   };
 }
 
+/** Coalesce all pending interaction-cancel responses and `session/cancel`
+ *  into a single `stdin.write` call so mcode cannot act on an unparked
+ *  interaction before `session/cancel` reaches the pipe. */
+export function writeMinimaxCoalescedCancel(
+  stdin: { destroyed: boolean; writableEnded: boolean; write: (chunk: string) => unknown },
+  sessionId: string | undefined,
+  incoming: Map<number | string, MinimaxUserInputMethod>,
+  onStdinWrite?: (chunk: string) => void,
+): boolean {
+  const frames: string[] = [];
+  for (const [reqId, reqMethod] of incoming) {
+    const cancelResult = reqMethod === 'session/request_permission'
+      ? { outcome: { outcome: 'cancelled' } }
+      : { action: 'cancel' };
+    frames.push(`${JSON.stringify({ jsonrpc: '2.0', id: reqId, result: cancelResult })}\n`);
+  }
+  incoming.clear();
+  if (sessionId) {
+    // `session/cancel` is a JSON-RPC notification (MUST have no `id`).
+    frames.push(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } })}\n`);
+  }
+  if (!frames.length || stdin.destroyed || stdin.writableEnded) return false;
+  const payload = frames.join('');
+  stdin.write(payload);
+  if (onStdinWrite) {
+    try { onStdinWrite(payload); } catch { /* non-fatal diagnostic */ }
+  }
+  return true;
+}
+
 /** Wire client for mcode's ACP v1 NDJSON surface, with no new SDK dependency.
  * One owned process per Botmux turn; exact native session/resume preserves the
  * existing runner's queue and restart semantics. Model-only invocations keep
@@ -51,6 +118,12 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
   const lifetime = new AbortController();
   const inputSignal = AbortSignal.any([signal, lifetime.signal]);
   let sessionId: string | undefined;
+  let sessionPublished = false;
+  const publishSession = () => {
+    if (!sessionId || sessionPublished) return;
+    sessionPublished = true;
+    opts.onSession?.(sessionId);
+  };
   let prompting = false;
   let nativeRuntime = false;
   let success = false;
@@ -63,7 +136,9 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
   let nextMessage = false;
   let hardKill: ReturnType<typeof setTimeout> | undefined;
   const pending = new Map<number, { method: string; resolve: (value: Json) => void; reject: (error: Error) => void; timer?: ReturnType<typeof setTimeout> }>();
-  const incoming = new Set<number | string>();
+  const incoming = new Map<number | string, MinimaxUserInputMethod>();
+  let interactionPending = false;
+  let cancelSent = false;
   const nativeQuestions = new Set<string>();
   let questionnaireCursor: number | undefined;
   const dbPath = join(minimaxDataDir(env), 'v2', 'sqlite', 'runtime-state.sqlite');
@@ -84,9 +159,29 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
     kill('SIGTERM');
     hardKill ??= setTimeout(() => kill('SIGKILL'), 1000);
   };
+  const clearInteractionPending = () => {
+    if (!interactionPending) return;
+    interactionPending = false;
+    try { opts.onInteractionPending?.(false); } catch { /* non-fatal during teardown */ }
+  };
+  const writeStdin = (chunk: string) => {
+    child.stdin.write(chunk);
+    if (opts.onStdinWrite) {
+      try { opts.onStdinWrite(chunk); } catch { /* non-fatal diagnostic */ }
+    }
+  };
+  const writeCoalescedCancel = () => {
+    if (cancelSent || !sessionId || !prompting || failure || closing) return;
+    cancelSent = true;
+    try {
+      writeMinimaxCoalescedCancel(child.stdin, sessionId, incoming, opts.onStdinWrite);
+    } catch { /* process group below */ }
+    clearInteractionPending();
+  };
   const write = (message: Json) => {
     if (failure || closing || inputSignal.aborted) throw failure ?? new Error('mcode_acp_closed');
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+    if (child.stdin.destroyed || child.stdin.writableEnded) throw new Error('mcode_acp_transport_closed');
+    writeStdin(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
   };
   const request = (method: string, params: Json, timed = true): Promise<Json> => new Promise((resolve, reject) => {
     const id = nextId++;
@@ -107,26 +202,38 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
           return;
         }
         if (incoming.size >= 8) throw new Error('mcode_acp_too_many_questions');
-        incoming.add(id);
-        if (message.method === 'elicitation/create') {
+        const method = message.method as MinimaxUserInputMethod;
+        publishSession();
+        incoming.set(id, method);
+        if (method === 'elicitation/create') {
           if (nativeRuntime && questionnaireCursor === undefined) throw new Error('mcode ACP 本轮问卷启动边界不可读');
           const questions = pendingMinimaxQuestionnaires(dbPath, sessionId, questionnaireCursor, nativeRuntime);
           if (nativeRuntime && !questions.length) throw new Error('mcode ACP 缺少本轮原生问卷记录');
           for (const requestId of questions) nativeQuestions.add(requestId);
           if (nativeQuestions.size > 32) throw new Error('mcode_acp_too_many_native_questions');
         }
-        if (incoming.size === 1) opts.onInteractionPending?.(true);
-        void Promise.resolve().then(() => opts.onUserInput(message.method, params, inputSignal)).then(result => {
-          if (inputSignal.aborted || failure || closing || !prompting) return;
+        if (incoming.size === 1 && !interactionPending) {
+          interactionPending = true;
+          opts.onInteractionPending?.(true);
+        }
+        void Promise.resolve().then(() => opts.onUserInput(method, params, inputSignal)).then(result => {
+          if (inputSignal.aborted || failure || closing || !prompting || !incoming.has(id)) return;
           write({ id, result });
         }, error => {
+          if (inputSignal.aborted || failure || closing || cancelSent) return;
           // A failed/missing human answer must stop the turn. mcode may fall
           // back to a permission picker after an RPC error; never answer empty.
           fail(error instanceof Error ? error : new Error('mcode_acp_user_input_failed'));
         }).finally(() => {
-          incoming.delete(id);
-          if (!incoming.size) opts.onInteractionPending?.(false);
-        }).catch(error => fail(error instanceof Error ? error : new Error('mcode_acp_user_input_failed')));
+          if (incoming.delete(id) && !incoming.size && interactionPending) {
+            interactionPending = false;
+            opts.onInteractionPending?.(false);
+          }
+        }).catch(error => {
+          if (!inputSignal.aborted && !failure && !closing && !cancelSent) {
+            fail(error instanceof Error ? error : new Error('mcode_acp_user_input_failed'));
+          }
+        });
         return;
       }
       if (message.method !== 'session/update') return;
@@ -148,6 +255,7 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
         if (contentBytes > MINIMAX_FINAL_MAX_BYTES) throw new Error('mcode_acp_content_limit');
         content += update.content.text;
       } else if (update.sessionUpdate === 'tool_call') nextMessage = true;
+      if (['user_message_chunk', 'agent_message_chunk', 'agent_thought_chunk', 'tool_call'].includes(update.sessionUpdate)) publishSession();
       // Thoughts/raw tool inputs are never copied into the public reply.
       opts.onUpdate?.(update);
       return;
@@ -155,8 +263,16 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
     if (typeof message.id !== 'number' || !pending.has(message.id)) throw new Error('mcode_acp_response_unknown');
     const p = pending.get(message.id)!;
     pending.delete(message.id); clearTimeout(p.timer);
-    if (object(message.error)) p.reject(new Error(`mcode ACP: ${typeof message.error.message === 'string' ? message.error.message : 'request failed'}`));
-    else if (object(message.result)) p.resolve(message.result);
+    if (object(message.error)) {
+      const { code, data, message: detail } = message.error;
+      const cause = typeof detail === 'string' ? detail : 'request failed';
+      // An older runner may have saved a provisional ID. Don't replay a turn
+      // in a blank session: an absent ID can also mean the account changed.
+      const missingSession = (p.method === 'session/resume' || p.method === 'session/load')
+        && code === -32002 && data?.uri === sessionId;
+      p.reject(new Error(`mcode ACP: ${cause}${missingSession
+        ? '\n当前 mcode 找不到这条原生会话。请确认账号和数据目录；若无需旧上下文，关闭当前 BotMux 会话后新建会话再发送。' : ''}`));
+    } else if (object(message.result)) p.resolve(message.result);
     else p.reject(new Error('mcode_acp_result_invalid'));
   };
   const readFrames = createMinimaxFrameReader(line => {
@@ -175,9 +291,7 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
   child.on('error', () => fail(new Error('mcode_acp_spawn_failed')));
   child.once('close', () => { if (!closing) fail(new Error('mcode_acp_process_exited')); });
   const abort = () => {
-    if (sessionId && prompting && !failure && !closing) {
-      try { child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } })}\n`); } catch { /* process group below */ }
-    }
+    writeCoalescedCancel();
     fail(new Error('mcode_acp_aborted'));
   };
   signal.addEventListener('abort', abort, { once: true });
@@ -194,35 +308,19 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
       const method = object(init.agentCapabilities?.sessionCapabilities?.resume) ? 'session/resume' : 'session/load';
       control = await request(method, { sessionId, cwd: opts.cwd, mcpServers: [] });
       if (control.sessionId !== undefined && control.sessionId !== sessionId) throw new Error('mcode_acp_resume_mismatch');
+      publishSession();
     } else {
       control = await request('session/new', { cwd: opts.cwd, mcpServers: [] });
       if (typeof control.sessionId !== 'string' || !control.sessionId) throw new Error('mcode_acp_session_invalid');
       sessionId = control.sessionId;
     }
-    opts.onSession?.(sessionId!);
     const configure = async (configId: string, value: string) => {
       const option = Array.isArray(control.configOptions) ? control.configOptions.find((o: Json) => o.id === configId) : undefined;
       if (!option || !Array.isArray(option.options) || !option.options.some((o: Json) => o.value === value)) throw new Error(`mcode ACP 不支持配置 ${configId}=${value}`);
       if (option.currentValue !== value) control = await request('session/set_config_option', { sessionId, configId, value });
     };
     await configure('permissionMode', opts.permission === 'full' ? 'bypassPermissions' : 'auto');
-    if (opts.model) {
-      const hash = opts.model.indexOf('#');
-      const model = hash < 0 ? opts.model : opts.model.slice(0, hash);
-      const variant = hash < 0 ? undefined : opts.model.slice(hash + 1);
-      if (variant === '') throw new Error('mcode_acp_model_invalid');
-      const slash = model.indexOf('/');
-      if (slash < 1 || slash === model.length - 1) throw new Error('mcode_acp_model_invalid');
-      const prefix = `m:${encodeURIComponent(model.slice(0, slash))}:${encodeURIComponent(model.slice(slash + 1))}:`;
-      const option = control.configOptions?.find((o: Json) => o.id === 'model');
-      const candidates = option?.options?.filter((o: Json) => typeof o.value === 'string' && o.value.startsWith(prefix));
-      const selected = variant !== undefined
-        ? candidates?.find((o: Json) => o.value === `${prefix}v:${encodeURIComponent(variant)}`)
-        : candidates?.find((o: Json) => o.value === option.currentValue)
-          ?? candidates?.find((o: Json) => o.value.endsWith(':thinking')) ?? candidates?.[0];
-      if (!selected) throw new Error('mcode_acp_model_unavailable');
-      await configure('model', selected.value);
-    }
+    if (opts.model) await configure('model', selectModelOption(control, opts.model, Boolean(opts.effort)));
     if (opts.effort) await configure('thinkingEffort', opts.effort);
     const before = readMinimaxUsage(dbPath, sessionId!, true)?.tokens;
     questionnaireCursor = minimaxQuestionnaireCursor(dbPath, sessionId!);
@@ -230,6 +328,7 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
     const result = await request('session/prompt', { sessionId, prompt: [{ type: 'text', text: opts.content }] }, false);
     if (incoming.size || failure || inputSignal.aborted) throw failure ?? new Error('mcode_acp_question_incomplete');
     if (result.stopReason !== 'end_turn') throw new Error(`mcode ACP 执行未完成：${result.stopReason ?? 'unknown'}`);
+    publishSession();
     if (nativeQuestions.size) {
       for (;;) {
         inputSignal.throwIfAborted();
@@ -255,6 +354,8 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
   } finally {
     signal.removeEventListener('abort', abort);
     closing = true;
+    incoming.clear();
+    clearInteractionPending();
     lifetime.abort();
     rejectPending(new Error('mcode_acp_closed'));
     // Closing this transport detaches ACP, not the persisted native session.
@@ -264,5 +365,8 @@ export async function runMinimaxAcp(opts: MinimaxAcpOptions, signal: AbortSignal
     hardKill ??= setTimeout(() => kill('SIGKILL'), 1000);
     await exited;
     clearTimeout(hardKill);
+    // session/new only reserves an ID. A prompt that died before emitting
+    // updates is resumable only if mcode already wrote the session to SQLite.
+    if (prompting && !sessionPublished && sessionId && opts.onSession && readMinimaxUsage(dbPath, sessionId, true)) publishSession();
   }
 }

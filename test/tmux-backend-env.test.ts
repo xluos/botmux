@@ -49,23 +49,6 @@ import { userSystemdBusEnv } from '../src/core/session-scope.js';
 
 type ShellKindUnderTest = 'bash' | 'zsh' | 'sh' | 'fish';
 
-describe('TraeX runtime and helper environment', () => {
-  it('forwards the current helper, snapshot root and ownership identity to the pane', () => {
-    const out = buildBotmuxEnvAssignments({
-      TRAEX_CODE_MODE_HOST_PATH: '/snapshots/combo-a/traex-code-mode-host',
-      BOTMUX_TRAEX_SNAPSHOT_DIR: '/snapshots',
-      BOTMUX_TRAEX_OCCUPANT_ID: 'occupant-a',
-      BOTMUX_TRAEX_DOMAIN_KEY: 'domain-a',
-    });
-    expect(out).toEqual(expect.arrayContaining([
-      'TRAEX_CODE_MODE_HOST_PATH=/snapshots/combo-a/traex-code-mode-host',
-      'BOTMUX_TRAEX_SNAPSHOT_DIR=/snapshots',
-      'BOTMUX_TRAEX_OCCUPANT_ID=occupant-a',
-      'BOTMUX_TRAEX_DOMAIN_KEY=domain-a',
-    ]));
-  });
-});
-
 describe('host session scope reaches the pane', () => {
   it.each(['thread', 'chat', undefined])('passes host scope %s and rejects inherited or configured replacements', (scope) => {
     const dir = mkdtempSync(join(tmpdir(), 'session-scope-pane-'));
@@ -1101,7 +1084,9 @@ describe('debug keep-shell wrapper end-to-end', () => {
       const script = buildDebugKeepShellScript('/bin/sh', '/home/u/.botmux/bin');
       // Syntax-check the script in /bin/sh — guards against typos in the
       // template that no test of buildDebugKeepShellScript alone would catch.
-      const syntaxCheck = spawnSync('/bin/sh', ['-n', '-c', script], {
+      // 部分 dash 会执行 -n -c 的命令串，改从标准输入做语法检查，避免在没有参数时执行 shift。
+      const syntaxCheck = spawnSync('/bin/sh', ['-n'], {
+        input: script,
         encoding: 'utf-8',
       });
       expect(syntaxCheck.status).toBe(0);
@@ -1115,13 +1100,15 @@ describe('debug keep-shell wrapper end-to-end', () => {
         ['-c', probeScript, '_',
           tmpdir(),               // $1 cwd
           'BOTMUX=1',              // env injection
-          '/bin/sh', '-c', 'exit 7',  // fake CLI exiting non-zero
+          'OPENCODE_CLI_CONFIG_CONTENT={"highlights":false}',
+          '/bin/sh', '-c', 'echo "$OPENCODE_CLI_CONFIG_CONTENT"; exit 7',
         ],
         { encoding: 'utf-8' },
       );
       expect(result.status).toBe(0);             // wrapper itself succeeds
       expect(result.stderr).toContain('[botmux debug]');
       expect(result.stderr).toContain('status 7'); // surfaced fake CLI exit
+      expect(result.stdout).toContain('{"highlights":false}');
       expect(result.stdout).toContain('PROBE-RAN');
     },
   );

@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import ts from 'typescript';
 import { larkToolBindingPath } from '../src/core/lark-tool-binding.js';
 import { isMessageListenerTaskAnchor } from '../src/core/message-listener-silence.js';
@@ -19,6 +19,17 @@ import {
   writeSessionIdentity,
 } from '../src/core/cli-identity.js';
 import { capabilityOn } from '../src/services/trigger-user-auth.js';
+import { buildSessionChildEnv } from '../src/core/env-policy.js';
+import { isRemoteBackendType } from '../src/core/persistent-backend.js';
+import { migrateLegacySandboxFields } from '../src/adapters/cli/fs-policy.js';
+import { applyOncallBytedcliTraceBinEnv, applyOncallTraceDirEnv } from '../src/utils/child-env.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+
+const applySpawnOncallBytedcliTracePath = loadWorkerFunction('applySpawnOncallBytedcliTracePath', {
+  applyOncallBytedcliTraceBinEnv,
+  delimiter,
+  sessionBytedcliTracePath: () => { throw new Error('Capture should be disabled for this fixture'); },
+});
 
 // worker.ts is a process entrypoint: execute its actual environment-assembly
 // block without starting a worker, rather than recreating that block in a fixture.
@@ -32,7 +43,7 @@ const assembly = ts.transpileModule(worker.slice(start, end), {
 const assemble = new Function('cfg', 'process', 'sessionIdentityBinDir', 'join', 'GIT_ASKPASS_BASENAME',
   'perBotInjectEnv', 'sandboxRequested', 'effectiveResume',
   'effectiveAdapterSessionId', 'boundLark', 'larkToolBindingPath', 'identityDataDir',
-  'isMessageListenerTaskAnchor', 'capabilityOn',
+  'isMessageListenerTaskAnchor', 'capabilityOn', 'applyOncallTraceDirEnv',
   // The extracted assembly's pre-buildArgs re-check reads the spawn-local
   // AtomCode isolation pin (worker.ts `isolatedAtomcodeHome`).
   'isolatedAtomcodeHome',
@@ -49,14 +60,23 @@ const assemble = new Function('cfg', 'process', 'sessionIdentityBinDir', 'join',
   // `let nativeResumeTarget = effectiveCliSessionId;` inside this slice; the
   // spawn-local native id is inert for these shell-env contract scenarios.
   'effectiveCliSessionId',
+  // PR #4757's --add-dir wiring hoisted the child-env builder and the legacy
+  // sandbox-path migration into the tail of this extracted slice (the
+  // `buildArgsBaseEnv` const and the `launchAdditionalDirs` IIFE). The
+  // shell-env scenarios run non-scratch with no sandboxPaths, so the IIFE
+  // returns right after the migration no-op; bind the two real helpers and
+  // the scratch flag the executed path references.
+  'buildSessionChildEnv', 'migrateLegacySandboxFields', 'scratchRequested',
+  'applySpawnOncallBytedcliTracePath', 'sessionScratchDir', 'willReattachPersistent',
+  'isRemoteBackendType', 'effectiveBackendType', 'spawnNetworkShape', 'launchEnv',
   `${assembly}\nreturn identityShellEnv;`);
 
-function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tools = ['bytedcli'], boundLark = false, path?: string, sandboxRequested = false, launch: { cliId?: string; wrapperCli?: string; path?: string } = {}): Record<string, string> {
+function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tools = ['bytedcli'], boundLark = false, path?: string, sandboxRequested = false, launch: { cliId?: string; wrapperCli?: string; path?: string; oncallTraceDir?: string } = {}): Record<string, string> {
   return assemble(
-    { sessionId: 'botmux-session', chatId: 'oc_chat', larkAppId: 'cli_app', cliId: launch.cliId ?? 'traex', wrapperCli: launch.wrapperCli, triggerUserAuth: { enabled, tools } },
+    { sessionId: 'botmux-session', chatId: 'oc_chat', larkAppId: 'cli_app', cliId: launch.cliId ?? 'traex', wrapperCli: launch.wrapperCli, oncallTraceDir: launch.oncallTraceDir, triggerUserAuth: { enabled, tools } },
     { env: { PATH: path, ...(sessionDataDir === undefined ? {} : { SESSION_DATA_DIR: sessionDataDir, BOTMUX_DAEMON_IPC_PORT: '12345' }) } },
     sessionIdentityBinDir, join, GIT_ASKPASS_BASENAME, { PATH: launch.path }, sandboxRequested, false, 'native-session', boundLark, larkToolBindingPath, sessionDataDir,
-    isMessageListenerTaskAnchor, capabilityOn,
+    isMessageListenerTaskAnchor, capabilityOn, applyOncallTraceDirEnv,
     // These shell-env contract scenarios never launch AtomCode read isolation;
     // the `isolatedAtomcodeHome && ...` guard short-circuits on undefined.
     undefined,
@@ -66,6 +86,10 @@ function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tool
     undefined, undefined,
     // Inert spawn-local native resume id for the PR #4287 slice line.
     undefined,
+    // PR #4757 slice-tail bindings (see the Function parameter list).
+    buildSessionChildEnv, migrateLegacySandboxFields, false,
+    applySpawnOncallBytedcliTracePath, sessionDataDir, false,
+    isRemoteBackendType, 'pty', { loopbackShared: true }, { PATH: launch.path },
   );
 }
 
@@ -82,6 +106,12 @@ function shellOverrides(args: string[]): Record<string, string> {
 const routingEnv = { BOTMUX_SESSION_ID: 'botmux-session', BOTMUX_CHAT_ID: 'oc_chat', BOTMUX_LARK_APP_ID: 'cli_app', BOTMUX_SESSION_SCOPE: 'chat' };
 
 describe('worker trigger-user shell contract', () => {
+  it('passes the assigned Oncall trace path to Codex tools even without trigger-user auth', () => {
+    const oncallTraceDir = '/tmp/oncall trace/session';
+    const shellSubprocessEnv = workerShellEnv(undefined, false, [], false, undefined, false, { cliId: 'codex', oncallTraceDir });
+    const args = createCodexAdapter('/bin/cli').buildArgs({ sessionId: 'native-session', resume: false, shellSubprocessEnv });
+    expect(shellOverrides(args).BOTMUX_ONCALL_TRACE_DIR).toBe(oncallTraceDir);
+  });
   it('uses the configured per-bot PATH ahead of the daemon PATH', () => {
     const env = workerShellEnv('/tmp/data', false, [], true, '/daemon/bin', false, { path: '/bot/bin:/usr/bin' });
     expect(env.PATH).toBe(env.BOTMUX_IDENTITY_BIN + ':/bot/bin:/usr/bin');

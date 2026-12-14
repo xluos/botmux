@@ -1,17 +1,22 @@
+import { hasInternalTaskWorkerSession } from '../../src/services/internal-task-transport.js';
+import { recordInternalWorkerOutputException } from '../../src/services/internal-task-output-policy.js';
+import { InternalParentWaitStore } from '../../src/core/internal-parent-wait.js';
 /** Execute a production closure with explicit host dependencies, matching the
  * worker-function harness while the pool still has no importable host seam. */
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import ts from 'typescript';
 import { controllerForSession } from '../../src/core/session-controller.js';
-import { activeSessionKey } from '../../src/core/types.js';
+import { activeSessionKey, sessionAnchorId } from '../../src/core/types.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
 import { contractTerminalStatus, executionObserverSupported, sameExecution, sameRuntime } from '../../src/services/session-contract.js';
 import { decideCodexAppSettlementActivationToken } from '../../src/services/queued-activation-reconcile.js';
 import { hasConfirmedNativeGrokEffort, noteExplicitEffortPreferenceEdit } from '../../src/core/terminal-effort-writeback.js';
 import { assertSessionLaunchModelChoiceAllowed, resolveQoderEffortIntent } from '../../src/core/session-model.js';
+import { applyRespawnConfigPatch } from '../../src/core/respawn-config-patch.js';
 import { resolveNextForkLaunchFacts } from '../../src/core/assistant-mode.js';
 import { cliModelMayKeepReasoningEffort } from '../../src/services/codex-reasoning-effort.js';
 import { runtimeStartRefusal } from '../../src/services/runtime-reservation.js';
@@ -24,11 +29,15 @@ import { recordSubstituteRouteReply } from '../../src/services/substitute-route-
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
+import { scheduledResultDeliveryForTurn } from '../../src/core/schedule-result-delivery.js';
+import { hasPendingSessionTurns } from '../../src/core/session-turn-queue.js';
 import { findScheduleRunTrigger } from '../../src/services/schedule-run-log-store.js';
 import { notifySessionClose } from '../../src/features/preview-card/lifecycle-hook.js';
 import { acceptQueuedRecoveryReplyCardHandoff } from '../../src/core/reply-card-turn-start.js';
 import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../../src/services/private-guidance.js';
+import { resolveStaleWindowLaunchModel } from '../../src/core/card-runtime-identity.js';
+import { cancelQuotaFallbackChainSwitch } from '../../src/core/quota-fallback-switch-cancel.js';
 
 /** deliverFinalOutput's protected final gate reads `config.session.dataDir` and
  * constructs ProtectedResultStore. Sliced closures do not load module imports,
@@ -51,7 +60,9 @@ import {
   maskAntigravityEmail,
   rotateAntigravityAccountOnQuotaLimit,
 } from '../../src/services/antigravity-accounts.js';
-import { isAntigravityBackgroundReply } from '../../src/services/antigravity-background-reply.js';
+import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress } from '../../src/services/antigravity-background-reply.js';
+import { ANTIGRAVITY_PROVIDER_DEDUP_MS, antigravityBackgroundDeliveryPath, beginAntigravityBackgroundDelivery, completeAntigravityBackgroundDelivery, handoffAntigravityBackgroundDelivery, readAntigravityBackgroundDelivery, skipAntigravityBackgroundDelivery } from '../../src/services/antigravity-background-delivery.js';
+import { bridgePostText } from '../../src/services/bridge-fallback-gate.js';
 
 /** Untracked handler fixtures still have the daemon's empty delivery registry.
  * Resolve settlement through production functions so fixtures exercise its
@@ -67,6 +78,8 @@ const WORKER_POOL_WEAK_CONTAINERS: Record<string, () => WeakMap<object, any> | W
   inFlightStreamingCardPatchVisibleStatus: () => new WeakMap(),
   completedTerminalTurns: () => new WeakMap(),
   postTerminalDirectSubmitSessions: () => new WeakSet(),
+  supersededLiveTurnKeys: () => new WeakMap(),
+  turnDispatchAttemptHighWaterTransitions: () => new WeakMap(),
   // Streaming-card idempotent-uuid module-scope state (worker-pool.ts). Sliced
   // lifecycle closures such as clearWorkerRuntimeProvenance reach these.
   activeReadyFallbackPosts: () => new WeakMap(),
@@ -83,6 +96,11 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (typeof key === 'string' && key in WORKER_POOL_WEAK_CONTAINERS) {
     return scope[key] ??= WORKER_POOL_WEAK_CONTAINERS[key]();
   }
+  if (key === 'hasInternalTaskWorkerSession') return hasInternalTaskWorkerSession;
+  if (key === 'recordInternalWorkerOutputException') return recordInternalWorkerOutputException;
+  if (key === 'internalTaskWorkerBotConfig') return scope[key] ??= loadWorkerPoolFunction('internalTaskWorkerBotConfig', scope);
+  if (key === 'internalTaskWorkerInitFlags') return scope[key] ??= loadWorkerPoolFunction('internalTaskWorkerInitFlags', scope);
+  if (key === 'InternalParentWaitStore') return InternalParentWaitStore;
   if (key === 'randomUUID') return randomUUID;
   if (key === 'isDutyTurn') return isDutyTurn;
   if (key === 'dutyStreamingCardSuppressed') return dutyStreamingCardSuppressed;
@@ -98,6 +116,9 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'activeSessionKey') return activeSessionKey;
   if (key === 'parseScheduledTurnId') return parseScheduledTurnId;
   if (key === 'scheduledSessionRun') return scheduledSessionRun;
+  // PR #5164: managedAuxUiSuppressedFor consults the result-route seam; sliced
+  // closures erase the import, so wire the real binding (no route → undefined).
+  if (key === 'scheduledResultDeliveryForTurn') return scheduledResultDeliveryForTurn;
   if (key === 'runtimeStartRefusal') return runtimeStartRefusal;
   if (key === 'cotMessageFinishStatus') return cotMessageFinishStatus;
   if (key === 'hasCotMessageForTurn') return () => false;
@@ -116,6 +137,17 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // 源切片闭包会抹掉模块导入，Proxy 回退 globalThis 会得到 undefined，
   // 这里接真实绑定（非 antigravity 夹具自然返回 false，走原历史回复路径）。
   if (key === 'isAntigravityBackgroundReply') return isAntigravityBackgroundReply;
+  if (key === 'isAntigravityOrdinaryProgress') return isAntigravityOrdinaryProgress;
+  if (key === 'deliverAntigravityBackgroundCarriers') return scope[key] ??= loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
+  if (key === 'ANTIGRAVITY_PROVIDER_DEDUP_MS') return ANTIGRAVITY_PROVIDER_DEDUP_MS;
+  if (key === 'handoffAntigravityBackgroundDelivery') return handoffAntigravityBackgroundDelivery;
+  if (key === 'readAntigravityBackgroundDelivery') return readAntigravityBackgroundDelivery;
+  if (key === 'antigravityBackgroundDeliveryPath') return antigravityBackgroundDeliveryPath;
+  if (key === 'beginAntigravityBackgroundDelivery') return beginAntigravityBackgroundDelivery;
+  if (key === 'completeAntigravityBackgroundDelivery') return completeAntigravityBackgroundDelivery;
+  if (key === 'skipAntigravityBackgroundDelivery') return skipAntigravityBackgroundDelivery;
+  if (key === 'bridgePostText') return bridgePostText;
+  if (key === 'sessionAnchorId') return sessionAnchorId;
   if (key === 'isCodexAppCliId') return isCodexAppCliId;
   if (key === 'executionObserverSupported') return executionObserverSupported;
   if (key === 'contractTerminalStatus') return contractTerminalStatus;
@@ -132,10 +164,15 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'hasConfirmedNativeGrokEffort') return hasConfirmedNativeGrokEffort;
   if (key === 'noteExplicitEffortPreferenceEdit') return noteExplicitEffortPreferenceEdit;
   if (key === 'assertSessionLaunchModelChoiceAllowed') return assertSessionLaunchModelChoiceAllowed;
+  if (key === 'applyRespawnConfigPatch') return applyRespawnConfigPatch;
   // PR #4740: sessionAgentConfig/latestPinEffortForRespawn call the Qoder
   // intent resolver; sliced worker-pool functions lose the import, so provide
   // the real binding for harness scopes (terminal-effort-writeback cold launch).
   if (key === 'resolveQoderEffortIntent') return resolveQoderEffortIntent;
+  // The local_process_attestation clause shares the card launch-model resolver
+  // (PR #4784); sliced pool closures erase the module import, so provide the
+  // real pure binding through the dependency proxy.
+  if (key === 'resolveStaleWindowLaunchModel') return resolveStaleWindowLaunchModel;
   if (key === 'resolveNextForkLaunchFacts') return resolveNextForkLaunchFacts;
   if (key === 'cliModelMayKeepReasoningEffort') return cliModelMayKeepReasoningEffort;
   if (key === 'config') return { terminalEffortWriteback: false, session: { dataDir: getHarnessDataDir() } };
@@ -144,6 +181,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'scheduledSessionRunWithEvidence') return scheduledSessionRunWithEvidence;
   if (key === 'settleScheduledSessionRun') return settleScheduledSessionRun;
   if (key === 'findScheduleRunTrigger') return findScheduleRunTrigger;
+  if (key === 'hasPendingSessionTurns') return hasPendingSessionTurns;
   // worker-pool's sliced suspend/close closures call the opt-in preview-card
   // session-close hook; the slice runs with module imports erased, so wire the
   // real function here instead of letting the Proxy fall back to globalThis.
@@ -151,21 +189,41 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // sendOrdinaryImDeliveryAttempt calls the recovery handoff after every send;
   // source-sliced closures erase module imports, so resolve the real binding.
   if (key === 'acceptQueuedRecoveryReplyCardHandoff') return acceptQueuedRecoveryReplyCardHandoff;
+  // sendWorkerSessionInput/requestCodexTurnControl cancel an uncommitted quota
+  // fallback switch; source-sliced closures erase the import, so wire the real
+  // binding (it no-ops on fixtures without an in-flight switch).
+  if (key === 'cancelQuotaFallbackChainSwitch') return cancelQuotaFallbackChainSwitch;
   if (key === 'pendingOrdinaryImDeliveries') return scope.pendingOrdinaryImDeliveries ??= new Map();
   if (key === 'primarySuspendPendingByBot') return scope.primarySuspendPendingByBot ??= new Map();
   if (key === 'workerCommittedTurnIds') return scope.workerCommittedTurnIds ??= new WeakMap();
   // PR #4408 capacity observation queue (module-scope Map in worker-pool.ts).
   if (key === 'executionCapacityObservations') return scope.executionCapacityObservations ??= new Map();
+  if (key === 'executionCapacityPendingObservers') return scope.executionCapacityPendingObservers ??= new Map();
   // PR #4650 R19 untouched-restart readiness snapshots (module-scope Map in
   // worker-pool.ts); sliced requestSessionRestart references it, so the AST
   // closure needs a fresh per-scope Map instead of a globalThis miss.
   if (key === 'untouchedRestartReadiness') return scope.untouchedRestartReadiness ??= new Map();
   if (key === 'collectSessionTurnGarbage') return () => {};
+  // Qoder startup-mode durability is a session-store side effect of the real
+  // fork/restart closures; sliced harnesses exercise admission/contract
+  // boundaries, so no-op the state machine here (the helpers are covered
+  // directly in restart-qoder-mode-carrier.test.ts).
+  if (key === 'commitAdoptedQoderStartupMode') return () => {};
+  if (key === 'confirmAdoptedQoderStartupMode') return () => {};
+  if (key === 'stageQoderStartupModeIntent') return () => {};
+  if (key === 'discardQoderStartupModeIntent') return () => {};
+  if (key === 'stageParkedQoderLaunchIntent') return () => {};
+  // The parked-patch commit mirrors initConfig + the durable stamp; sliced
+  // harnesses exercise admission/contract boundaries, so no-op it here (the
+  // carrier helpers are covered directly in restart-qoder-mode-carrier.test.ts).
+  if (key === 'adoptParkedQoderLaunchPatch') return () => {};
   // The sliced legacy message handler fans presentation-only waiting updates
-  // (Dashboard patch + card repaint) through this module-local function. Slice
-  // harnesses exercise contract/admission boundaries; the fan-out itself is
-  // covered by test/background-wait-card.test.ts against the real handler.
+  // (Dashboard patch + card repaint) through these helpers. Slice harnesses
+  // exercise contract/admission boundaries; the fan-out itself is covered by
+  // test/background-wait-card.test.ts against the real handler.
+  if (key === 'sessionWaiting') return () => undefined;
   if (key === 'publishWaitingStateChange') return () => {};
+  if (key === 'publishWaitingPatch') return () => {};
   // Direct-submit recovery IDs are exercised against the full worker-pool
   // handler in rate-limit-notify. Unrelated source slices use a miss rather
   // than materializing a partial module-local recovery ledger.
@@ -178,50 +236,118 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
     'clearOrdinaryImDelivery', 'recordWorkerCommittedTurn', 'speculateStatuslineLaunchGen',
     'recordLaunchModel', 'assistantLiveInputAdmission', 'assistantTransferInputDeliveryAllowed',
     'releaseHeldCotMessage', 'isReplayOfHeldCotTerminal', 'isSynthesizedBackgroundTurnId', 'finalizeOrHoldCotMessage',
+    'acceptedInputTurnKey', 'currentTurnDispatchAttempt', 'hasOpenCurrentTurnExecution', 'isSupersededLiveTurn',
+    'isTerminalTypedTurnId', 'sessionHasLiveTurn', 'sessionHasLiveWorkAfterTerminal', 'backgroundOnlyTerminalBoundary',
+    'backgroundOnlyPatch', 'syncBackgroundOnlyProjection', 'turnDispatchAttemptHighWaterTransition',
+    'hasUnsettledAcceptedInput',
     'requiredReplyCotHoldKey', 'settleRequiredReplyBackground', 'settleRequiredReplyCotMessage', 'finalOutputPolicyTurnId',
     'failRequiredReplyCotHolds', 'clearWorkerRuntimeProvenance', 'clearDedupReconcileRetryTimer',
     'hasInstallChangeMutationOwnership', 'hasInstallChangeSuspendGuard',
     'canSafelyReplaceIdleWorker',
-    'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'observeCapacity', 'flushCapacityObservations', 'rejectDutyWaiter'].includes(key)) {
+    'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'observeCapacity', 'flushCapacityObservations', 'rejectDutyWaiter',
+    'publishExecutionCapacityProjection',
+    // PR #4884: the cli_session_id / worker-reset / fresh-spawn clauses call this
+    // module-local lifecycle clearer; sliced legacy handlers erase the module
+    // scope, so resolve the real extracted function (its dashboardEventBus
+    // publish is best-effort wrapped and resolves through the same proxy).
+    'clearQoderLiveMetadata'].includes(key)) {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
   }
   return (globalThis as any)[key];
 }
 
-export function loadWorkerPoolFunction<T extends (...args: any[]) => any>(
-  name: string, scope: Record<string, any>,
-): T {
-  const source = ts.createSourceFile('worker-pool.ts',
-    readFileSync('src/core/worker-pool.ts', 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-  const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
-  if (!declaration) throw new Error(`Missing pool function: ${name}`);
-  const compiled = ts.transpileModule(declaration.getText(source).replace(/^export\s+/, ''), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  }).outputText;
-  const proxy = new Proxy(scope, {
+// ---------------------------------------------------------------------------
+// Source-slice parse cache.
+//
+// Every loader call used to re-read and re-parse the same 2.2 MB / ~45k-line
+// src/core/worker-pool.ts with ts.createSourceFile (measured ~310ms per parse
+// on an idle 64-core host, several times that under the loaded self-hosted CI
+// pool). One test case triggers dozens of loads: the message-handler harness
+// extracts its own SourceFile plus ~12 dependency closures per call, and
+// resolvePoolDependency lazily loads more slices while the extracted body
+// executes. That parse storm pushed cases in test/unified-native-cot.test.ts
+// past their explicit 10s budget on bun-test shards (the isolated file process
+// took ~300s, with most cases costing 5–10s).
+//
+// The real source file is immutable for a normal test process — the one test
+// that "writes" worker-pool.ts does so through memfs and seeds the identical
+// captured content — so the parsed SourceFile and the compiled wrapper
+// factories are safe to share. Each load still builds a fresh scope Proxy and
+// invokes the cached factory, so the extracted closure is a fresh per-scope
+// function and fixture isolation is unchanged.
+// ---------------------------------------------------------------------------
+const WORKER_POOL_SOURCE_PATH = fileURLToPath(
+  new URL('../../src/core/worker-pool.ts', import.meta.url),
+);
+let workerPoolSourceFile: ts.SourceFile | undefined;
+const workerPoolFunctionFactories = new Map<string, (scope: Record<string, any>) => any>();
+const workerPoolClosureFactories = new Map<string, (scope: Record<string, any>) => any>();
+
+/** Cached TS AST of src/core/worker-pool.ts shared by every source-slice loader. */
+export function getWorkerPoolSourceFile(): ts.SourceFile {
+  if (!workerPoolSourceFile) {
+    workerPoolSourceFile = ts.createSourceFile(
+      'worker-pool.ts',
+      readFileSync(WORKER_POOL_SOURCE_PATH, 'utf8'),
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.TS,
+    );
+  }
+  return workerPoolSourceFile;
+}
+
+function createPoolScopeProxy(scope: Record<string, any>): Proxy<Record<string, any>> {
+  return new Proxy(scope, {
     has: (_target, key) => key !== Symbol.unscopables,
     get: (target, key) => resolvePoolDependency(target, key),
     set: (target, key, value) => { target[key as string] = value; return true; },
   });
-  return new Function('scope', `with (scope) { ${compiled}; return ${name}; }`)(proxy) as T;
+}
+
+function getPoolFunctionFactory(name: string): (scope: Record<string, any>) => any {
+  let factory = workerPoolFunctionFactories.get(name);
+  if (!factory) {
+    const source = getWorkerPoolSourceFile();
+    const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
+    if (!declaration) throw new Error(`Missing pool function: ${name}`);
+    const compiled = ts.transpileModule(declaration.getText(source).replace(/^export\s+/, ''), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+    }).outputText;
+    factory = new Function('scope', `with (scope) { ${compiled}; return ${name}; }`) as (
+      scope: Record<string, any>,
+    ) => any;
+    workerPoolFunctionFactories.set(name, factory);
+  }
+  return factory;
+}
+
+export function loadWorkerPoolFunction<T extends (...args: any[]) => any>(
+  name: string, scope: Record<string, any>,
+): T {
+  return getPoolFunctionFactory(name)(createPoolScopeProxy(scope)) as T;
 }
 
 /** Transitional seam for a production handler closure while its host lifetime
  * still belongs to setupWorkerHandlers. Execute its body, not source assertions. */
 export function loadWorkerPoolClosure<T extends (...args: any[]) => any>(name: string, scope: Record<string, any>): T {
-  const source = ts.createSourceFile('worker-pool.ts', readFileSync('src/core/worker-pool.ts', 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-  let declaration: ts.VariableDeclaration | undefined;
-  const visit = (node: ts.Node): void => {
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) declaration = node;
-    ts.forEachChild(node, visit);
-  };
-  visit(source);
-  if (!declaration) throw new Error(`Missing pool closure: ${name}`);
-  const compiled = ts.transpileModule(`const ${declaration.getText(source)};`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
-  const proxy = new Proxy(scope, {
-    has: (_target, key) => key !== Symbol.unscopables,
-    get: (target, key) => resolvePoolDependency(target, key),
-    set: (target, key, value) => { target[key as string] = value; return true; },
-  });
-  return new Function('scope', `with (scope) { ${compiled}; return ${name}; }`)(proxy) as T;
+  let factory = workerPoolClosureFactories.get(name);
+  if (!factory) {
+    const source = getWorkerPoolSourceFile();
+    let declaration: ts.VariableDeclaration | undefined;
+    const visit = (node: ts.Node): void => {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) declaration = node;
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+    if (!declaration) throw new Error(`Missing pool closure: ${name}`);
+    const compiled = ts.transpileModule(`const ${declaration.getText(source)};`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+    }).outputText;
+    factory = new Function('scope', `with (scope) { ${compiled}; return ${name}; }`) as (
+      scope: Record<string, any>,
+    ) => any;
+    workerPoolClosureFactories.set(name, factory);
+  }
+  return factory(createPoolScopeProxy(scope)) as T;
 }

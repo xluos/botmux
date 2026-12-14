@@ -139,6 +139,13 @@ export function selectBunTargetFiles(allRunnable, requestedFiles) {
  * batch-only failure, rather than silently treating isolated retries as green.
  */
 export const BUN_ISOLATED_FILES = new Set([
+  // Leaves module/store state behind that breaks schedule-precondition-config's
+  // runtime rootMessageId binding cases when they follow it in one Bun process
+  // (5 failures; each file is green alone). Reproduced locally with only these
+  // two files: `bun test test/workflow-gate-actor-authority.test.ts
+  // test/schedule-precondition-config.test.ts`; CI run 48132226423 shard 3
+  // batch-only failure, isolated retries passed.
+  'test/workflow-gate-actor-authority.test.ts',
   // IPC capability/HMAC aperture assertions depend on process-global auth
   // state; a sibling in the shared batch mutates it (CI run 46794515062
   // shard 1 + local repro: 200→403 and 4→0 in-batch, green in isolation).
@@ -193,6 +200,52 @@ export const BUN_ISOLATED_FILES = new Set([
   // waitFor timeouts and stdout framing flakes in shard 1/3 while isolated runs
   // passed (#4654). Keep its process boundary like the other real-CLI suites.
   'test/qoder-runner.test.ts',
+  // Spawns multiple real atomcode-runner processes with nested ACP subprocesses,
+  // SIGHUP/EPIPE teardown, 6.5s lease-close timeout recovery, and OSC 7501/777
+  // framing assertions; keep its process boundary like test/qoder-runner.test.ts (#4714).
+  'test/atomcode-runner.test.ts',
+  // Drives a 3-process chain (worker -> atomcode-runner -> fake-atomcode-acp)
+  // asserting OSC 7501 fast idle latency and bounded recovery timing; explicitly
+  // pin it out of shared batches alongside the other real-CLI process suites.
+  'test/worker-atomcode-program-status.integration.test.ts',
+  // The partition guard parses and scans every unit-test source. In CI job
+  // 146982765016 a 50-file batch doubled its CPU contention and pushed the real
+  // selector scan past the 30s per-test budget; all 50 isolated retries passed.
+  // Keep this whole-repo computation out of shared batches (the scan itself is
+  // now shared between its two cases rather than repeated).
+  'test/vitest-only-allowlist.test.ts',
+  // Drives the schedule store/scheduler/authority singletons through
+  // process-global `config.session.dataDir` + `setScheduleScope(APP_ID)` +
+  // `setScheduleAuthorityStore(...)`, and reopens/closes the SQLite authority
+  // mid-file against fresh temp data dirs. In CI run 48115696583 shard 1
+  // (job 147661572035) its five `runtime rootMessageId binding …` cases
+  // returned `{ ok: false, error: "not_found" }` only inside the exact
+  // 50-file batch (co-batched with workflow-gate-actor-authority and
+  // message-listener-silent, which mutate the same dataDir/scope/authority
+  // globals); the whole batch's isolated one-file-per-process retries were
+  // all green and a faithful local replay of the same ordered 50-file batch
+  // (bun 1.4.4, 590 tests) stayed green — the interaction is
+  // process-state/timing dependent and the batch runner cannot attribute it
+  // to a single sibling. Keep the file's process boundary like the other
+  // global-singleton suites; the Vitest leg already forks a worker per file.
+  'test/schedule-precondition-config.test.ts',
+  // The "exposes a configured local service on loopback ..." case starts the
+  // real local-service bridge with attestProcessPeer:true, so the request path
+  // runs the production whole-host /proc socket-owner scan with the default
+  // PEER_SCAN_BUDGET_MS=5000 (the bridge has no procRoot/tuning seam). In the
+  // 50-file shared Bun process (many open FDs + event-loop contention) the
+  // scan crossed the budget and fail-closed with 403
+  // botmux_protected_loopback_forbidden after 5819 ms; isolated one-file
+  // retries passed. CI run 49009546649 shard 2/3 (job 150757314667,
+  // master 815e24d0bd) failed the single case and the runner marked all 50
+  // batch files BATCH-ONLY FAILURE. Keep its real-host process attestation in
+  // its own process like the other whole-host/process-bound suites; do NOT
+  // raise PEER_SCAN_BUDGET_MS to hide the contention (that weakens the
+  // event-loop protection). The linux namespace companion
+  // protected-provider-loopback-linux.test.ts is describe.skipIf-gated behind
+  // BOTMUX_PROTECTED_LOOPBACK_INTEGRATION=1 and collects no real scan in the
+  // regular bun shard, so it intentionally stays out of this list.
+  'test/protected-provider-loopback.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([

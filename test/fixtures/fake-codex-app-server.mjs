@@ -117,6 +117,17 @@ function write(message) {
     coalesceBuffer += line;
     return;
   }
+  if (process.env.FAKE_CODEX_SPLIT_UTF8 && message.method === 'item/completed') {
+    const bytes = Buffer.from(line);
+    const firstMultibyte = bytes.findIndex(byte => byte >= 0xc0);
+    if (firstMultibyte !== -1) {
+      process.stdout.write(bytes.subarray(0, firstMultibyte + 1));
+      // Give the consumer a read boundary without interleaving later events.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);
+      process.stdout.write(bytes.subarray(firstMultibyte + 1));
+      return;
+    }
+  }
   process.stdout.write(line);
 }
 
@@ -162,6 +173,15 @@ function completeTurn(request) {
   // Exercise duplicate pre-response lifecycle notifications: the runner must
   // buffer one edge and must not misclassify a duplicate as autonomous work.
   if (responseLast) notify('turn/started', { threadId, turn: { id: turnId } });
+  if (behavior === 'retry-exhausted-429' || behavior === 'quoted-429') {
+    const completion = { threadId, turn: { id: turnId, status: 'failed',
+      error: { message: 'exceeded retry limit, last status: 429 Too Many Requests',
+        codexErrorInfo: behavior === 'quoted-429' ? 'badRequest'
+          : { responseTooManyFailedAttempts: { httpStatusCode: 429 } } } } };
+    notify('turn/completed', completion);
+    notify('turn/completed', completion);
+    return;
+  }
   if (behavior === 'capacity-error') {
     notify('turn/completed', { threadId, turn: { id: turnId, status: 'failed',
       error: { message: 'Selected model is at capacity. Please try a different model.', codexErrorInfo: 'ServerOverloaded' } } });
@@ -181,6 +201,37 @@ function completeTurn(request) {
       params: { threadId, turnId, tool: 'forbidden-test-tool' },
     });
   }
+  if (behavior.startsWith('permission-')) {
+    // A real approval follows model output; never let it share the turn/start response's chunk.
+    setTimeout(() => {
+      pendingUserInput = { threadId, turnId,
+        requestId: behavior === 'permission-zero-interrupt-reject-duplicate' ? 0 : 9300 + turnAttempt };
+      const params = { threadId: behavior === 'permission-foreign' ? 'other-thread' : threadId,
+        turnId, itemId: 'tool-permission', command: 'echo approved-once', cwd: process.cwd() };
+      const fileChange = behavior.startsWith('permission-file');
+      if (fileChange && behavior !== 'permission-file-missing') {
+        notify('item/started', { threadId, turnId, item: { id: params.itemId, type: 'fileChange', status: 'inProgress',
+          changes: [{ path: '/tmp/native-permission.txt', kind: { type: 'update' }, diff: '-old\n+new' }] } });
+      }
+      write({ id: pendingUserInput.requestId,
+        method: fileChange ? 'item/fileChange/requestApproval' : 'item/commandExecution/requestApproval', params });
+      if (behavior === 'permission-duplicate') write({ id: pendingUserInput.requestId,
+        method: 'item/commandExecution/requestApproval', params });
+      if (behavior === 'permission-cancelled') setTimeout(() => {
+        notify('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } }); pendingUserInput = undefined;
+      }, 200);
+      // app-server settled the request itself; the native turn stays open.
+      if (behavior === 'permission-resolved') {
+        const { requestId } = pendingUserInput;
+        setTimeout(() => notify('serverRequest/resolved', { threadId, requestId }), 200);
+      }
+      if (behavior === 'permission-file-changed') setTimeout(() => {
+        notify('item/started', { threadId, turnId, item: { id: params.itemId, type: 'fileChange', status: 'inProgress',
+          changes: [{ path: '/tmp/other.txt', kind: { type: 'update' }, diff: '-old\n+other' }] } });
+      }, 100);
+    }, 50);
+    return;
+  }
   if (behavior.startsWith('user-input')) {
     pendingUserInput = { threadId, turnId, requestId: behavior === 'user-input-string' ? 'native-question-1' : 9200 + turnAttempt };
     const questions = [
@@ -198,6 +249,10 @@ function completeTurn(request) {
       setTimeout(() => { notify('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } }); pendingUserInput = undefined; }, 200);
     }
     if (behavior === 'user-input-exit') setTimeout(() => process.exit(1), 200);
+    if (behavior === 'user-input-resolved') {
+      const { requestId } = pendingUserInput;
+      setTimeout(() => notify('serverRequest/resolved', { threadId, requestId }), 200);
+    }
     return;
   }
   if (behavior.startsWith('async-user-input') && turnAttempt === 1) {
@@ -495,7 +550,7 @@ function emitTurnCompletion(threadId, turnId, outputSchema) {
 function handle(request) {
   if (logPath) appendFileSync(logPath, JSON.stringify(request) + '\n');
   if (request.result !== undefined || request.error !== undefined) {
-    if (behavior.startsWith('user-input') && pendingUserInput && request.id === pendingUserInput.requestId) {
+    if ((behavior.startsWith('user-input') || behavior.startsWith('permission-')) && pendingUserInput && request.id === pendingUserInput.requestId) {
       const { threadId, turnId } = pendingUserInput;
       pendingUserInput = undefined;
       notify('item/completed', { threadId, turnId, item: {
@@ -505,8 +560,49 @@ function handle(request) {
     }
     return;
   }
+  if (request.method === 'turn/interrupt' && behavior === 'permission-interrupt-timeout') return;
+  if (request.method === 'turn/interrupt' && behavior === 'permission-zero-interrupt-reject-duplicate') {
+    const pending = pendingUserInput;
+    if (pending) write({ id: pending.requestId, method: 'item/commandExecution/requestApproval',
+      params: { threadId: pending.threadId, turnId: pending.turnId, itemId: 'tool-permission',
+        command: 'echo approved-once', cwd: process.cwd() } });
+    setTimeout(() => reject(request.id, -32000, 'interrupt rejected after duplicate approval'), 300);
+    return;
+  }
+  if (request.method === 'turn/interrupt' && (behavior === 'permission-interrupt-reject' || behavior === 'permission-interrupt-reject-race')) {
+    const rejectStop = () => reject(request.id, -32000, 'interrupt rejected; original approval remains live');
+    if (behavior.endsWith('-race')) setTimeout(rejectStop, 200);
+    else rejectStop();
+    return;
+  }
+  if (request.method === 'turn/interrupt' && behavior === 'permission-late-after-stop') {
+    const { threadId, turnId } = request.params;
+    pendingUserInput = undefined;
+    respond(request.id, {});
+    setTimeout(() => write({ id: 9302, method: 'item/commandExecution/requestApproval',
+      params: { threadId, turnId, itemId: 'late-permission', command: 'echo late', cwd: process.cwd() } }), 100);
+    return;
+  }
+  if (request.method === 'turn/interrupt' && behavior === 'user-input-late-after-stop') {
+    const { threadId, turnId } = request.params;
+    pendingUserInput = undefined;
+    respond(request.id, {});
+    setTimeout(() => write({ id: 9202, method: 'item/tool/requestUserInput', params: { threadId, turnId,
+      itemId: 'late-question', isBlocking: true,
+      questions: [{ id: 'late', question: 'Late stopped-turn question',
+        options: [{ label: 'Staging' }, { label: 'Production' }] }] } }), 100);
+    return;
+  }
+  if (request.method === 'turn/interrupt' && (behavior === 'user-input-operator-reject' || behavior === 'user-input-operator-reject-race')) {
+    const rejectStop = () => reject(request.id, -32000, 'interrupt rejected; original question remains live');
+    if (behavior.endsWith('-race')) setTimeout(rejectStop, 200);
+    else rejectStop();
+    return;
+  }
   if (request.method === 'turn/interrupt' && behavior.startsWith('user-input')) {
     if (behavior === 'user-input-interrupt-error') { reject(request.id, -32000, 'interrupt failed'); return; }
+    // Acknowledge, but keep the turn open like an app-server still aborting its tools.
+    if (behavior === 'user-input-interrupt-held') { respond(request.id, {}); return; }
     const pending = pendingUserInput;
     pendingUserInput = undefined;
     respond(request.id, {});
@@ -764,7 +860,7 @@ function handle(request) {
     }
     // THEIRS: explicit steer scenario drives a pending turn/start (activeTurn)
     // to completion after the 2nd steer. steer-started-first completes after 1.
-    if (behavior === 'steer' || behavior === 'steer-started-first') {
+    if (behavior === 'steer' || behavior === 'steer-429' || behavior === 'steer-started-first') {
       if (!activeTurn || request.params.expectedTurnId !== activeTurn.turnId) {
         reject(request.id, -32602, 'expectedTurnId does not match active turn');
         return;
@@ -773,7 +869,15 @@ function handle(request) {
       respond(request.id, { turnId: activeTurn.turnId });
       const completeAfter = behavior === 'steer-started-first' ? 1 : 2;
       if (steerCount >= completeAfter) {
-        emitTurnCompletion(activeTurn.threadId, activeTurn.turnId, activeTurn.outputSchema);
+        if (behavior === 'steer-429') {
+          notify('turn/completed', { threadId: activeTurn.threadId, turn: {
+            id: activeTurn.turnId, status: 'failed',
+            error: { message: 'exceeded retry limit, last status: 429 Too Many Requests',
+              codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 429 } } },
+          } });
+        } else {
+          emitTurnCompletion(activeTurn.threadId, activeTurn.turnId, activeTurn.outputSchema);
+        }
         activeTurn = undefined;
       }
       return;
@@ -1064,7 +1168,7 @@ function handle(request) {
     reject(request.id, -32000, 'model overloaded');
     return;
   }
-  if (behavior.startsWith('effort-') || behavior === 'steer' || behavior === 'steer-capacity' || behavior === 'steer-capacity-history' || behavior === 'steer-failed-no-error' || behavior === 'steer-group-mismatch' || behavior === 'steer-noncanonical' || behavior === 'steer-group-history-match' || behavior === 'steer-group-history-multi') {
+  if (behavior.startsWith('effort-') || behavior === 'steer' || behavior === 'steer-429' || behavior === 'steer-capacity' || behavior === 'steer-capacity-history' || behavior === 'steer-failed-no-error' || behavior === 'steer-group-mismatch' || behavior === 'steer-noncanonical' || behavior === 'steer-group-history-match' || behavior === 'steer-group-history-multi') {
     const threadId = request.params.threadId;
     const turnId = `turn-fake-${turnAttempt}`;
     activeTurn = { threadId, turnId, outputSchema: request.params.outputSchema };

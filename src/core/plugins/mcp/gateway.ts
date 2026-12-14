@@ -1,3 +1,4 @@
+import { internalTaskExecutionPrincipal, isInternalTaskAuthorityContext, type InternalTaskAuthorityContext, type InternalTaskExecutor, type InternalTaskOrigin } from '../../../services/internal-task-authority.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createConnection, type Socket as NetSocket } from 'node:net';
@@ -59,7 +60,7 @@ import { readPluginMcpDescriptor } from './private-store.js';
 import type { PluginMcpServer } from '../types.js';
 import type { TrustedCaller } from '../../../types.js';
 import {
-  hasTrustedResultHuman,
+  hasTrustedResultPrincipal,
   hostResultDeliveryId,
   projectProtectedValidationStatus,
   resultAuthorityScope,
@@ -152,6 +153,10 @@ interface ResourceRoute {
 }
 
 export interface GatewayTrustedTurnIdentity {
+  /** Re-resolved by the host provider for this exact live worker on EVERY call. */
+  internalTask?: true;
+  internalAuthority?: InternalTaskAuthorityContext;
+  internalExecution?: InternalTaskExecutor;
   sessionOrigin?: import('../../../services/session-event-scope.js').CapturedSessionOrigin;
   caller?: TrustedCaller;
   turnId?: string;
@@ -403,9 +408,11 @@ export class PluginMcpGateway {
   readonly server: Server;
   private readonly env: NodeJS.ProcessEnv;
   private readonly trustedTurnIdentity?: GatewayTrustedTurnIdentityProvider;
+  private readonly refreshTrustedTurnIdentity?: () => Promise<GatewayTrustedTurnIdentity | undefined>;
   private readonly trustedResultDelivery?: GatewayTrustedResultDeliveryHandler;
   private readonly trustedResultStatus?: GatewayTrustedResultStatusHandler;
   private readonly protectedCallLifetime?: ProtectedMcpCallLifetimeHandler;
+  private readonly observeScheduledHandoffUnknown?: (identity: GatewayTrustedTurnIdentity | undefined) => void;
   private readonly protectedResultDeliveryAvailable?: () => boolean;
   private readonly resultEgressPolicy: GatewayResultEgressPolicy;
   private readonly linkRefRegistration?: GatewayLinkRefRegistrationHandler;
@@ -438,9 +445,12 @@ export class PluginMcpGateway {
     env: NodeJS.ProcessEnv = process.env,
     opts: {
       trustedTurnIdentity?: GatewayTrustedTurnIdentityProvider;
+      refreshTrustedTurnIdentity?: () => Promise<GatewayTrustedTurnIdentity | undefined>;
       trustedResultDelivery?: GatewayTrustedResultDeliveryHandler;
       trustedResultStatus?: GatewayTrustedResultStatusHandler;
       protectedCallLifetime?: ProtectedMcpCallLifetimeHandler;
+      /** Observe only a scheduled handoff that could not reach the worker. */
+      observeScheduledHandoffUnknown?: (identity: GatewayTrustedTurnIdentity | undefined) => void;
       protectedResultDeliveryAvailable?: () => boolean;
       resultEgressPolicy?: GatewayResultEgressPolicy;
       linkRefRegistration?: GatewayLinkRefRegistrationHandler;
@@ -454,9 +464,11 @@ export class PluginMcpGateway {
     this.readOnly = opts.readOnly;
     this.resultEgressPolicy = snapshotResultEgressPolicy(opts.resultEgressPolicy);
     this.trustedTurnIdentity = opts.trustedTurnIdentity;
+    this.refreshTrustedTurnIdentity = opts.refreshTrustedTurnIdentity;
     this.trustedResultDelivery = opts.readOnly ? undefined : opts.trustedResultDelivery;
     this.trustedResultStatus = opts.readOnly ? undefined : opts.trustedResultStatus;
     this.protectedCallLifetime = opts.readOnly ? undefined : opts.protectedCallLifetime;
+    this.observeScheduledHandoffUnknown = opts.observeScheduledHandoffUnknown;
     this.protectedResultDeliveryAvailable = opts.protectedResultDeliveryAvailable;
     this.linkRefRegistration = opts.linkRefRegistration;
     this.requestProtectedSecretChannel = opts.requestProtectedSecretChannel;
@@ -708,8 +720,41 @@ export class PluginMcpGateway {
     };
   }
 
+  private internalPrincipal(identity: GatewayTrustedTurnIdentity | undefined): InternalTaskOrigin | undefined {
+    if (!identity?.internalAuthority) {
+      if (identity?.internalTask || identity?.internalExecution) throw new McpError(ErrorCode.InvalidRequest, 'internal_task_authority_unverified');
+      return undefined;
+    }
+    const context = identity.internalAuthority, execution = identity.internalExecution;
+    if (!isInternalTaskAuthorityContext(context) || context.status === 'blocked' || !execution
+      || context.expiresAt <= Date.now() || context.executor.sessionId !== this.env.BOTMUX_SESSION_ID
+      || context.executor.sessionId !== execution.sessionId || context.executor.appId !== execution.appId
+      || context.executor.turnId !== identity.turnId || context.executor.turnId !== execution.turnId
+      || context.executor.workerGeneration !== execution.workerGeneration) {
+      throw new McpError(ErrorCode.InvalidRequest, 'internal_task_authority_unverified');
+    }
+    if (context.status === 'independent_remote') return undefined;
+    const principal = internalTaskExecutionPrincipal(context, execution);
+    if (!principal) throw new McpError(ErrorCode.InvalidRequest, 'internal_task_authority_unverified');
+    return principal;
+  }
+
   private trustedTurnMeta(identity: GatewayTrustedTurnIdentity | undefined): Record<string, unknown> | undefined {
     const caller = identity?.caller;
+    if (identity?.internalTask || identity?.internalAuthority || identity?.internalExecution) {
+      const principal = this.internalPrincipal(identity);
+      const context = structuredClone(identity.internalAuthority!);
+      // Email is reserved to protected grants, not every local plugin's metadata.
+      if (context.status === 'verified') delete context.origin.verifiedEmail;
+      return {
+        source: 'internal_task', senderType: 'internal',
+        // Explicit provenance requires the internal-authority aware adapter;
+        // legacy access-manager must not be trusted to enforce this marker.
+        ...(principal ? { requestLarkAppId: principal.appId, requestUserOpenId: principal.userOpenId,
+          ...(principal.userUnionId ? { requestUserUnionId: principal.userUnionId } : {}) } : {}),
+        internalTask: context, turnId: identity.turnId, sessionId: this.env.BOTMUX_SESSION_ID,
+      };
+    }
     if (!caller && !identity?.turnId) return undefined;
     const hostCapabilities = this.trustedResultDelivery
       ? ['result_delivery_v1', ...(this.trustedResultStatus && this.protectedResultDeliveryAvailable?.()
@@ -765,6 +810,15 @@ export class PluginMcpGateway {
       return { capabilities: [capability.id] };
     }
 
+    if (identity.internalTask || identity.internalAuthority || identity.internalExecution) {
+      const principal = this.internalPrincipal(identity);
+      if (!principal?.verifiedEmail) return undefined;
+      return { principal: { type: 'human', openId: principal.userOpenId,
+        ...(principal.userUnionId ? { unionId: principal.userUnionId } : {}),
+        verifiedEmail: principal.verifiedEmail, appId: principal.appId, turnId: identity.turnId!,
+        ...(identity.dispatchAttempt !== undefined ? { dispatchAttempt: identity.dispatchAttempt } : {}),
+      }, capabilities: [capability.id] };
+    }
     const caller = identity.caller;
     const actorBoundToEnvelope = !identity.identityTurnId
       || identity.identityTurnId === identity.turnId;
@@ -793,6 +847,9 @@ export class PluginMcpGateway {
     identity: GatewayTrustedTurnIdentity | undefined,
     connection: GatewayConnection,
   ): T {
+    // Invalid internal work is denied even for ordinary/unprotected tools; never
+    // fall back to the immediate bot's owner, session owner or last human.
+    if (identity?.internalTask || identity?.internalAuthority || identity?.internalExecution) this.internalPrincipal(identity);
     // Host-attested caller metadata is local-only. In particular,
     // taskContinuation carries the source human and exact source turn; putting
     // it in a streamable-http JSON-RPC _meta would disclose that authority to an
@@ -836,9 +893,11 @@ export class PluginMcpGateway {
       }
     }
     const activeToolCall = this.toolCallIdentity.getStore();
-    const trusted = this.trustedTurnMeta(
-      activeToolCall ? activeToolCall.identity : this.trustedTurnIdentity?.(),
-    );
+    const identity = activeToolCall ? activeToolCall.identity : this.trustedTurnIdentity?.();
+    // Local delegation proof and original principal are not HTTP credentials.
+    // Remote MCP servers must use their own explicitly configured authentication.
+    if (identity?.internalTask || identity?.internalAuthority || identity?.internalExecution) this.internalPrincipal(identity);
+    const trusted = identity?.internalTask || identity?.internalAuthority || identity?.internalExecution ? undefined : this.trustedTurnMeta(identity);
     if (trusted?.requestUserOpenId) headers.set('x-botmux-trusted-open-id', String(trusted.requestUserOpenId));
     if (trusted?.requestUserUnionId) headers.set('x-botmux-trusted-union-id', String(trusted.requestUserUnionId));
     if (trusted?.requestLarkAppId) headers.set('x-botmux-trusted-app-id', String(trusted.requestLarkAppId));
@@ -1013,10 +1072,27 @@ export class PluginMcpGateway {
     return turn;
   }
 
+  private async refreshRequestIdentity(): Promise<GatewayTrustedTurnIdentity | undefined> {
+    const identity = this.refreshTrustedTurnIdentity ? await this.refreshTrustedTurnIdentity() : this.trustedTurnIdentity?.();
+    if (identity?.internalTask || identity?.internalAuthority || identity?.internalExecution) this.internalPrincipal(identity);
+    return identity;
+  }
+
+  private async assertInternalRequestCurrent(identity: GatewayTrustedTurnIdentity | undefined): Promise<void> {
+    if (!identity?.internalTask && !identity?.internalAuthority && !identity?.internalExecution) return;
+    const latest = await this.refreshRequestIdentity();
+    const before = identity.internalAuthority, after = latest?.internalAuthority;
+    if (!before || !after || before.status === 'blocked' || after.status === 'blocked'
+      || before.authorityId !== after.authorityId || before.executor.turnId !== after.executor.turnId
+      || before.executor.workerGeneration !== after.executor.workerGeneration) {
+      throw new McpError(ErrorCode.InvalidRequest, 'internal_task_authority_changed');
+    }
+  }
+
   private registerHandlers(): void {
-    this.server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: await this.refreshTools() }));
+    this.server.setRequestHandler(ListToolsRequestSchema, async () => { await this.refreshRequestIdentity(); return { tools: await this.refreshTools() }; });
     this.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
-      const currentIdentity = this.trustedTurnIdentity?.();
+      const currentIdentity = await this.refreshRequestIdentity();
       const identity = currentIdentity ? structuredClone(currentIdentity) : undefined;
       const authorityScope = resultAuthorityScope(identity);
       if (request.params.name === HOST_RESULT_STATUS_TOOL && this.trustedResultStatus) {
@@ -1024,7 +1100,7 @@ export class PluginMcpGateway {
         const isolatedStatus = isRecord(args) && typeof args.plugin_id === 'string'
           && requiresResultIsolation(this.resultEgressPolicy, args.plugin_id);
         try {
-          if (isolatedStatus && (!hasTrustedResultHuman(identity) || !this.protectedResultDeliveryAvailable?.())) {
+          if (isolatedStatus && (!hasTrustedResultPrincipal(identity) || !this.protectedResultDeliveryAvailable?.())) {
             throw protectedResultFailure();
           }
           if (!identity?.caller?.requestUserUnionId || identity.caller.senderType !== 'user'
@@ -1089,9 +1165,9 @@ export class PluginMcpGateway {
         const current = this.trustedTurnIdentity?.();
         if (route.connection.server.transport !== 'stdio'
           || !this.env.BOTMUX_SESSION_ID?.trim()
-          || !hasTrustedResultHuman(identity)
+          || !hasTrustedResultPrincipal(identity)
           || !(settleProtectedCall ? settleProtectedCall.isCurrent(identity)
-            : hasTrustedResultHuman(current) && resultAuthorityScope(current) === authorityScope)
+            : hasTrustedResultPrincipal(current) && resultAuthorityScope(current) === authorityScope)
           || !this.trustedResultDelivery
           || !this.trustedResultStatus
           || !this.protectedResultDeliveryAvailable?.()) throw protectedFailure();
@@ -1136,6 +1212,7 @@ export class PluginMcpGateway {
           this.protectedOperations.set(key, operation);
           if (this.protectedOperations.size > 128) this.protectedOperations.delete(this.protectedOperations.keys().next().value!);
         }
+        await this.assertInternalRequestCurrent(identity);
         downstreamStarted = true;
         const result = await this.toolCallIdentity.run({ identity }, () => route.connection.client.callTool(
           this.withTrustedTurnMeta(
@@ -1280,7 +1357,12 @@ export class PluginMcpGateway {
                   || !failureReceipt.messageIds?.length) throw protectedFailure();
                 if (operation) { operation.status = 'failed'; delete operation.current; }
               });
-            } catch {}
+            } catch {
+              // The result may never have reached the worker (for example,
+              // revocation before the first handoff). Preserve durable schedule
+              // accounting without weakening the failed authority fence.
+              try { this.observeScheduledHandoffUnknown?.(identity); } catch {}
+            }
           }
           if (operation) process.stderr.write(`[botmux-mcp] protected delivery status=${operation.status} turn=${identity?.turnId?.slice(0, 20) ?? '-'} attempt=${identity?.dispatchAttempt ?? '-'} phase=${hostDeliveryStarted ? 'handoff' : 'authority'}\n`);
           return protectedExecutionSubmission();
@@ -1293,8 +1375,9 @@ export class PluginMcpGateway {
     });
 
     if (this.readOnly) return;
-    this.server.setRequestHandler(ListPromptsRequestSchema, async () => ({ prompts: await this.refreshPrompts() }));
+    this.server.setRequestHandler(ListPromptsRequestSchema, async () => { await this.refreshRequestIdentity(); return { prompts: await this.refreshPrompts() }; });
     this.server.setRequestHandler(GetPromptRequestSchema, async (request, extra) => {
+      await this.refreshRequestIdentity();
       if (this.promptRoutes.size === 0) await this.refreshPrompts();
       const route = this.promptRoutes.get(request.params.name);
       if (!route) throw methodUnsupported(`prompts/get:${request.params.name}`);
@@ -1305,14 +1388,17 @@ export class PluginMcpGateway {
     });
 
     this.server.setRequestHandler(ListResourcesRequestSchema, async () => {
+      await this.refreshRequestIdentity();
       const result = await this.refreshResources();
       return { resources: result.resources };
     });
     this.server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => {
+      await this.refreshRequestIdentity();
       const result = await this.refreshResources();
       return { resourceTemplates: result.resourceTemplates };
     });
     this.server.setRequestHandler(ReadResourceRequestSchema, async (request, extra) => {
+      await this.refreshRequestIdentity();
       const route = await this.resolveResourceRoute(request.params.uri);
       if (!route) throw methodUnsupported(`resources/read:${request.params.uri}`);
       const currentIdentity = this.trustedTurnIdentity?.();
@@ -1341,6 +1427,7 @@ export class PluginMcpGateway {
         : remapped;
     });
     this.server.setRequestHandler(SubscribeRequestSchema, async (request, extra) => {
+      await this.refreshRequestIdentity();
       const route = await this.resolveResourceRoute(request.params.uri);
       if (!route) throw methodUnsupported(`resources/subscribe:${request.params.uri}`);
       return route.connection.client.subscribeResource(
@@ -1349,6 +1436,7 @@ export class PluginMcpGateway {
       );
     });
     this.server.setRequestHandler(UnsubscribeRequestSchema, async (request, extra) => {
+      await this.refreshRequestIdentity();
       const route = await this.resolveResourceRoute(request.params.uri);
       if (!route) throw methodUnsupported(`resources/unsubscribe:${request.params.uri}`);
       return route.connection.client.unsubscribeResource(
@@ -1358,6 +1446,7 @@ export class PluginMcpGateway {
     });
 
     this.server.setRequestHandler(CompleteRequestSchema, async (request, extra) => {
+      await this.refreshRequestIdentity();
       if (request.params.ref.type === 'ref/prompt') {
         if (this.promptRoutes.size === 0) await this.refreshPrompts();
         const route = this.promptRoutes.get(request.params.ref.name);
@@ -1376,6 +1465,7 @@ export class PluginMcpGateway {
     });
 
     this.server.setRequestHandler(SetLevelRequestSchema, async (request, extra) => {
+      await this.refreshRequestIdentity();
       await this.ensureInitialized();
       await Promise.allSettled(this.capable('logging').map(connection => (
         connection.client.setLoggingLevel(request.params.level, this.requestOptions(request, extra))
@@ -1560,7 +1650,6 @@ export async function runReconnectingMcpRelay(
   // Captured MCP handshake for replay onto fresh Gateway connections.
   let initializeLine: string | undefined;
   let initializeId: string | number | null | undefined;
-  let initializeSentToServer = false;
   let initializeResponseForwarded = false;
   let initializedNotificationLine: string | undefined;
 
@@ -1581,9 +1670,13 @@ export async function runReconnectingMcpRelay(
 
   const writeServerLine = (line: string): void => {
     socket?.write(`${line}\n`);
+    // Only replay what we sent. Queued handshake lines are flushed separately.
     const parsed = tryParse(line);
-    if (parsed?.method === 'initialize' && idEquals(parsed.id, initializeId)) {
-      initializeSentToServer = true;
+    if (parsed?.method === 'initialize' && parsed.id !== undefined && initializeLine === undefined) {
+      initializeLine = line;
+      initializeId = parsed.id;
+    } else if (parsed?.method === 'notifications/initialized') {
+      initializedNotificationLine = line;
     }
   };
 
@@ -1606,15 +1699,27 @@ export async function runReconnectingMcpRelay(
 
   const onClientLine = (line: string): void => {
     if (line.trim().length === 0) return;
-    const parsed = tryParse(line);
-    if (parsed?.method === 'initialize' && parsed.id !== undefined && initializeLine === undefined) {
-      initializeLine = line;
-      initializeId = parsed.id;
-    } else if (parsed?.method === 'notifications/initialized') {
-      initializedNotificationLine = line;
-    }
     if (connected && !replayAwaitingResponse) writeServerLine(line);
     else bufferClientLine(line);
+  };
+
+  // Pause further reads, but retain complete responses from the current chunk
+  // across a host replacement. Only the decoder's partial line belongs to the socket.
+  const pendingResponses: string[] = [];
+  let outputBlocked = false;
+  const writeClientLine = (line: string): void => {
+    if (outputBlocked) {
+      pendingResponses.push(line);
+    } else if (!output.write(`${line}\n`)) {
+      outputBlocked = true;
+      socket?.pause();
+      output.once('drain', onDrain);
+    }
+  };
+  const onDrain = (): void => {
+    outputBlocked = false;
+    while (!outputBlocked && pendingResponses.length) writeClientLine(pendingResponses.shift()!);
+    if (!outputBlocked) socket?.resume();
   };
 
   const onServerLine = (line: string): void => {
@@ -1624,26 +1729,27 @@ export async function runReconnectingMcpRelay(
       && parsed.method === undefined
       && idEquals(parsed.id, initializeId);
     if (replayAwaitingResponse && isInitializeResponse) {
-      replayAwaitingResponse = false;
       // Forward the replayed response only when the client never saw the
       // original (disconnect raced the first response); otherwise a duplicate
       // response id would corrupt the client's MCP session.
       if (!initializeResponseForwarded) {
         initializeResponseForwarded = true;
-        output.write(`${line}\n`);
+        writeClientLine(line);
       }
       if (initializedNotificationLine !== undefined) writeServerLine(initializedNotificationLine);
+      replayAwaitingResponse = false;
       flushPendingClientLines();
       return;
     }
     if (isInitializeResponse) initializeResponseForwarded = true;
-    output.write(`${line}\n`);
+    writeClientLine(line);
   };
 
   const attachSocket = (fresh: NetSocket): void => {
     socket = fresh;
     connected = true;
     everConnected = true;
+    if (outputBlocked) fresh.pause();
     const decoder = new StringDecoder('utf8');
     let tail = '';
     fresh.on('data', (chunk: Buffer) => {
@@ -1668,7 +1774,7 @@ export async function runReconnectingMcpRelay(
       }
       void reconnectLoop(false);
     });
-    if (initializeSentToServer && initializeLine !== undefined) {
+    if (initializeLine !== undefined) {
       // Fresh Gateway connection = fresh MCP server: replay the handshake the
       // client already performed. Pending client lines stay queued until the
       // replayed response arrives so the server never sees requests
@@ -1689,9 +1795,13 @@ export async function runReconnectingMcpRelay(
     for (;;) {
       if (inputEnded || settled) { finish(); return; }
       try {
-        attachSocket(await connectMcpGatewaySocket(socketPath));
+        const fresh = await connectMcpGatewaySocket(socketPath);
+        // Input can end while the new host is authenticating.
+        if (settled) fresh.destroy();
+        else attachSocket(fresh);
         return;
       } catch (error) {
+        if (settled) return;
         if (Date.now() - startedAt + delayMs > budgetMs) {
           fatal(new Error(
             `Botmux MCP Gateway unreachable for ${Math.round(budgetMs / 1000)}s `
@@ -1733,6 +1843,9 @@ export async function runReconnectingMcpRelay(
   try {
     await done;
   } finally {
+    output.off('drain', onDrain);
     destroySocket();
+    // Hand the rest of the last read to stdout without waiting for a slow reader on shutdown.
+    for (const line of pendingResponses) output.write(`${line}\n`);
   }
 }

@@ -3,9 +3,9 @@
  *
  * Run: pnpm vitest run test/oncall-store.test.ts
  */
-import { promises as fsp, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { promises as fsp, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 vi.mock('@larksuiteoapi/node-sdk', () => {
@@ -38,6 +38,7 @@ describe('default-oncall store persistence', () => {
   });
 
   afterEach(() => {
+    rmSync(dirname(configPath), { recursive: true, force: true });
     vi.restoreAllMocks();
     registry.__testOnly_resetBotRegistry();
     vi.useRealTimers();
@@ -56,6 +57,89 @@ describe('default-oncall store persistence', () => {
   function readConfig(): any {
     return JSON.parse(readFileSync(configPath, 'utf-8'))[0];
   }
+
+  it('updates only trace settings without advancing the group cutoff or applying a stale owner edit', async () => {
+    const prior = { enabled: true, workingDir: '/repo', since: 123 };
+    writeConfig({ defaultOncall: prior });
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    await store.setOncallTraceSettings('app_default', '/trace', 30, () => true, true);
+    const next = { ...prior, traceBytedcli: true, traceDir: '/trace', traceRetentionDays: 30 };
+    expect(readConfig().defaultOncall).toEqual(next);
+    expect(registry.loadBotConfigs()[0].defaultOncall).toEqual(next);
+    let checks = 0;
+    await expect(store.setOncallTraceSettings('app_default', '', 0, () => ++checks === 1)).rejects.toThrow();
+    expect(registry.getBot('app_default').config.defaultOncall).toEqual(next);
+    expect(readConfig().defaultOncall).toEqual(next);
+    await store.setOncallTraceSettings('app_default', '', 0, () => true, false);
+    expect(readConfig().defaultOncall).toEqual(prior);
+  });
+
+  it('round-trips a trimmed trace directory through old clients, mode changes, and a reload', async () => {
+    writeConfig({ defaultOncall: { enabled: true, workingDir: '/repo', since: 1, traceDir: '  ~/old  ', traceBytedcli: true } });
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    const live = registry.getBot('app_default').config;
+    expect(live.defaultOncall?.traceDir).toBe('~/old');
+    expect(live.defaultOncall?.traceBytedcli).toBe(true);
+
+    await store.setWorkingDirMode('app_default', 'oncall', '/repo', false, undefined, '  ~/new  ');
+    expect(live.defaultOncall?.traceDir).toBe('~/new');
+    for (const mode of ['off', 'default', 'oncall'] as const) {
+      const result = await store.setWorkingDirMode('app_default', mode, '/repo', false, undefined,
+        mode === 'oncall' ? undefined : 'ignored');
+      expect(result).toMatchObject({ ok: true, defaultOncall: { enabled: mode === 'oncall', traceDir: '~/new' } });
+      expect(readConfig().defaultOncall.traceDir).toBe('~/new');
+      expect(live.defaultOncall?.traceDir).toBe('~/new');
+      expect(live.defaultOncall?.traceBytedcli).toBe(true);
+    }
+    expect(registry.loadBotConfigs()[0].defaultOncall?.traceDir).toBe('~/new');
+    expect(registry.loadBotConfigs()[0].defaultOncall?.traceBytedcli).toBe(true);
+    const cleared = await store.setWorkingDirMode('app_default', 'oncall', '/repo', false, undefined, ' ');
+    expect(cleared).toMatchObject({ ok: true });
+    expect(cleared.ok && cleared.defaultOncall).not.toHaveProperty('traceDir');
+    expect(live.defaultOncall).not.toHaveProperty('traceDir');
+    expect(readConfig().defaultOncall).not.toHaveProperty('traceDir');
+  });
+
+  it('lets the Dashboard explicitly set and clear traceBytedcli while omitted values preserve it', async () => {
+    writeConfig({ defaultOncall: { enabled: true, workingDir: '/repo', since: 1 } });
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    const live = registry.getBot('app_default').config;
+
+    const on = await store.setWorkingDirMode('app_default', 'oncall', '/repo', false, undefined, '/trace', true);
+    expect(on).toMatchObject({ ok: true, defaultOncall: { traceBytedcli: true } });
+    expect(live.defaultOncall?.traceBytedcli).toBe(true);
+    expect(readConfig().defaultOncall.traceBytedcli).toBe(true);
+
+    // An older caller that omits the flag must not silently turn it off.
+    await store.setWorkingDirMode('app_default', 'oncall', '/repo', false, undefined, '/trace');
+    expect(live.defaultOncall?.traceBytedcli).toBe(true);
+
+    const off = await store.setWorkingDirMode('app_default', 'oncall', '/repo', false, undefined, '/trace', false);
+    expect(off).toMatchObject({ ok: true });
+    expect(off.ok && off.defaultOncall).not.toHaveProperty('traceBytedcli');
+    expect(live.defaultOncall).not.toHaveProperty('traceBytedcli');
+    expect(readConfig().defaultOncall).not.toHaveProperty('traceBytedcli');
+  });
+
+  it('applies the same trace directory semantics to legacy default Oncall updates', async () => {
+    writeConfig({ defaultOncall: { enabled: true, workingDir: '/repo', since: 1, traceDir: '  ' } });
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    const live = registry.getBot('app_default').config;
+    expect(live.defaultOncall).not.toHaveProperty('traceDir');
+    for (const patch of [
+      { enabled: true, workingDir: '/repo', traceDir: ' ~/trace ' },
+      { enabled: false, workingDir: '', traceDir: '' },
+      { enabled: true, workingDir: '/repo' },
+    ]) {
+      expect(await store.updateBotDefaultOncall('app_default', patch))
+        .toMatchObject({ ok: true, defaultOncall: { traceDir: '~/trace' } });
+      expect(readConfig().defaultOncall.traceDir).toBe('~/trace');
+      expect(live.defaultOncall?.traceDir).toBe('~/trace');
+    }
+    await store.updateBotDefaultOncall('app_default', { enabled: true, workingDir: '/repo', traceDir: '' });
+    expect(readConfig().defaultOncall).not.toHaveProperty('traceDir');
+    expect(live.defaultOncall).not.toHaveProperty('traceDir');
+  });
 
   it('stamps since on every enabled save (informational only — no cut-off semantics)', async () => {
     writeConfig({

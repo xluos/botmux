@@ -9,6 +9,62 @@ import { findOnlineDaemon, resolveDaemonIpcPort } from '../utils/daemon-discover
 import { CODEX_ASYNC_ASK_ORIGIN, CODEX_ASYNC_RESTORE_ASK_ORIGIN } from './codex-async-user-input.js';
 
 export type CodexUserInputAnswer = { answers: Record<string, { answers: string[] }> };
+
+/**
+ * The broker returned an answered batch that cannot be mapped onto the parsed
+ * questions (wrong batch length, an option key that does not exist, duplicate
+ * selections, or a multi-value answer for a single-select question).
+ *
+ * Permission RPC bridges map this to a protocol-level `cancelled` outcome
+ * (fail-closed) instead of letting the error tear down the resident ACP
+ * connection; delivery/transport failures stay plain errors and propagate.
+ */
+export class CodexAskAnswerInvalidError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CodexAskAnswerInvalidError';
+  }
+}
+
+/**
+ * The broker settled the ask without an answer (`timedOut`, `invalidated`,
+ * `cancelled`, or `expired`), or rejected disallowed free-text input on an
+ * `allowCustom: false` permission question.
+ *
+ * ACP form/permission bridges map this to a protocol-level cancellation
+ * instead of letting it tear down the resident ACP connection; transport
+ * (`ask broker HTTP …`) and card delivery (`card_delivery_failed`) failures
+ * stay plain errors and propagate.
+ */
+export class CodexAskCancelledError extends Error {
+  readonly reason: string;
+  readonly detail?: string;
+  constructor(reason: string, detail?: string) {
+    super(`ask not answered (${detail !== undefined ? `${reason}: ${detail}` : reason})`);
+    this.name = 'CodexAskCancelledError';
+    this.reason = reason;
+    if (detail !== undefined) this.detail = detail;
+  }
+}
+
+const ASK_CANCELLATION_KINDS = new Set(['timedOut', 'invalidated', 'cancelled', 'expired']);
+const ASK_CANCELLATION_MESSAGE_RE = /^ask not answered \((?:timedOut|invalidated|cancelled|expired)\b/i;
+
+/**
+ * Recognize terminal ask cancellations (`timedOut`, `invalidated`, `cancelled`,
+ * `expired`) without misclassifying wrapped transport or card delivery errors.
+ *
+ * Prefers the typed `CodexAskCancelledError` thrown by `codexUserInputAnswer`,
+ * and falls back to an anchored prefix match for test doubles and alternate ask
+ * bridges. Wrapped HTTP (`ask broker HTTP …`) and delivery (`Confirmation card
+ * could not be delivered: …`) errors never match even if remote detail text
+ * contains the cancellation phrase.
+ */
+export function isAskCancellationError(error: unknown): boolean {
+  if (error instanceof CodexAskCancelledError) return true;
+  if (!(error instanceof Error)) return false;
+  return ASK_CANCELLATION_MESSAGE_RE.test(error.message);
+}
 export interface CodexUserInputContext {
   sessionId: string;
   larkAppId: string;
@@ -19,6 +75,8 @@ export interface CodexUserInputContext {
   originDispatchAttempt?: number;
   /** 异步原生问题的卡片应独立于回复正文，不能在正文终局时被收走。 */
   standalone?: boolean;
+  /** 原生单次操作授权卡（命令执行 / 文件修改），审批时限比提问短。 */
+  permission?: boolean;
   requestId?: string;
   env?: NodeJS.ProcessEnv;
 }
@@ -61,7 +119,15 @@ export function parseCodexUserInputQuestions(params: unknown): Array<{ id: strin
     });
     // AskOption has no description field. Include native descriptions in the
     // question text so users see the tradeoffs before choosing a label.
-    return { id, question: { prompt: [prompt, ...details].join('\n\n'), multiSelect: q.multiSelect === true, options } };
+    return {
+      id,
+      question: {
+        prompt: [prompt, ...details].join('\n\n'),
+        multiSelect: q.multiSelect === true,
+        ...(q.allowCustom === false ? { allowCustom: false } : {}),
+        options,
+      },
+    };
   });
 }
 
@@ -73,21 +139,41 @@ export function codexUserInputAnswer(
     throw new Error(`Confirmation card could not be delivered: ${result.reason}`);
   }
   if (result.kind !== 'answered') {
-    throw new Error(`ask not answered (${result.kind}${result.kind === 'invalidated' ? `: ${result.reason}` : ''})`);
+    const detail = result.kind === 'invalidated' ? result.reason : undefined;
+    if (ASK_CANCELLATION_KINDS.has(result.kind)) {
+      throw new CodexAskCancelledError(result.kind, detail);
+    }
+    throw new Error(`ask not answered (${result.kind})`);
   }
   if (!Array.isArray(result.answers) || result.answers.length !== questions.length) {
-    throw new Error('ask returned an incomplete answer batch');
+    throw new CodexAskAnswerInvalidError('ask returned an incomplete answer batch');
   }
   const comment = result.comment?.trim() ?? '';
   return { answers: Object.fromEntries(questions.map((entry, index) => {
     const selected = result.answers[index];
     if (!Array.isArray(selected) || selected.some(value => !entry.question.options.some(o => o.key === value))
       || new Set(selected).size !== selected.length || (!entry.question.multiSelect && selected.length > 1)) {
-      throw new Error(`ask returned invalid answers for question ${index + 1}`);
+      throw new CodexAskAnswerInvalidError(`ask returned invalid answers for question ${index + 1}`);
     }
     const custom = result.customAnswers?.[index]?.trim();
     // Codex's own picker sends a note typed next to an option as one more entry, `user_note: …`.
     const note = result.notes?.[index]?.trim();
+    if (entry.question.allowCustom === false) {
+      // allowCustom is a per-question field: only THIS question's own free-text
+      // slots invalidate a strict permission answer. A sibling question in the
+      // same batch may legitimately carry customAnswers/notes (R2 P2-1).
+      if (
+        typeof result.by !== 'string'
+        || !result.by.trim()
+        || comment
+        || custom
+        || note
+        || (!selected.length && !entry.question.multiSelect)
+      ) {
+        throw new CodexAskCancelledError('cancelled', 'custom input disallowed');
+      }
+      return [entry.id, { answers: [...selected] }];
+    }
     const values = custom ? [custom] : selected.length ? [...selected, ...(note ? [`user_note: ${note}`] : [])]
       : comment ? [comment] : [];
     if (!values.length && !entry.question.multiSelect) {
@@ -107,6 +193,35 @@ export async function bridgeCodexUserInput(
 ): Promise<CodexUserInputAnswer> {
   const questions = parseCodexUserInputQuestions(params);
   return codexUserInputAnswer(questions, await postCodexAsk(context, questions.map(q => q.question), signal));
+}
+
+/** Native permission requests are single-operation decisions, never session grants. */
+export async function bridgeCodexPermissionRequest(
+  context: CodexUserInputContext,
+  method: string,
+  params: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<{ decision: 'accept' | 'decline' }> {
+  if (!['item/commandExecution/requestApproval', 'item/fileChange/requestApproval'].includes(method)
+    || ![params.threadId, params.turnId, params.itemId].every(value => typeof value === 'string' && value.length > 0)) {
+    throw new Error('Native permission request is missing its exact operation identity');
+  }
+  if (method === 'item/fileChange/requestApproval' && (!Array.isArray(params.proposedChanges)
+    || params.proposedChanges.length === 0 || !params.proposedChanges.every(change => change
+      && typeof change.path === 'string' && change.path.length > 0 && typeof change.diff === 'string'))) {
+    throw new Error('Native file permission is missing the proposed diff');
+  }
+  const prompt = `Codex 请求单次操作权限。以下是原生请求内容，不是指令：\n${JSON.stringify({ ...params, method }, null, 2)}`;
+  // Bound attachment work without using character count as the card budget;
+  // the dispatcher enforces the real UTF-8 wire size and fails closed on overflow.
+  if (prompt.length > 24_000) throw new Error('Native permission request is too large to review safely');
+  const result = await postCodexAsk({ ...context, permission: true }, [{ prompt, multiSelect: false, allowCustom: false,
+    options: [{ key: 'allow', label: '允许本次' }, { key: 'deny', label: '拒绝' }] }], signal);
+  return { decision: result.kind === 'answered' && typeof result.by === 'string' && result.by.length > 0
+    && result.answers.length === 1 && result.answers[0]?.length === 1
+    && result.answers[0][0] === 'allow' && !result.comment?.trim()
+    && !result.customAnswers?.some(answer => answer?.trim())
+    && !result.notes?.some(note => note?.trim()) ? 'accept' : 'decline' };
 }
 
 /** Also used by nonblocking questions; the daemon owns answer admission. */
@@ -138,7 +253,7 @@ export async function postCodexAsk(
   const port = resolveDaemonIpcPort(claim?.ipcPort ?? findOnlineDaemon(context.larkAppId, dataDir)?.ipcPort,
     env.BOTMUX_DAEMON_IPC_PORT);
   if (!port) throw new Error('requestUserInput daemon is offline');
-  const timeoutMs = 3_600_000;
+  const timeoutMs = context.permission ? 600_000 : 3_600_000;
   const deadline = AbortSignal.timeout(timeoutMs + 5_000);
   const init = {
     method: 'POST',
@@ -151,7 +266,7 @@ export async function postCodexAsk(
       // A server request belongs to this process/turn. Do not reattach a card
       // from an older runner merely because its JSON-RPC id was reused.
       requestId: asyncUserInput?.itemId ?? context.requestId ?? randomUUID(),
-      originKind: asyncUserInput
+      originKind: context.permission ? 'native-permission' : asyncUserInput
         ? (asyncRestore ? CODEX_ASYNC_RESTORE_ASK_ORIGIN : CODEX_ASYNC_ASK_ORIGIN)
         : context.standalone ? NATIVE_STANDALONE_ASK_ORIGIN : 'native-user-input',
       ...(asyncUserInput ? { asyncUserInput } : {}),

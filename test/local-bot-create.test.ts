@@ -7,7 +7,7 @@
  * Run: bunx vitest run test/local-bot-create.test.ts test/dashboard-bot-onboarding-local.test.ts
  */
 import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -83,6 +83,89 @@ describe('fleet credential preflight', () => {
     expect(warnings.join('\n')).toContain('network');
   });
 
+  it('validates hosted bots without requiring or inspecting residual direct credentials', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'pr4944-hosted-cred-'));
+    const credentialRef = join(root, 'hosted.json');
+    writeFileSync(credentialRef, JSON.stringify({ hbt: 'hbt-unit', hostedBotId: 'hb_unit' }), { mode: 0o600 });
+    chmodSync(credentialRef, 0o600);
+    const validate = vi.fn(async () => ({ ok: true as const }));
+    try {
+      const invalid = await findInvalidFleetCredentials([
+        {
+          larkAppId: 'cli_hosted',
+          larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.com', credentialRef },
+          // Residual direct fields are outside the hosted credential boundary.
+          clientAssertion: {} as never,
+        },
+        {
+          larkAppId: 'cli_hosted_missing_ref',
+          larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.com' },
+        },
+      ], {
+        validate,
+        brandOf: () => 'feishu',
+      });
+      expect(invalid).toEqual([
+        { appId: 'cli_hosted_missing_ref', reason: 'larkTransport.credentialRef 缺失' },
+      ]);
+      expect(validate).toHaveBeenCalledWith(
+        'cli_hosted', '', 'feishu', undefined,
+        expect.objectContaining({ larkTransport: expect.objectContaining({ mode: 'hosted' }) }),
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('treats a missing or unreadable persisted credential file as a deterministic config error', async () => {
+    const validate = vi.fn(async () => ({ ok: true as const }));
+    const warn = vi.fn();
+    const missingRef = join(mkdtempSync(join(tmpdir(), 'pr4944-missing-')), 'does-not-exist.json');
+    const invalid = await findInvalidFleetCredentials([
+      {
+        larkAppId: 'cli_missing_file',
+        larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.com', credentialRef: missingRef },
+      },
+    ], {
+      validate,
+      brandOf: () => 'feishu',
+      warn,
+    });
+    expect(invalid).toHaveLength(1);
+    expect(invalid[0]?.appId).toBe('cli_missing_file');
+    expect(invalid[0]?.reason).toContain('credential file');
+    // The generic reason must not leak the absolute path.
+    expect(JSON.stringify(invalid)).not.toContain(missingRef);
+    // A local file failure must not become a network probe/warning.
+    expect(validate).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('classifies malformed hosted transport as deterministic config errors, not network warnings', async () => {
+    const validate = vi.fn(async () => ({ ok: true as const }));
+    const warn = vi.fn();
+    const invalid = await findInvalidFleetCredentials([
+      {
+        larkAppId: 'cli_relative_ref',
+        larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.com', credentialRef: 'relative.json' },
+      },
+      {
+        larkAppId: 'cli_bad_platform',
+        larkTransport: { mode: 'hosted', platformUrl: 'not-a-url' },
+      },
+    ], {
+      validate,
+      brandOf: () => 'feishu',
+      warn,
+    });
+    expect(invalid).toHaveLength(2);
+    expect(invalid[0]?.reason).toContain('absolute file path');
+    expect(invalid[1]?.reason).toContain('OpenAPI base URL');
+    // Deterministic format errors must not be probed as network failures.
+    expect(validate).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it('keyless assertion bots still pass appId/structure gates; malformed keyless entries fail closed', async () => {
     const validate = vi.fn(async () => ({ ok: true as const }));
     const invalid = await findInvalidFleetCredentials([
@@ -146,6 +229,8 @@ describe('supported CLI selection', () => {
 });
 
 describe('setup add --local', () => {
+  // A real executable on both Linux and macOS. No CLI is launched by setup.
+  const executable = process.execPath;
   it('writes a startable local bot and leaves Feishu fields unset', async () => {
     const home = mkdtempSync(join(tmpdir(), 'botmux-local-home-'));
     homes.push(home);
@@ -204,19 +289,18 @@ describe('setup add --local', () => {
     homes.push(home);
     const work = mkdtempSync(join(tmpdir(), 'botmux-local-trae-work-'));
     homes.push(work);
-    // /bin/true only satisfies the existing executable check. It is not Trae.
     const { stdout } = await runCli(home, [
       'setup', 'add', '--local',
       '--name', 'Trae Choice',
       '--cli', 'traecli',
-      '--cli-path', '/bin/true',
+      '--cli-path', executable,
       '--default-working-dir', work,
       '--json',
     ]);
     const payload = JSON.parse(stdout);
     expect(payload.ok).toBe(true);
     expect(payload.bot.cliId).toBe('traex');
-    expect(payload.bot.cliPathOverride).toBe('/bin/true');
+    expect(payload.bot.cliPathOverride).toBe(executable);
     expect(payload.bot.larkAppId).toBe('local_trae_choice');
     const raw = JSON.parse(readFileSync(join(home, '.botmux', 'bots.json'), 'utf8'));
     expect(raw[0].cliId).toBe('traex');
@@ -230,7 +314,7 @@ describe('setup add --local', () => {
       'setup', 'add', '--local',
       '--name', 'Custom Runtime',
       '--cli', 'codex',
-      '--cli-runtime', JSON.stringify({ id: 'vendor', executable: '/bin/true' }),
+      '--cli-runtime', JSON.stringify({ id: 'vendor', executable }),
       '--default-working-dir', home,
       '--json',
     ]);
@@ -239,16 +323,16 @@ describe('setup add --local', () => {
     const raw = JSON.parse(readFileSync(join(home, '.botmux', 'bots.json'), 'utf8'));
     expect(raw[0]).toMatchObject({
       cliId: 'codex',
-      cliRuntime: { id: 'vendor', executable: '/bin/true' },
-      cliPathOverride: '/bin/true',
+      cliRuntime: { id: 'vendor', executable },
+      cliPathOverride: executable,
     });
     expect(() => parseBotConfigsFromText(JSON.stringify(raw))).not.toThrow();
   }, 60_000);
 
   it('rejects null and conflicting runtime sources without writing a bot', async () => {
-    const runtime = JSON.stringify({ id: 'vendor', executable: '/bin/true' });
+    const runtime = JSON.stringify({ id: 'vendor', executable });
     for (const testCase of [
-      { name: 'json-null', runtime: 'null', cliPath: '/bin/true', expected: '--cli-runtime 必须是 JSON 对象或 -' },
+      { name: 'json-null', runtime: 'null', cliPath: executable, expected: '--cli-runtime 必须是 JSON 对象或 -' },
       { name: 'dual-source', runtime, cliPath: '/bin/false', expected: 'cliRuntime conflicts with cliPathOverride' },
     ]) {
       const home = mkdtempSync(join(tmpdir(), `botmux-local-runtime-${testCase.name}-`));

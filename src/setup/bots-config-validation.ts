@@ -12,6 +12,7 @@ import { normalizeEnvPolicy } from '../core/env-policy.js';
 import { normalizeExistingAppServerConfig } from '../core/existing-app-server.js';
 import { parseSandboxNetworkPolicy } from '../core/sandbox-network-policy.js';
 import { normalizeCredentialsSourceDir } from '../services/cli-credential-source.js';
+import { normalizeClaudeCodeBotConfig } from '../services/claude-mcp-isolation-policy.js';
 import { normalizeCodexInstancePool, validateCodexInstanceRoster } from '../services/codex-instance-pool.js';
 import { assertCodexProfileConfig, normalizeCodexProfile } from '../services/codex-profiles.js';
 import { normalizeFeedbackPolicyLayer } from '../services/feedback-policy-resolver.js';
@@ -22,8 +23,10 @@ import { normalizeNoProgressNotifyPolicy } from '../services/no-progress-notify-
 import { normalizeOncallGroupPolicy } from '../services/oncall-group-policy.js';
 import { parseTriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import { normalizeVcMeetingListenerPolicy } from '../services/vc-meeting-listener-policy.js';
+import { isQoderPermissionModeAllowed, normalizeQoderPermissionMode } from '../services/qoder-permission-mode.js';
 import { isLocalBotId } from './local-bot.js';
 import { normalizeLarkClientAssertionConfig } from '../im/lark/client-assertion.js';
+import { parseLarkTransportConfig } from '../im/lark/hosted/transport-config.js';
 
 export type BotConfigValidationResult =
   | { ok: true; count: number }
@@ -91,15 +94,30 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
         }
       }
 
+      // Parse larkTransport with the same strict, side-effect-free parser the
+      // daemon uses. A malformed hosted row (missing/non-HTTPS platformUrl,
+      // relative credentialRef, unknown keys, bad hostedBotId) must be rejected
+      // at write time too — otherwise the write validator/fleet preflight say
+      // ok while parseBotConfigsFromText later throws.
+      let parsedTransport: ReturnType<typeof parseLarkTransportConfig>;
+      try {
+        parsedTransport = parseLarkTransportConfig(entry.larkTransport, `bots.json entry ${i}.larkTransport`);
+      } catch (error) {
+        return { ok: false, message: `bots.json entry ${i}: ${error instanceof Error ? error.message : String(error)}` };
+      }
+      const hostedTransport = parsedTransport?.mode === 'hosted';
+
+      // A valid hosted row ignores residual direct clientAssertion/secret
+      // fields; the daemon parser and fleet preflight reach the same verdict.
       const clientAssertion = entry.clientAssertion === undefined ? undefined : normalizeLarkClientAssertionConfig(entry.clientAssertion);
-      if (entry.clientAssertion !== undefined && !clientAssertion) {
+      if (!hostedTransport && entry.clientAssertion !== undefined && !clientAssertion) {
         return { ok: false, message: `bots.json entry ${i} has invalid clientAssertion` };
       }
       if (entry.apiOnly === true) {
         if (entry.larkAppSecret !== undefined && typeof entry.larkAppSecret !== 'string') {
           return { ok: false, message: `bots.json entry ${i} has invalid larkAppSecret` };
         }
-      } else if (!clientAssertion && (typeof entry.larkAppSecret !== 'string' || entry.larkAppSecret.trim().length === 0)) {
+      } else if (!hostedTransport && !clientAssertion && (typeof entry.larkAppSecret !== 'string' || entry.larkAppSecret.trim().length === 0)) {
         return { ok: false, message: `bots.json entry ${i} is missing larkAppSecret or clientAssertion` };
       }
 
@@ -180,6 +198,23 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
       }
       if (entry.autoApprovePermissionRequests != null && typeof entry.autoApprovePermissionRequests !== 'boolean') {
         throw new Error(`Bot config [${i}]: autoApprovePermissionRequests must be true or false`);
+      }
+      // The loader treats null/blank as unset (legacy default), so validation
+      // must accept the same values or a config the loader accepts would block
+      // restart. The Qoder constraints apply only to qodercli; the loader drops
+      // the field on every non-qoder CLI.
+      const rawQoderMode = entry.qoderPermissionMode;
+      const qoderModeBlank = rawQoderMode === null
+        || rawQoderMode === undefined
+        || (typeof rawQoderMode === 'string' && rawQoderMode.trim() === '');
+      if (entryCliId === 'qodercli' && rawQoderMode !== undefined && !qoderModeBlank) {
+        const normalizedQoderMode = normalizeQoderPermissionMode(rawQoderMode);
+        if (!normalizedQoderMode) {
+          throw new Error(`Bot config [${i}]: invalid qoderPermissionMode`);
+        }
+        if (!isQoderPermissionModeAllowed(normalizedQoderMode, entry.disableCliBypass === true)) {
+          throw new Error(`Bot config [${i}]: qoderPermissionMode "yolo" cannot be combined with disableCliBypass`);
+        }
       }
       if (
         entry.protectedResults === true
@@ -280,6 +315,12 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
       }
       if (entry.sandboxNetworkPolicy !== undefined) {
         parseSandboxNetworkPolicy(entry.sandboxNetworkPolicy);
+      }
+      // The daemon loader warns and drops an invalid claudeCode block to keep
+      // fleet load resilient; the write path rejects it so a typo cannot
+      // silently leave an opted-in MCP isolation control disabled.
+      if (entry.claudeCode !== undefined) {
+        normalizeClaudeCodeBotConfig(entry.claudeCode);
       }
 
       // Roster validation normalizes the pool again; preserve the complete entry so

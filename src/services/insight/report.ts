@@ -1,11 +1,13 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { basename, isAbsolute, relative } from 'node:path';
-import { resolveSessionTranscriptPath } from '../transcript-resolver.js';
+import { statSafeRegularFile } from '../safe-transcript-open.js';
+import { resolveSessionTranscriptPath, type ResolvedTranscriptPath } from '../transcript-resolver.js';
 import { isReadPhase, isWritePhase, isInteractiveWaitTool } from './classify.js';
 import { buildSubagentLanes } from './subagent-reader.js';
 import { parseAntigravityInsight } from './antigravity-span-reader.js';
 import { parseClaudeInsight } from './claude-span-reader.js';
 import { parseCodexInsight } from './codex-span-reader.js';
+import { FULL_PROMPT_MAX } from './prompt.js';
 import { safeErrorMessage, toSafeSpan } from './redact.js';
 import type {
   AgentSay,
@@ -15,6 +17,7 @@ import type {
   InsightConversationMessage,
   InsightConversationRole,
   InsightParseResult,
+  InsightReaderOptions,
   InsightPhase,
   InsightOverviewSessionInput,
   InsightReportQuery,
@@ -165,7 +168,7 @@ function conversationUnavailable(
   };
 }
 
-function parseForKind(kind: string, path: string, opts: { promptMax?: number } = {}): InsightParseResult | null {
+function parseForKind(kind: string, path: string, opts: InsightReaderOptions = {}): InsightParseResult | null {
   if (kind === 'claude') return parseClaudeInsight(path, opts);
   if (kind === 'codex' || kind === 'traex') return parseCodexInsight(path, opts);
   if (kind === 'antigravity') return parseAntigravityInsight(path, opts);
@@ -176,17 +179,15 @@ function isSupportedTranscriptKind(kind: string): boolean {
   return kind === 'claude' || kind === 'codex' || kind === 'traex' || kind === 'antigravity';
 }
 
-function cachedParseForKind(kind: string, path: string): InsightParseResult | null {
-  let key: string;
-  try {
-    const st = statSync(path);
-    key = `${kind}:${path}:${st.mtimeMs}:${st.size}`;
-  } catch {
-    key = `${kind}:${path}:missing`;
+function cachedParseForKind(kind: string, path: string, writableTreeRoot?: string): InsightParseResult | null {
+  const st = statSafeRegularFile(path, writableTreeRoot);
+  if (!st) {
+    throw new Error(`refusing to parse unsafe or non-regular transcript: ${path}`);
   }
+  const key = `${kind}:${writableTreeRoot ?? ''}:${path}:${st.dev}:${st.ino}:${st.mtimeMs}:${st.size}`;
   const hit = parseCache.get(key);
   if (hit) return hit;
-  const parsed = parseForKind(kind, path);
+  const parsed = parseForKind(kind, path, writableTreeRoot ? { writableTreeRoot } : {});
   if (!parsed) return null;
   if (parseCache.size >= PARSE_CACHE_MAX && !parseCache.has(key)) {
     const oldest = parseCache.keys().next().value;
@@ -1014,10 +1015,13 @@ function buildConversationProjection(turns: TurnTimelineTurn[]): InsightConversa
   return messages;
 }
 
-function conversationSearchText(message: InsightConversationMessage): string {
+function conversationSearchText(message: InsightConversationMessage, promptSearchText?: string): string {
   const parts = [
     message.author,
-    message.text,
+    // Search the full scrubbed prompt together with the displayed preview. The
+    // full text recovers words past the preview cut; the preview retains the
+    // synthetic truncation ellipsis that older searches could match.
+    ...(promptSearchText ? [promptSearchText, message.text] : [message.text]),
     message.role,
     message.severity,
     ...(message.tags ?? []),
@@ -1036,16 +1040,18 @@ function conversationSearchText(message: InsightConversationMessage): string {
 function filterConversationMessages(
   messages: InsightConversationMessage[],
   opts: BuildInsightTurnPromptOptions,
+  search: string | undefined,
+  turnPrompts: InsightParseResult['turnPrompts'],
 ): InsightConversationMessage[] {
-  const q = opts.q?.trim().toLowerCase();
   const turns = opts.turnIndexes?.length ? new Set(opts.turnIndexes.map(x => Math.max(0, Math.floor(x)))) : undefined;
   return messages.filter(message => {
     if (turns && !turns.has(message.turnIndex)) return false;
     if (opts.role && message.role !== opts.role) return false;
     if (opts.severity && message.severity !== opts.severity) return false;
     if (opts.tag && !(message.tags ?? []).includes(opts.tag)) return false;
-    if (q && !conversationSearchText(message).includes(q)) return false;
-    return true;
+    if (!search) return true;
+    const promptSearchText = message.role === 'agent' ? undefined : turnPrompts?.[message.turnIndex]?.searchText;
+    return conversationSearchText(message, promptSearchText).includes(search);
   });
 }
 
@@ -1058,15 +1064,19 @@ function buildDetailTimelineFromParsed(parsed: InsightParseResult, slowThreshold
 
 function resolveAndParseForPrompt(
   q: InsightReportQuery,
-  promptMax: number,
+  readerOpts: InsightReaderOptions,
+  resolution?: { resolved: ResolvedTranscriptPath | null },
 ): { parsed: InsightParseResult; kind: string } | { error: 'unsupported_cli' | 'transcript_missing' | 'parse_error' } {
   if (q.cliId && !SUPPORTED_CLI_IDS.has(q.cliId)) return { error: 'unsupported_cli' };
-  const resolved = resolveSessionTranscriptPath(q);
+  const resolved = resolution ? resolution.resolved : resolveSessionTranscriptPath(q);
   if (!resolved) return { error: 'transcript_missing' };
   if (!isSupportedTranscriptKind(resolved.kind)) return { error: 'unsupported_cli' };
   if (!existsSync(resolved.path)) return { error: 'transcript_missing' };
   try {
-    const parsed = parseForKind(resolved.kind, resolved.path, { promptMax });
+    const parsed = parseForKind(resolved.kind, resolved.path, {
+      ...readerOpts,
+      ...(resolved.writableTreeRoot ? { writableTreeRoot: resolved.writableTreeRoot } : {}),
+    });
     if (!parsed) return { error: 'unsupported_cli' };
     return { parsed, kind: resolved.kind };
   } catch {
@@ -1082,7 +1092,7 @@ export function buildSafeInsightTurnDetail(
   const turnIndex = Math.max(0, Math.floor(turnIndexInput));
   const offset = Math.max(0, Math.floor(opts.offset ?? 0));
   const limit = Math.min(Math.max(Math.floor(opts.limit ?? 4000) || 4000, 1), 20_000);
-  const resolved = resolveAndParseForPrompt(q, Number.MAX_SAFE_INTEGER);
+  const resolved = resolveAndParseForPrompt(q, { promptMax: FULL_PROMPT_MAX });
   if ('error' in resolved) return promptUnavailable(q, turnIndex, offset, limit, resolved.error);
   const parsed = resolved.parsed;
 
@@ -1116,14 +1126,23 @@ export function buildSafeInsightTurnDetail(
 
 export function buildSafeInsightConversation(
   q: InsightReportQuery,
-  opts: BuildInsightTurnPromptOptions = {},
+  opts: BuildInsightTurnPromptOptions & {
+    maxTranscriptBytes?: number;
+    /** Internal callers may pin the exact resolution used for cursor identity. */
+    transcriptResolution?: ResolvedTranscriptPath | null;
+    /** Return the whole bounded projection once instead of a UI-sized page. */
+    returnAll?: boolean;
+  } = {},
 ): SafeInsightConversation {
   const offset = Math.max(0, Math.floor(opts.offset ?? 0));
   const limit = Math.min(Math.max(Math.floor(opts.limit ?? 50) || 50, 1), 200);
-  const resolved = resolveAndParseForPrompt(q, 400);
+  const search = opts.q?.trim().toLowerCase();
+  const resolved = resolveAndParseForPrompt(q, {
+    includePromptSearchText: Boolean(search), maxTranscriptBytes: opts.maxTranscriptBytes,
+  }, opts.transcriptResolution === undefined ? undefined : { resolved: opts.transcriptResolution });
   if ('error' in resolved) return conversationUnavailable(q, offset, limit, resolved.error);
   const turnTimeline = buildDetailTimelineFromParsed(resolved.parsed, DEFAULT_SLOW_THRESHOLD_MS);
-  let all = filterConversationMessages(buildConversationProjection(turnTimeline), opts);
+  let all = filterConversationMessages(buildConversationProjection(turnTimeline), opts, search, resolved.parsed.turnPrompts);
   if (opts.activityWindow) {
     const { from, to, contextTurns } = opts.activityWindow;
     const activity = resolved.parsed.turnActivityMs ?? [];
@@ -1135,19 +1154,20 @@ export function buildSafeInsightConversation(
     all = today.size ? all.filter(m => today.has(m.turnIndex) || context.has(m.turnIndex))
       .map(m => ({ ...m, turnAtMs: activity[m.turnIndex] })) : [];
   }
-  const messages = all.slice(offset, offset + limit);
+  const messages = opts.returnAll ? all.slice(offset) : all.slice(offset, offset + limit);
   const nextOffset = offset + messages.length;
-  const hasMore = nextOffset < all.length;
+  const hasMore = !opts.returnAll && nextOffset < all.length;
   return {
     sessionId: q.sessionId,
     cliId: q.cliId ?? 'unknown',
     status: 'ok',
     offset,
-    limit,
+    limit: opts.returnAll ? messages.length : limit,
     total: all.length,
     ...(hasMore ? { nextOffset } : {}),
     hasMore,
     messages,
+    ...(resolved.parsed.partial ? { partial: true as const } : {}),
   };
 }
 
@@ -1162,7 +1182,7 @@ export function buildSafeInsightReport(q: InsightReportQuery, opts: BuildInsight
 
   let parsed: InsightParseResult;
   try {
-    const maybe = cachedParseForKind(resolved.kind, resolved.path);
+    const maybe = cachedParseForKind(resolved.kind, resolved.path, resolved.writableTreeRoot);
     if (!maybe) return unsupported(q, detail, parsedAt, 'unsupported_cli');
     parsed = maybe;
   } catch {
@@ -1217,7 +1237,11 @@ export function buildSafeInsightReport(q: InsightReportQuery, opts: BuildInsight
     // Route through the shared parse cache so repeated detail fetches don't re-read
     // unchanged sub-agent transcripts.
     if (resolved.kind === 'claude') {
-      const lanes = buildSubagentLanes(resolved.path, p => cachedParseForKind('claude', p));
+      const lanes = buildSubagentLanes(
+        resolved.path,
+        p => cachedParseForKind('claude', p, resolved.writableTreeRoot),
+        { writableTreeRoot: resolved.writableTreeRoot },
+      );
       if (lanes.length) report.subagents = lanes;
     }
   }

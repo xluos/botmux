@@ -6,6 +6,8 @@ import { classifyPreviousTurnDispatch } from '../src/core/wait-dispatch.js';
 import { normalizeSessionRow } from '../src/services/session-observe.js';
 import { buildStreamingCard, getCliDisplayName } from '../src/im/lark/card-builder.js';
 import { t } from '../src/i18n/index.js';
+import { noteStartingCardNativeAcceptance } from '../src/core/starting-card-health.js';
+import { recordWorkerCliInputBacklog } from '../src/core/cli-input-backlog.js';
 
 function session(overrides: Partial<DaemonSession> = {}): DaemonSession {
   return { session: { status: 'active', rootMessageId: 'turn', cliId: 'traex' },
@@ -91,6 +93,29 @@ describe('observed session waiting', () => {
     expect(sessionWaiting(ds, 4000)).toBeUndefined();
   });
 
+  it('reports queued input while the CLI is idle, then clears it without changing turn status', () => {
+    const ds = session({ lastScreenStatus: 'idle', replyExecutionStarts: new Map() });
+    recordWorkerCliInputBacklog(ds.worker!, { pending: true });
+    const waiting = sessionWaiting(ds, 1000);
+    expect(waiting).toMatchObject({ reason: 'cli_input', sinceMs: 1000 });
+    const observed = normalizeSessionRow({
+      sessionId: 's', status: 'idle', queued: false, inputPending: true, waiting,
+    }, { observedAt: 5000 });
+    expect(observed).toMatchObject({ liveness: 'alive', turn: 'idle', queued: false, inputPending: true });
+    expect(observed.waiting).toMatchObject({ reason: 'cli_input', elapsedSeconds: 4 });
+    const card = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'idle', 'traex', 'hidden',
+      undefined, undefined, false, false, 'zh', undefined, undefined, false,
+      undefined, undefined, undefined, { waiting }));
+    expect(card.header.title.content).toContain(t('card.wait.cli_input', undefined, 'zh'));
+    expect(card.elements.find((e: { element_id?: string }) => e.element_id === 'botmux_stream_waiting').content)
+      .toContain(t('card.wait.hint.cli_input', undefined, 'zh'));
+
+    recordWorkerCliInputBacklog(ds.worker!, { pending: false });
+    expect(sessionWaiting(ds, 6000)).toBeUndefined();
+    expect(normalizeSessionRow({ sessionId: 's', status: 'idle', queued: false }, { observedAt: 6000 }).inputPending)
+      .toBeUndefined();
+  });
+
   it('drops settled, closed and quota-ready observations', () => {
     expect(sessionWaiting(session({ lastScreenStatus: 'idle' }), 1000)).toBeUndefined();
     const ds = session({ tuiPromptCardId: 'choice' }); ds.session.status = 'closed';
@@ -146,6 +171,27 @@ describe('observed session waiting', () => {
 });
 
 describe('previous_turn precise dispatch projection', () => {
+  it('stops calling an agy follow-up queued only after native acceptance of this attempt', () => {
+    const ds = session({
+      session: { status: 'active', cliId: 'antigravity' } as DaemonSession['session'],
+      currentTurnId: 'om_next',
+      turnDispatchAttemptHighWater: { turnId: 'om_next', dispatchAttempt: 2 },
+      captureIdentity: { workerGeneration: 2, revision: 1, turnId: 'om_old', dispatchAttempt: 1 },
+      streamCardDisplayTarget: { messageId: 'card', publication: 1, mode: 'waiting-exact-turn', turnId: 'om_next' },
+      typeAheadPromptTurnIds: ['om_next'],
+      typeAheadDeliveryByTurnId: new Map([['om_next', { channel: 'adapter-write' }]]),
+    });
+    expect(sessionWaiting(ds, 1000)?.dispatch?.state).toBe('queued');
+    noteStartingCardNativeAcceptance(ds, 'om_next', 1);
+    expect(sessionWaiting(ds, 1100)?.dispatch?.state).toBe('queued');
+    noteStartingCardNativeAcceptance(ds, 'om_next', 2);
+    expect(sessionWaiting(ds, 1200)).toBeUndefined();
+    expect(ds.captureIdentity?.turnId).toBe('om_old');
+    ds.workerGeneration = 3;
+    ds.captureIdentity = { workerGeneration: 3, revision: 1, turnId: 'om_old', dispatchAttempt: 1 };
+    expect(sessionWaiting(ds, 1300)?.dispatch?.state).toBe('queued');
+  });
+
   /** A card-bound follow-up turn waiting behind the captured active turn. */
   function previousTurnSession(overrides: Partial<DaemonSession> = {}): DaemonSession {
     return session({

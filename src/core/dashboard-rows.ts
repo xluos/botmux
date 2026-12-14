@@ -21,8 +21,17 @@ import { sessionSandboxDrift, type SandboxMode } from '../adapters/cli/sandbox-m
 import { type Brand, chatAppLink, threadAppLink } from '../im/lark/lark-hosts.js';
 import { getSessionUsageWithContext, type SessionTokenUsage } from './cost-calculator.js';
 import { buildContextUsage } from './session-context-usage.js';
+import { sanitizeSessionUsageCredits } from './dashboard-usage-patch.js';
+import { mergeAtomcodeLiveUsageWithRowUsage } from '../services/atomcode-live-notifications.js';
+import {
+  boundQoderAvailableCommands,
+  mergeQoderLiveUsageWithRowUsage,
+  sanitizeQoderRuntimeMode,
+  type QoderAvailableCommandSummary,
+} from '../services/qoder-live-notifications.js';
 import type { ObserveContext } from '../services/session-observe.js';
 import { readStatuslineSnapshot } from '../services/statusline-snapshot.js';
+import { sessionTraexHome } from '../services/transcript-resolver.js';
 import { config } from '../config.js';
 import { readSessionOpenTodos } from '../services/todo-state.js';
 import { normalizeRemoteRunnerTurnTodos } from '../adapters/backend/remote-runner-protocol.js';
@@ -39,7 +48,8 @@ import type { ExecutionActivity } from './execution-activity.js';
 import { supportsSessionPrivateGuidance } from '../utils/duty-turn.js';
 import { isActiveTurnSilentSchedule } from './silent-schedule-turns.js';
 import { listPendingAsks } from './ask-broker.js';
-import { isHookPermissionAsk } from './ask-hook/types.js';
+import { isPermissionApprovalAsk } from './ask-hook/types.js';
+import { hasReportedCliInputBacklog } from './cli-input-backlog.js';
 
 export interface SessionRow extends SessionMessagePreview {
   waiting?: SessionWaiting | null;
@@ -81,6 +91,12 @@ export interface SessionRow extends SessionMessagePreview {
    * sessions expose a basename-derived legacy identity. */
   runtimeId?: string;
   runtimeDisplayName?: string;
+  /** Live permission/execution mode reported by the executor (e.g. Qoder ACP `currentModeId`). */
+  runtimeMode?: string;
+  /** True for Qoder sessions where `disableCliBypass` blocks switching into `yolo` mode. */
+  qoderModeBypassBlocked?: boolean;
+  /** Live CLI-native ACP slash commands advertised by Qoder CLI (`available_commands_update`). */
+  qoderAvailableCommands?: QoderAvailableCommandSummary[];
   entryAgent?: NonNullable<Session['cliLaunchSnapshot']>['entryAgent'];
   entryAgentHit?: Session['entryAgentHit'];
   status: StreamStatus | 'closed' | 'dormant';
@@ -146,6 +162,9 @@ export interface SessionRow extends SessionMessagePreview {
   /** Dashboard「创建会话」入待办池：会话已建但 CLI 未起（parked），等激活才开跑。
    *  前端据此在卡片上显示「待开始 / 开始」入口、并把卡片钉在待办池列。 */
   queued?: boolean;
+  /** The live worker owns input that its CLI has not accepted yet (for example,
+   * behind native /rename). Unlike `queued`, this never means parked/not-running. */
+  inputPending?: boolean;
   executionCapacity?: Session['executionCapacity'];
   /** Live or dormant row waiting for its opening / promoted-tail submission ACK
    *  to clear the durable queued-activation gate. Omitted once settled. */
@@ -168,8 +187,14 @@ export interface SessionRow extends SessionMessagePreview {
   agentAttention?: { kind: string; reason: string; at: number; source?: 'agent' };
   /** 最近一轮的结果（core/session-task-status.ts）。缺失 = 读不到，前端归空闲。 */
   lastTurn?: SessionLastTurn;
+  /** Durable agent blockers used to restore needs-you before a terminal exists. */
+  turnDeliveryBlocks?: Session['turnDeliveryBlocks'];
   /** Main turn ended but this many background tasks are still running (live rows only). */
   backgroundTaskCount?: number;
+  /** True only when the live busy status is held solely by background tasks after
+   *  the latest managed turn completed, with no newer managed turn or direct/wake
+   *  live-work episode open. */
+  backgroundOnly?: boolean;
   /** True only while a live busy turn is proven to be a silent scheduled run
    *  (no newer non-silent turn has opened on this session). */
   activeTurnSilentSchedule?: boolean;
@@ -219,6 +244,8 @@ export interface SessionRow extends SessionMessagePreview {
   currentReplyTarget?: Session['currentReplyTarget'];
   quoteTargetId?: string;
   quoteTargetSenderOpenId?: string;
+  quoteTargetSenderIsBot?: boolean;
+  lastCallerOpenId?: string;
   codexAppDispatchLedger?: CodexAppDispatchLedgerEntry[];
 }
 
@@ -235,17 +262,29 @@ export function queuedActivationRowFields(
 function composeSendRoutingFields(
   s: Session,
   runtimeCurrentReplyTarget?: Session['currentReplyTarget'],
+  opts?: DashboardRowOptions,
 ): Pick<
   SessionRow,
-  'replyTargets' | 'turnReplyContexts' | 'currentReplyTarget' | 'quoteTargetId' | 'quoteTargetSenderOpenId' | 'codexAppDispatchLedger'
+  | 'replyTargets'
+  | 'turnReplyContexts'
+  | 'currentReplyTarget'
+  | 'quoteTargetId'
+  | 'quoteTargetSenderOpenId'
+  | 'quoteTargetSenderIsBot'
+  | 'lastCallerOpenId'
+  | 'codexAppDispatchLedger'
 > {
   const currentReplyTarget = runtimeCurrentReplyTarget ?? s.currentReplyTarget;
   return {
     ...(s.replyTargets ? { replyTargets: s.replyTargets } : {}),
-    ...(s.turnReplyContexts ? { turnReplyContexts: s.turnReplyContexts } : {}),
+    ...(opts?.includeTurnReplyContexts !== false && s.turnReplyContexts
+      ? { turnReplyContexts: s.turnReplyContexts }
+      : {}),
     ...(currentReplyTarget ? { currentReplyTarget } : {}),
     ...(s.quoteTargetId ? { quoteTargetId: s.quoteTargetId } : {}),
     ...(s.quoteTargetSenderOpenId ? { quoteTargetSenderOpenId: s.quoteTargetSenderOpenId } : {}),
+    ...(s.quoteTargetSenderIsBot !== undefined ? { quoteTargetSenderIsBot: s.quoteTargetSenderIsBot } : {}),
+    ...(s.lastCallerOpenId ? { lastCallerOpenId: s.lastCallerOpenId } : {}),
     ...(s.codexAppDispatchLedger ? { codexAppDispatchLedger: s.codexAppDispatchLedger } : {}),
   };
 }
@@ -312,7 +351,7 @@ interface SessionRowUsage {
 
 /** One transcript read (via the shared stat/incremental cache) feeds both the
  *  cumulative token totals and the context gauge — never two scans. */
-function readSessionRowUsage(s: Session, workingDir?: string): SessionRowUsage {
+function readSessionRowUsage(s: Session, workingDir?: string, opts?: DashboardRowOptions): SessionRowUsage {
   const cliId = s.cliId ?? 'unknown';
   const { snapshot, contextObservation } = getSessionUsageWithContext({
     cliId,
@@ -320,6 +359,8 @@ function readSessionRowUsage(s: Session, workingDir?: string): SessionRowUsage {
     cliSessionId: s.cliSessionId,
     cwd: workingDir ?? s.workingDir,
     larkAppId: s.larkAppId,
+    ...(cliId === 'traex' ? { traeHome: sessionTraexHome(s.sessionId, s.larkAppId, workingDir ?? s.workingDir) } : {}),
+    ...(opts?.fresh !== undefined ? { fresh: opts.fresh } : {}),
   });
   // A Remote Runner transcript lives behind the provider boundary; the
   // daemon-host resolver would be reading the wrong filesystem.
@@ -331,9 +372,7 @@ function readSessionRowUsage(s: Session, workingDir?: string): SessionRowUsage {
     try { statuslineWindowTokens = readStatuslineSnapshot(config.session.dataDir, s.sessionId)?.contextWindowTokens; }
     catch { /* best-effort: the window is optional */ }
   }
-  const credits = typeof snapshot.credits === 'number' && Number.isFinite(snapshot.credits) && snapshot.credits > 0
-    ? snapshot.credits
-    : undefined;
+  const credits = sanitizeSessionUsageCredits(snapshot.credits);
   const contextUsage = buildContextUsage({ snapshot, contextObservation, statuslineWindowTokens });
   return {
     tokenUsage: snapshot.tokens,
@@ -400,6 +439,33 @@ function sessionRuntimeFields(s: Session): Pick<SessionRow, 'runtimeId' | 'runti
   return {};
 }
 
+function isQoderBypassBlockedForRow(ds: DaemonSession): boolean {
+  if (ds.initConfig?.disableCliBypass === true) return true;
+  try {
+    return getBot(ds.larkAppId).config.disableCliBypass === true;
+  } catch {
+    return false;
+  }
+}
+
+function qoderLiveMetadataFields(
+  ds: DaemonSession,
+): Pick<SessionRow, 'runtimeMode' | 'qoderAvailableCommands' | 'qoderModeBypassBlocked'> {
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
+  if (cliId && cliId !== 'qodercli') return {};
+  const out: Pick<SessionRow, 'runtimeMode' | 'qoderAvailableCommands' | 'qoderModeBypassBlocked'> = {};
+  const mode = sanitizeQoderRuntimeMode(ds.activeRuntimeMode);
+  if (mode !== undefined) out.runtimeMode = mode;
+  if (Array.isArray(ds.qoderAvailableCommands)) {
+    const bounded = boundQoderAvailableCommands(ds.qoderAvailableCommands);
+    if (bounded !== undefined) out.qoderAvailableCommands = bounded;
+  }
+  if (cliId === 'qodercli' && isQoderBypassBlockedForRow(ds)) {
+    out.qoderModeBypassBlocked = true;
+  }
+  return out;
+}
+
 function modelPinField(s: Session, ds?: DaemonSession): Pick<SessionRow, 'modelPin'> {
   if (!s.modelPin) return {};
   let cfg: { cliId?: string } | undefined;
@@ -431,20 +497,36 @@ export interface DashboardRowOptions {
    */
   includeTokenUsage?: boolean;
   includeTranscriptTodos?: boolean;
+  /** Per-turn frozen reply contexts (up to 256 entries/session); needed by
+   *  `GET /api/sessions/:id` (`botmux send`), omitted on bulk list snapshots. */
+  includeTurnReplyContexts?: boolean;
 }
 
 /** A fleet snapshot may contain thousands of cold sessions. Read transcripts
  * only when composing an individual session's live update or detail. */
-export const bulkDashboardRowOptions = { includeTokenUsage: false, includeTranscriptTodos: false } as const;
+export const bulkDashboardRowOptions = {
+  includeTokenUsage: false,
+  includeTranscriptTodos: false,
+  includeTurnReplyContexts: false,
+} as const;
 
 function maybeSessionRowUsage(
   s: Session,
   workingDir: string | undefined,
   opts?: DashboardRowOptions,
   opts2?: { usePersistedSnapshot?: boolean },
+  ds?: DaemonSession,
 ): SessionRowUsage {
   if (opts2?.usePersistedSnapshot && s.tokenUsage !== undefined) return { tokenUsage: s.tokenUsage };
-  return opts?.includeTokenUsage === false ? { tokenUsage: null } : readSessionRowUsage(s, workingDir);
+  if (opts?.includeTokenUsage === false) return { tokenUsage: null };
+  const base = readSessionRowUsage(s, workingDir, opts);
+  if (ds?.qoderLiveUsage && (!s.cliId || s.cliId === 'qodercli')) {
+    return mergeQoderLiveUsageWithRowUsage(base, ds.qoderLiveUsage, s.cliSessionId);
+  }
+  if (ds?.atomcodeLiveUsage && (!s.cliId || s.cliId === 'atomcode')) {
+    return mergeAtomcodeLiveUsageWithRowUsage(base, ds.atomcodeLiveUsage, s.cliSessionId);
+  }
+  return base;
 }
 
 export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptions): SessionRow {
@@ -479,6 +561,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     entryAgent: ds.session.entryAgentHit?.agent ?? ds.session.cliLaunchSnapshot?.entryAgent,
     entryAgentHit: ds.session.entryAgentHit,
     ...sessionRuntimeFields(ds.session),
+    ...qoderLiveMetadataFields(ds),
     ...modelPinField(ds.session, ds),
     // 待办池(queued)会话 CLI 没起，不该算「忙」——报 'idle' 免得 overview 的忙碌
     // 计数/小圆点把它当在跑。看板列由 deriveKanbanColumn 按手动 backlog 定，不受此影响。
@@ -532,11 +615,12 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     ...(topicId ? { threadId: topicId } : {}),
     pendingRepo: !!ds.pendingRepo,
     queued: !!ds.session.queued,
+    ...(hasReportedCliInputBacklog(ds) ? { inputPending: true as const } : {}),
     executionCapacity: ds.session.executionCapacity,
     ...queuedActivationRowFields(ds.session),
     tuiPromptActive: !!ds.tuiPromptCardId || ds.stuckWarningNonce !== undefined,
     permissionPromptActive: listPendingAsks().some(ask =>
-      ask.larkAppId === ds.larkAppId && ask.sessionId === ds.session.sessionId && isHookPermissionAsk(ask)),
+      ask.larkAppId === ds.larkAppId && ask.sessionId === ds.session.sessionId && isPermissionApprovalAsk(ask)),
     agentAttention: ds.agentAttention
       ? {
           kind: ds.agentAttention.kind,
@@ -546,16 +630,18 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
         }
       : undefined,
     ...(ds.session.lastTurn ? { lastTurn: ds.session.lastTurn } : {}),
+    ...(ds.session.turnDeliveryBlocks ? { turnDeliveryBlocks: ds.session.turnDeliveryBlocks } : {}),
     ...(ds.backgroundTaskCount !== undefined ? { backgroundTaskCount: ds.backgroundTaskCount } : {}),
+    ...(ds.backgroundOnly === true ? { backgroundOnly: true } : {}),
     ...(activeTurnSilentSchedule ? { activeTurnSilentSchedule: true } : {}),
     ...(ds.busySinceAt !== undefined ? { busySinceAt: ds.busySinceAt } : {}),
-    ...maybeSessionRowUsage(ds.session, ds.workingDir, opts),
+    ...maybeSessionRowUsage(ds.session, ds.workingDir, opts, undefined, ds),
     openTodos: sessionOpenTodos(ds.session, ds.workingDir, opts),
     ...(ds.worker?.pid !== undefined ? { workerPid: ds.worker.pid } : {}),
     ...(ds.adoptedFrom?.originalCliPid !== undefined ? { adoptCliPid: ds.adoptedFrom.originalCliPid } : {}),
     ...sandboxDriftField(ds.session),
     ...buildSessionMessagePreview(ds.session),
-    ...composeSendRoutingFields(ds.session, ds.currentReplyTarget),
+    ...composeSendRoutingFields(ds.session, ds.currentReplyTarget, opts),
   };
 }
 
@@ -615,7 +701,7 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     ...(topicId ? { threadId: topicId } : {}),
     ...maybeSessionRowUsage(s, undefined, opts, { usePersistedSnapshot: true }),
     ...buildSessionMessagePreview(s),
-    ...composeSendRoutingFields(s),
+    ...composeSendRoutingFields(s, undefined, opts),
   };
 }
 
@@ -681,12 +767,13 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     executionCapacity: s.executionCapacity,
     ...queuedActivationRowFields(s),
     ...(s.lastTurn ? { lastTurn: s.lastTurn } : {}),
+    ...(s.turnDeliveryBlocks ? { turnDeliveryBlocks: s.turnDeliveryBlocks } : {}),
     hasHistory: !!(s.cliId || s.lastCliInput || s.backendType || s.adoptedFrom),
     quarantined: !!s.restoreQuarantinedAt,
     ...(failedRestoreRows.has(s.sessionId) ? { restoreFailed: true as const } : {}),
     ...sandboxDriftField(s),
     ...maybeSessionRowUsage(s, undefined, opts),
     ...buildSessionMessagePreview(s),
-    ...composeSendRoutingFields(s),
+    ...composeSendRoutingFields(s, undefined, opts),
   };
 }

@@ -301,14 +301,90 @@ export function registryTurnMayAuthenticateHuman(
   },
   turnId: string,
 ): boolean {
-  if (!isHumanInboundTurnId(turnId)) return false;
   if (s.replyTargets?.[turnId]?.crossChatOrigin || s.turnReplyContexts?.[turnId]?.crossChatOrigin) return false;
+  return turnIdIsFreshHumanInbound(s, turnId);
+}
+
+/** The recovery / synthetic-id half of registryTurnMayAuthenticateHuman, shared
+ *  with the cross-chat opt-in below so both paths exclude the same clones. */
+function turnIdIsFreshHumanInbound(
+  s: {
+    ordinaryTurnRecovery?: { logicalTurnId: string; currentTurnId: string };
+    failedTurnRecovery?: { turnId: string };
+    readonlyTaskContinuation?: { logicalTurnId: string; currentTurnId: string };
+  },
+  turnId: string,
+): boolean {
+  if (!isHumanInboundTurnId(turnId)) return false;
   const ordinary = s.ordinaryTurnRecovery;
   if (ordinary && ordinary.currentTurnId === turnId && turnId !== ordinary.logicalTurnId) return false;
   if (s.failedTurnRecovery?.turnId === turnId) return false;
   const readonly = s.readonlyTaskContinuation;
   if (readonly && readonly.currentTurnId === turnId && turnId !== readonly.logicalTurnId) return false;
   return true;
+}
+
+export interface CrossChatTurnOrigin {
+  sourceChatId: string;
+  followedChatId: string;
+  followedRootMessageId: string;
+}
+
+function asCrossChatTurnOrigin(value: unknown): CrossChatTurnOrigin | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const v = value as Record<string, unknown>;
+  const ok = (x: unknown): x is string => typeof x === 'string' && x.trim().length > 0;
+  if (!ok(v.sourceChatId) || !ok(v.followedChatId) || !ok(v.followedRootMessageId)) return undefined;
+  return { sourceChatId: v.sourceChatId, followedChatId: v.followedChatId, followedRootMessageId: v.followedRootMessageId };
+}
+
+/**
+ * Opt-in counterpart of registryTurnMayAuthenticateHuman + registryEntryProvesHumanSender
+ * for a turn the daemon routed in from a cross-chat followed thread.
+ *
+ * Those two helpers deliberately refuse such turns: the sender spoke in a
+ * DIFFERENT chat, so they must never be published as "the human of this
+ * session" to consumers that act on the session's chat or borrow the sender's
+ * credentials. A narrow consumer that applies its own operator gate (allowlist)
+ * and explicitly bounds every target may still need the sender's identity:
+ * this returns it together with the followed-chat origin, and only when the
+ * registry origin is the session's own chat, any retained reply context agrees,
+ * the sender is a recorded non-bot participant, and the turn is a fresh human
+ * inbound turn (no recovery clone / synthetic id). A pruned/missing context
+ * does not erase an authoritative registry record; the source-chat anchor is
+ * still mandatory in that case.
+ */
+export function registryCrossChatHumanSender(
+  s: {
+    chatId?: string;
+    ordinaryTurnRecovery?: { logicalTurnId: string; currentTurnId: string };
+    failedTurnRecovery?: { turnId: string };
+    readonlyTaskContinuation?: { logicalTurnId: string; currentTurnId: string };
+    replyTargets?: Record<string, {
+      crossChatOrigin?: unknown;
+      senderOpenId?: string;
+      participants?: Array<{ openId?: string; isBot?: boolean }>;
+    }>;
+    turnReplyContexts?: Record<string, { crossChatOrigin?: unknown }>;
+  },
+  turnId: string,
+): { senderOpenId: string; crossChatOrigin: CrossChatTurnOrigin } | undefined {
+  if (!turnIdIsFreshHumanInbound(s, turnId)) return undefined;
+  const entry = s.replyTargets?.[turnId];
+  const origin = asCrossChatTurnOrigin(entry?.crossChatOrigin);
+  if (!entry || !origin) return undefined;
+  if (!s.chatId || origin.sourceChatId !== s.chatId || origin.followedChatId === s.chatId) return undefined;
+  const contextRaw = s.turnReplyContexts?.[turnId]?.crossChatOrigin;
+  if (contextRaw !== undefined) {
+    const context = asCrossChatTurnOrigin(contextRaw);
+    if (!context || context.sourceChatId !== origin.sourceChatId || context.followedChatId !== origin.followedChatId
+      || context.followedRootMessageId !== origin.followedRootMessageId) return undefined;
+  }
+  const sender = entry.senderOpenId;
+  if (typeof sender !== 'string' || !sender.trim()) return undefined;
+  const senderRows = entry.participants?.filter(p => p.openId === sender) ?? [];
+  if (senderRows.length === 0 || senderRows.some(p => p.isBot !== false)) return undefined;
+  return { senderOpenId: sender, crossChatOrigin: origin };
 }
 
 /** Whether a per-turn registry entry proves a human opened its turn — the same
@@ -351,6 +427,46 @@ export function pickTurnReplyTarget(
     return undefined;
   }
   return s.currentReplyTarget;
+}
+
+/** Notification identity from the exact inbound turn. A reply/quote author
+ * may differ from the requester, even when the quote was frozen per turn. */
+export function pickTurnReplyRequester(
+  s: Pick<Session, 'replyTargets' | 'quoteTargetId' | 'quoteTargetSenderOpenId' | 'quoteTargetSenderIsBot'> & {
+    turnReplyContexts?: Record<string, Pick<FrozenSessionReplyContext,
+      'requesterOpenId' | 'requesterIsBot' | 'sourceMessageId' | 'quoteTargetId' | 'replyTargetSenderOpenId'
+      | 'replyTargetSenderIsBot' | 'crossChatOrigin'>>;
+  },
+  turnId: string,
+): { openId: string; isBot?: boolean } | undefined {
+  const context = s.turnReplyContexts?.[turnId];
+  const entry = s.replyTargets?.[turnId];
+  const exactQuote = context?.quoteTargetId === turnId || (context?.sourceMessageId !== undefined
+    && context.quoteTargetId === context.sourceMessageId);
+  // Legacy cross-chat contexts used the reply-target fields for the actual
+  // inbound sender. The paired flag only existed when ingestion knew that sender.
+  const exactFollowedSender = context?.crossChatOrigin && context.sourceMessageId === turnId
+    && context.replyTargetSenderIsBot !== undefined;
+  const exactContextSender = exactQuote || exactFollowedSender;
+  const openId = context?.requesterOpenId ?? entry?.senderOpenId
+    ?? (exactContextSender ? context?.replyTargetSenderOpenId : undefined)
+    ?? (s.quoteTargetId === turnId ? s.quoteTargetSenderOpenId : undefined);
+  if (!openId?.startsWith('ou_')) return undefined;
+  const requesterIsBot = context?.requesterOpenId === openId ? context.requesterIsBot : undefined;
+  const participantIsBot = entry?.participants?.find(participant => participant.openId === openId)?.isBot;
+  const exactReplyTargetIsBot = exactContextSender && context?.replyTargetSenderOpenId === openId
+    ? context.replyTargetSenderIsBot : undefined;
+  const exactLegacyQuoteIsBot = s.quoteTargetId === turnId && s.quoteTargetSenderOpenId === openId
+    ? s.quoteTargetSenderIsBot : undefined;
+  // Ordinary reply-target/quote flags are coarse "recognized peer bot" booleans:
+  // false covers BOTH humans and unrecognized senders. Only requester/participant
+  // tri-state false proves a human. Legacy followed-chat fields are the exception:
+  // their paired flag came from the exact sender tri-state, so false stays valid.
+  const isBot = requesterIsBot ?? participantIsBot
+    ?? (exactFollowedSender ? exactReplyTargetIsBot : undefined)
+    ?? (exactReplyTargetIsBot === true ? true : undefined)
+    ?? (exactLegacyQuoteIsBot === true ? true : undefined);
+  return { openId, isBot };
 }
 
 /** Whether `turnId` is a chat-scope substitute turn that disables the
@@ -439,6 +555,24 @@ export function setFinalOutputOriginRecorder(recorder: typeof finalOutputOriginR
   finalOutputOriginRecorder = recorder;
 }
 
+/** The turn a voice summary takes its reply routing from: the session's last
+ * CLI input, the source retry_last_task replays. Sessions restored from before
+ * lastCliInputTurnId existed lack it but keep currentReplyTarget on the exact
+ * turn their cards belong to, so that is the fallback only when the newer
+ * field is absent. When present it stays authoritative: the single slot can be
+ * stale after a scheduled fire, which must not beat the reply being summarised.
+ *
+ * `botmux send` stamps this value from the persisted session on the voice
+ * button. The daemon records an input as it hands it to the worker, so a card
+ * sent in reply already carries it; turns that record no input of their own
+ * (automatic recovery, continuations, the voice turn) leave it unchanged. */
+export function voiceSummarySourceTurnId(session: {
+  lastCliInputTurnId?: string;
+  currentReplyTarget?: { turnId?: string };
+}): string | undefined {
+  return session.lastCliInputTurnId ?? session.currentReplyTarget?.turnId;
+}
+
 /** Copy only the exact prior turn's destination, never its execution identity.
  * The returned rollback must run synchronously on dispatch refusal, before any
  * await. Restore evicted entries too; deleting only the new turn loses history.
@@ -494,7 +628,8 @@ export function beginReplyTargetTurn(
   delete exactContexts[turnId];
   exactContexts[turnId] = {
     target: exactTarget,
-    ...(opts?.senderOpenId && (process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1' || durableImRepliesEnabled(ds.larkAppId) || ds.initConfig?.finalOutputHandoff?.admitNew)
+    ...(opts?.senderOpenId && (!opts.synthetic || process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1'
+      || durableImRepliesEnabled(ds.larkAppId) || ds.initConfig?.finalOutputHandoff?.admitNew)
       ? { requesterOpenId: opts.senderOpenId,
           ...(opts.participants?.some(p => p.openId === opts.senderOpenId)
             ? { requesterIsBot: opts.participants.find(p => p.openId === opts.senderOpenId)!.isBot }
@@ -601,6 +736,20 @@ export function beginReplyTargetTurn(
   }
   ds.currentReplyTarget = undefined;
   ds.session.currentReplyTarget = undefined;
+}
+
+/** Resolve the real Feishu message_id (`om_…`) that a unified reply card for
+ *  `turnId` anchors/replies against. Never returns a chat id (`oc_…`) or a
+ *  synthetic turn id (`trg_…`, `schedule:…`, …). */
+export function resolveReplyCardTargetMessageId(
+  ds: Pick<DaemonSession, 'scope' | 'chatId' | 'session' | 'currentReplyTarget'>,
+  turnId: string,
+): string | undefined {
+  const target = frozenReplyContextForTurn(ds, turnId).target;
+  if (target.mode === 'thread' || target.mode === 'quote') {
+    return target.rootMessageId.startsWith('om_') ? target.rootMessageId : undefined;
+  }
+  return undefined;
 }
 
 /** Resolve a turn's immutable inbound destination, falling back only for
@@ -741,7 +890,14 @@ export function rehomeReplyTargetState(ds: DaemonSession): void {
         ...(context.replyTargetSenderIsBot !== undefined
           ? { replyTargetSenderIsBot: context.replyTargetSenderIsBot }
           : {}),
-        ...(context.crossChatOrigin ? { crossChatOrigin: context.crossChatOrigin } : {}),
+        // The followed thread remains an explicit destination after a move.
+        // Preserve its requester evidence even when the short index is pruned.
+        ...(context.crossChatOrigin ? {
+          crossChatOrigin: context.crossChatOrigin,
+          requesterOpenId: context.requesterOpenId,
+          requesterIsBot: context.requesterIsBot,
+          sourceMessageId: context.sourceMessageId,
+        } : {}),
         // `inThread` is deliberately NOT carried over: it describes the shape of
         // the inbound message in the SOURCE chat, which says nothing about the
         // new destination. Readers treat its absence as "unknown" and fall back

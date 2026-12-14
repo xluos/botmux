@@ -8,6 +8,41 @@ import { fileURLToPath } from 'node:url';
 const hashes = new Map();
 export class UnsupportedWorkerInput extends Error {}
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
+const ownedSnapshots = new Set();
+let exitCleanupRegistered = false;
+
+/** Uniform removal for normal teardown, creation failure and process exit. */
+export function removeWorkerSnapshot(root) {
+  if (!existsSync(root)) return;
+  snapshotPermissions(root, false);
+  rmSync(root, { recursive: true, force: true });
+}
+
+function disposeWorkerSnapshotsAtExit() {
+  for (const root of [...ownedSnapshots]) removeWorkerSnapshot(root);
+  ownedSnapshots.clear();
+}
+
+/** Return the normal teardown function. A failed removal stays registered so
+ * the exit handler retries instead of silently dropping the last fallback. */
+function registerWorkerSnapshot(root) {
+  ownedSnapshots.add(root);
+  if (!exitCleanupRegistered) {
+    process.once('exit', disposeWorkerSnapshotsAtExit);
+    exitCleanupRegistered = true;
+  }
+  let active = true;
+  return () => {
+    if (!active) return;
+    removeWorkerSnapshot(root);
+    active = false;
+    ownedSnapshots.delete(root);
+    if (ownedSnapshots.size === 0 && exitCleanupRegistered) {
+      process.removeListener('exit', disposeWorkerSnapshotsAtExit);
+      exitCleanupRegistered = false;
+    }
+  };
+}
 
 function fingerprint(root, directory, inputs) {
   const paths = [];
@@ -70,13 +105,15 @@ function copyAssets(source, output) {
 
 /**
  * Compiling the copied src tree can exceed 60s on an oversubscribed CI runner
- * (the Bun leg runs several file processes concurrently on 2-4 vCPUs). The
- * beforeAll hook that awaits this snapshot is budgeted to match (120s); a
- * timeout here kills the detached compile group and throws
- * `worker fixture emit failed`, which surfaced as the bun-test (1/2) red in
- * run 46792911486 (61.7s, signal=SIGTERM).
+ * (the Bun leg runs several file processes concurrently on 2-4 vCPUs). Runner
+ * setup hooks must use the strictly larger shared budget below: the compiler's
+ * own timeout first kills its detached process group and removes the temporary
+ * snapshot, then Bun/Vitest may apply its outer hook timeout. A shorter or equal
+ * outer budget instead lets the runner SIGTERM the fixture at 60s and leave a
+ * dangling compiler, as in the traex-session-rename-hold failures (#4581).
  */
-const WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS = 120_000;
+export const WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS = 120_000;
+export const WORKER_TEST_MODULES_SETUP_TIMEOUT_MS = WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS + 60_000;
 
 /** Each test process emits into its own source copy, never the checkout's dist. */
 export function createWorkerSnapshot(root, node, afterSourceCopy) {
@@ -112,10 +149,10 @@ export function createWorkerSnapshot(root, node, afterSourceCopy) {
     }
     copyAssets(join(target, 'src'), join(target, 'dist'));
     snapshotPermissions(target, true);
-    return { root: target, source: identity, artifact: workerArtifactIdentity(target) };
+    const snapshot = { root: target, source: identity, artifact: workerArtifactIdentity(target) };
+    return { ...snapshot, cleanup: registerWorkerSnapshot(target) };
   } catch (error) {
-    snapshotPermissions(target, false);
-    rmSync(target, { recursive: true, force: true });
+    removeWorkerSnapshot(target);
     throw error;
   }
 }

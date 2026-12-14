@@ -1,4 +1,6 @@
 import { executableDirectoryPath, executableLinks } from '../../utils/executable-links.js';
+import { mountsAtOrUnder } from '../../utils/mounts.js';
+export { mountsAtOrUnder } from '../../utils/mounts.js';
 /**
  * Linux file sandbox: bwrap DIRECT mode (fs-policy three-tier whitelist).
  *
@@ -30,8 +32,8 @@ import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
-import { accessForPath, compileToBwrap, mergeFsRules, relocateSymlinkedBaselineRules, type FsPolicy, type FsRule } from '../cli/fs-policy.js';
-import { bwrapExecutable, bwrapNamespaceDocUrl, classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from '../../core/system-bwrap.js';
+import { accessForPath, canonicalizeUserAllowRules, compileToBwrap, mergeFsRules, relocateSymlinkedBaselineRules, type FsPolicy, type FsRule } from '../cli/fs-policy.js';
+import { bwrapExecutable, bwrapSupportsDisableUserns, bwrapNamespaceDocUrl, classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from '../../core/system-bwrap.js';
 import { CA_BUNDLE_ENV_KEYS, PROXY_ENV_KEYS } from '../../utils/child-env.js';
 import { isStandaloneBinary } from '../../core/self-spawn.js';
 import { isCoreOnlyProcess } from '../../core/runtime-mode.js';
@@ -1035,34 +1037,6 @@ function entryExistsNoFollow(path: string): boolean {
   try { lstatSync(path); return true; } catch { return false; }
 }
 
-function decodeMountinfoPath(raw: string): string {
-  return raw.replace(/\\([0-7]{3})/g, (_m, oct: string) => String.fromCharCode(parseInt(oct, 8)));
-}
-
-/** Mount points AT or BELOW `root` in this process's mount namespace (the host
- *  namespace for the daemon and workers — botmux never unshares mounts there),
- *  deepest first. null = cannot tell (Linux without a readable mountinfo):
- *  callers that are about to delete must then treat the tree as mounted. Only
- *  Linux scratch puts host-side mounts into a session tree; elsewhere botmux
- *  creates none, so other platforms answer "none". */
-export function mountsAtOrUnder(rootInput: string): string[] | null {
-  if (process.platform !== 'linux') return [];
-  let raw: string;
-  try { raw = readFileSync('/proc/self/mountinfo', 'utf8'); } catch { return null; }
-  // mountinfo lists canonical paths; a symlinked prefix must not hide a mount.
-  let root = rootInput;
-  try { root = realpathSync(rootInput); } catch { /* absent: lexical */ }
-  const prefix = root.endsWith('/') ? root : `${root}/`;
-  const out: string[] = [];
-  for (const line of raw.split('\n')) {
-    const separator = line.indexOf(' - ');
-    if (separator < 0) continue;
-    const mountPoint = decodeMountinfoPath(line.slice(0, separator).split(' ')[4] ?? '');
-    if (mountPoint === root || mountPoint.startsWith(prefix)) out.push(mountPoint);
-  }
-  return out.sort((a, b) => b.length - a.length);
-}
-
 /** Remove the known-empty mode-000 mask before recursive traversal. rmdir
  * needs write permission on its parent, not read permission on the mask itself.
  * Keep the mask mode unchanged and never follow a replacement symlink.
@@ -1254,6 +1228,15 @@ export function sandboxTarOptions(inherited: string | undefined, uid: number | u
   return current ? `${current} --no-same-owner` : '--no-same-owner';
 }
 
+/** bwrap 没有 --clearenv，子进程会继承 worker/tmux 环境；显式 --setenv 固定物理数据根或 --unsetenv 清除继承值。 */
+export function bwrapLarkCliDataDirArgs(dataDir: string | null | undefined): string[] {
+  return dataDir?.startsWith('/')
+    ? ['--setenv', 'LARKSUITE_CLI_DATA_DIR', dataDir]
+    : ['--unsetenv', 'LARKSUITE_CLI_DATA_DIR'];
+}
+
+const warnedUsernsFallbackPaths = new Set<string>();
+
 export function prepareDirectSandbox(opts: {
   /** Broker credentials live on the host: PID namespace degradation is forbidden. */
   bytedcliBroker?: boolean;
@@ -1289,13 +1272,7 @@ export function prepareDirectSandbox(opts: {
   /** Exact localhost services re-exposed inside an isolated network namespace.
    *  Each declaration is route- and header-scoped at the trusted Unix guard. */
   localServiceBridges?: ProtectedLocalServiceLoopbackPlan[];
-  /** CANONICAL lark-cli data root (the parent of the frozen keystore dir, i.e.
-   *  `dirname(larkCliLinuxStore)`) the worker resolved + nearest-ancestor-canonicalized.
-   *  Pinned into the child as LARKSUITE_CLI_DATA_DIR so the in-sandbox lark-cli resolves
-   *  the SAME keystore the policy denied/carved-out — NOT the lexical env value, which on a
-   *  symlinked data root resolves to an unbound path inside the sandbox (ENOENT → auth
-   *  breaks) or a namespace the policy never anchored. Absent/empty →
-   *  unset in the child (default store, matching the policy's default resolution). */
+  /** 需要固定时传入密钥库的规范物理父目录（bwrap --setenv）；普通缺省环境或异名叶子降级时传 null（--unsetenv 清除继承值）。 */
   larkCliDataDir?: string | null;
   /** Keep the large bwrap option list out of tmux's command parser. */
   useBwrapArgsFile?: boolean;
@@ -1340,7 +1317,13 @@ export function prepareDirectSandbox(opts: {
   if (opts.networkPolicy) sandboxNetworkLaunch(opts.networkPolicy, '/bin/true', []);
 
   // Validate marker support before creating any session files or deny masks.
-  const launch = linuxIsolationLaunch(bwrap, []);
+  const usernsSealMode = opts.networkPolicy || bwrapSupportsDisableUserns(bwrap) ? 'native' : 'seccomp';
+  const blockUserns = usernsSealMode === 'seccomp';
+  if (blockUserns && !warnedUsernsFallbackPaths.has(bwrap)) {
+    warnedUsernsFallbackPaths.add(bwrap);
+    console.error(`[sandbox] ${JSON.stringify(bwrap)} lacks --disable-userns; seccomp blocks CLONE_NEWUSER`);
+  }
+  const launch = linuxIsolationLaunch(bwrap, [], { blockUserns });
   // --seccomp and --add-seccomp-fd are mutually exclusive. Stack both trusted
   // filters using the repeatable form for this opt-in path.
   if (opts.networkPolicy) launch.args = launch.args.map(arg => arg === '--seccomp' ? '--add-seccomp-fd' : arg);
@@ -1414,7 +1397,11 @@ export function prepareDirectSandbox(opts: {
   // Lexical host-tool roots can be shallower than their canonical aliases.
   // Bind only canonical destinations, then merge/sort again so a later parent
   // bind cannot re-expose an earlier deny through the alternate spelling.
-  const policy: FsPolicy = { ...opts.policy, rules: mergeFsRules(relocated.rules.map(rule => ({
+  const resolvedRules = canonicalizeUserAllowRules(
+    relocated.rules,
+    (path) => { try { return realpathSync(path); } catch { return undefined; } },
+  );
+  const policy: FsPolicy = { ...opts.policy, rules: mergeFsRules(resolvedRules.map(rule => ({
     ...rule, path: executableDirectoryPath(rule.path, directoryAliases),
   }))) };
   if (opts.bytedcliBroker) {
@@ -1445,6 +1432,7 @@ export function prepareDirectSandbox(opts: {
   }
 
   const compileOptions = {
+    disableUserns: usernsSealMode === 'native',
     symlinks,
     emptyDir,
     emptiesDir: empties,
@@ -1536,7 +1524,7 @@ export function prepareDirectSandbox(opts: {
     args.push('--dir', dirname(target), '--symlink', source, target);
   }
   if (opts.networkPolicy) {
-    args.push('--cap-drop', 'ALL', '--disable-userns', '--add-seccomp-fd', '5');
+    args.push('--add-seccomp-fd', '5');
     const resolver = join(sessionRoot, 'resolv.conf');
     writeFileSync(resolver, (opts.networkPolicy.dnsServers ?? []).map(ip => `nameserver ${ip}`).join('\n') + '\n', { mode: 0o600 });
     // systemd-resolved links /etc/resolv.conf into /run, which the sandbox
@@ -1717,20 +1705,7 @@ export function prepareDirectSandbox(opts: {
   }
   args.push('--unsetenv', 'BOTS_CONFIG');
   args.push('--unsetenv', 'BOTMUX_HOST_RELAY_AUTHORIZED');
-  // LARKSUITE_CLI_DATA_DIR relocates the lark-cli keystore dir on Linux to
-  // `<value>/lark-cli`. Pin the child to the CANONICAL data root the worker resolved
-  // (opts.larkCliDataDir = dirname of the frozen keystore dir) so the in-sandbox lark-cli
-  // opens EXACTLY the keystore the policy denied/carved-out — same canonical namespace,
-  // not the lexical env value (which on a symlinked data root resolves to an unbound path
-  // inside the sandbox → ENOENT/auth-break, or a namespace the policy never anchored).
-  // Absent → unset so the child falls back to $HOME/.local/share,
-  // matching the policy's default resolution. Authoritative: applied last, and bwrap has
-  // no --clearenv so this overrides any inherited/rc-injected value.
-  if (opts.larkCliDataDir && opts.larkCliDataDir.startsWith('/')) {
-    args.push('--setenv', 'LARKSUITE_CLI_DATA_DIR', opts.larkCliDataDir);
-  } else {
-    args.push('--unsetenv', 'LARKSUITE_CLI_DATA_DIR');
-  }
+  args.push(...bwrapLarkCliDataDirArgs(opts.larkCliDataDir));
   for (const [k, v] of Object.entries(env)) args.push('--setenv', k, v);
   // Canonicalize the CLI binary before execvp: on a symlinked-$HOME host
   // (e.g. /home/u → /data00/home/u shared-drive mount) the worker hands us the
@@ -1746,7 +1721,7 @@ export function prepareDirectSandbox(opts: {
   let compactLaunch: ReturnType<typeof linuxIsolationLaunchViaArgsFile> | null = null;
   try {
     compactLaunch = opts.useBwrapArgsFile && !opts.networkPolicy
-      ? linuxIsolationLaunchViaArgsFile(bwrap, args, command, sessionRoot)
+      ? linuxIsolationLaunchViaArgsFile(bwrap, args, command, sessionRoot, { blockUserns })
       : null;
   } catch (error) {
     rollbackSandboxSetup(sessionRoot, createdMasks);

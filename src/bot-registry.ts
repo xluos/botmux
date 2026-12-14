@@ -1,5 +1,13 @@
+import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
+import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
+import {
+  isQoderPermissionModeAllowed,
+  normalizeQoderPermissionMode,
+  type QoderPermissionMode,
+} from './services/qoder-permission-mode.js';
 import { parseAgentAliases, type AgentAlias } from './core/agent-template-selector.js';
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
+import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
@@ -9,6 +17,11 @@ import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from './
 import { validateSessionGroupCollaborationConfig, type SessionGroupCollaborationConfig } from './services/collab-group-config.js';
 import { normalizeCodexProfile, assertCodexProfileConfig } from './services/codex-profiles.js';
 import { normalizeMessageListenerReplyMode } from './services/message-listener-reply-policy.js';
+import { normalizeMessageListenerCreator, normalizeMessageListenerGroupRevisions } from './services/message-listener-identity.js';
+import {
+  normalizeMessageListenerPrecheck,
+  type MessageListenerPrecheckConfig,
+} from './services/precheck-runner.js';
 import { normalizeLongTaskReminderConfig, type LongTaskReminderConfig } from './services/long-task-reminder-policy.js';
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
 import { normalizeReplyFooter, parseReplyFooterEnv, type ReplyFooterPreferences } from './services/reply-footer.js';
@@ -30,7 +43,7 @@ import {
   type SandboxMode,
 } from './adapters/cli/sandbox-mode.js';
 import type { BackendType, HerdrBackendConfig } from './adapters/backend/types.js';
-import { normalizeHerdrBackendConfig } from './adapters/backend/types.js';
+import { normalizeHerdrBackendConfig, normalizeHerdrIdlePollMaxMs, MIN_HERDR_IDLE_POLL_MAX_MS, MAX_HERDR_IDLE_POLL_MAX_MS, DEFAULT_HERDR_IDLE_POLL_MAX_MS } from './adapters/backend/types.js';
 import { normalizeMojoConfig, type MojoConfig } from './adapters/backend/mojo-types.js';
 import type { RiffBackendConfig } from './adapters/backend/riff-backend.js';
 import {
@@ -64,6 +77,7 @@ import { parseVolcengineConfig } from './services/voice/volcengine-config.js';
 import { normalizeGroupIdleClose, type GroupIdleCloseSettings } from './core/group-idle-close.js';
 import { normalizeIdleSpinSuspendConfig } from './core/idle-spin-config.js';
 import { normalizeGroupSerialInput } from './core/group-serial-input.js';
+import { normalizeSuperAgentConfig, type SuperAgentConfig } from './core/superagent/model.js';
 import { normalizeGroupDefaultModels, type GroupDefaultModels } from './core/group-default-models.js';
 import type { GroupJoinAnchorMode } from './core/auto-start.js';
 import type { PricingOverrides } from './services/model-pricing.js';
@@ -78,7 +92,19 @@ import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
 import { parseExternalActorAuthorizationConfig } from './services/external-actor-authorizer.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
 import { type Brand, normalizeBrand, assertEffectiveClientAssertionCombo } from './im/lark/lark-runtime-hosts.js';
-import { assertLarkClientAssertionConfig, normalizeLarkClientAssertionConfig, larkCredentialParams, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
+import { assertLarkClientAssertionConfig, normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
+import {
+  createDirectLarkClient,
+  createHostedLarkClient,
+  type HostedClientPurpose,
+  type HostedLarkTransport,
+} from './im/lark/hosted/hosted-client-factory.js';
+import {
+  hostedLoopbackHttpAllowed,
+  parseLarkTransportConfig,
+  type LarkTransportConfig,
+} from './im/lark/hosted/transport-config.js';
+import { syncHostedOAuthApp } from './utils/hosted-oauth-transport.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
 import { normalizeStartupCommandList } from './core/startup-commands.js';
 import { DAEMON_COMMANDS, SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
@@ -113,7 +139,10 @@ import type { FeedbackPolicy, FeedbackPolicyInput } from './services/feedback-po
 import { normalizeOncallGroupPolicy, type OncallGroupPolicy } from './services/oncall-group-policy.js';
 import { normalizeNoProgressNotifyPolicy, type NoProgressNotifyPolicy } from './services/no-progress-notify-policy.js';
 import { normalizePromptCacheConfig, type PromptCacheConfig } from './services/prompt-cache-policy.js';
+import { normalizeClaudeCodeBotConfig, type ClaudeCodeBotConfig } from './services/claude-mcp-isolation-policy.js';
 import { normalizeProviderRecoveryConfig, type ProviderRecoveryConfig } from './services/provider-recovery-policy.js';
+import { normalizeIdleAutoCompactConfig, type IdleAutoCompactConfig } from './services/idle-auto-compact-policy.js';
+import { normalizeAutoCompactConfig, type AutoCompactConfig } from './services/auto-compact-policy.js';
 import { normalizeLinkRefConfig } from './services/link-ref-config.js';
 import type { LinkRefConfig } from './services/link-ref-types.js';
 import { normalizeFeedbackPolicyLayer } from './services/feedback-policy-resolver.js';
@@ -158,8 +187,10 @@ import {
 } from './services/traex-auto-model.js';
 import { normalizeCardActionAckTimeoutMs } from './core/card-action-ack.js';
 import { normalizeSettledReplyCardProcess, normalizeSettledReplyCardProcessDelayMs } from './services/settled-reply-card-process.js';
+import { validateCodexConfigHome } from './services/codex-config-home.js';
 import { cliConfigDirEnvKey, cliSupportsConfigDir, normalizeCliConfigDir } from './core/cli-config-dir.js';
 import { normalizeStewardConfig, type StewardConfig } from './core/decision-board/model.js';
+import { normalizeBoardCardConfig } from './core/decision-board/task-board-config.js';
 import { normalizeBotTaskRoutingConfig, type BotTaskRoutingConfig } from './core/task-routing/model.js';
 import type {
   VcMeetingConsumerAgentConfig,
@@ -293,8 +324,14 @@ export type ContentTriggerMatchType = 'keyword' | 'regex';
 export type ContentTriggerActionType = 'start-or-wake-session';
 export type MessageListenerSenderType = 'user' | 'bot';
 
+export type { MessageListenerPrecheckConfig };
+
 export interface MessageListenerConfig {
   enabled: boolean;
+  /** Host-certified creator; client updates cannot assign or replace it. */
+  creator?: import('./services/message-listener-identity.js').MessageListenerCreator;
+  /** New save generation prevents deleted/recreated rules from reviving old runs. */
+  executionRevision?: string;
   /** Opt in to closing listener-created sessions after successful completion. */
   autoCloseAfterCompletion?: boolean;
   name?: string;
@@ -355,6 +392,11 @@ export interface MessageListenerConfig {
     /** V1 starts one session per matched message. */
     sessionMode?: 'per_message';
   };
+  /**
+   * Optional pre-session command hook evaluated before spawning a new listener
+   * topic session. Disabled by default (`enabled !== true` skips completely).
+   */
+  precheck?: MessageListenerPrecheckConfig;
 }
 
 /** A group may opt out of its bot's default listener or replace it entirely. */
@@ -1052,6 +1094,17 @@ function sandboxPathList(raw: unknown, field: string, i: number): string[] {
   return normalizeStringList(raw);
 }
 
+/** bots.json `herdrIdlePollMaxMs`: a bad value must not stop the daemon, so it
+ *  is dropped with a warning and the backend keeps its default cap. */
+function parseHerdrIdlePollMaxMs(raw: unknown, i: number): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const value = normalizeHerdrIdlePollMaxMs(raw);
+  if (value === undefined) {
+    logger.warn(`Bot config [${i}]: herdrIdlePollMaxMs ignored, expected an integer ${MIN_HERDR_IDLE_POLL_MAX_MS}-${MAX_HERDR_IDLE_POLL_MAX_MS}, got ${JSON.stringify(raw)}; using default ${DEFAULT_HERDR_IDLE_POLL_MAX_MS}`);
+  }
+  return value;
+}
+
 function normalizeSummaryRange(raw: unknown): SummaryRangeConfig | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const entry = raw as Record<string, unknown>;
@@ -1253,8 +1306,17 @@ function normalizeMessageListenerConfig(raw: unknown, botIndex: number, chatId: 
   const contentPolicy = normalizeListenerContentPolicy(contentRaw);
   const preflight = chatId === 'global' ? undefined : normalizeListenerPreflight(entry.preflight);
 
+  const precheckRaw = entry.precheck;
+  const precheck = normalizeMessageListenerPrecheck(precheckRaw);
+  if (precheckRaw !== undefined && !precheck && typeof precheckRaw === 'object' && precheckRaw !== null && (precheckRaw as Record<string, unknown>).enabled === true) {
+    logger.warn(`Bot config [${botIndex}] messageListeners[${chatId}] precheck ignored: enabled precheck requires a non-empty command array`);
+  }
+
   return {
     enabled,
+    ...(normalizeMessageListenerCreator(entry.creator) ? { creator: normalizeMessageListenerCreator(entry.creator) } : {}),
+    ...(typeof entry.executionRevision === 'string' && entry.executionRevision.length > 0 && entry.executionRevision.length <= 200
+      ? { executionRevision: entry.executionRevision } : {}),
     ...(normalizeNonEmptyString(entry.name) ? { name: normalizeNonEmptyString(entry.name) } : {}),
     ...(entry.autoCloseAfterCompletion === true ? { autoCloseAfterCompletion: true } : {}),
     ...(normalizeNonEmptyString(entry.replyCardTitle) ? { replyCardTitle: normalizeNonEmptyString(entry.replyCardTitle) } : {}),
@@ -1269,6 +1331,7 @@ function normalizeMessageListenerConfig(raw: unknown, botIndex: number, chatId: 
         ? (entry.replyPolicy as Record<string, unknown>).mode : undefined),
       sessionMode: 'per_message',
     },
+    ...(precheck ? { precheck } : {}),
   };
 }
 
@@ -1331,6 +1394,9 @@ export interface BotDefaultOncall {
   enabled: boolean;
   workingDir: string;
   since: number;
+  traceDir?: string;
+  traceRetentionDays?: number;
+  traceBytedcli?: true;
 }
 
 export interface SubstituteTarget {
@@ -1516,9 +1582,16 @@ export interface SessionGroupConfig {
   avatar?: 'auto' | 'off';
 }
 
+
 export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
+  /** Opt-in internal protocol inbox; receive-only until execution runtime is wired. */
+  internalTaskIngress?: import('./services/internal-task-protocol.js').InternalTaskIngressConfig;
+  /** Independent internal execution pool; never inferred from legacy taskRouting. */
+  internalTaskExecution?: import('./services/internal-agent-registry.js').InternalTaskHostConfig;
   larkAppId: string;
   larkAppSecret: string;
+  /** Additive transport selection. Absent and explicit direct are identical. */
+  larkTransport?: LarkTransportConfig;
   /** Per-Bot executing-session limits, overriding config.json field by field. */
   executionConcurrency?: import('./core/execution-capacity-policy.js').ExecutionConcurrencyConfig;
   /** Keyless Lark credential provider. When configured, it takes precedence over larkAppSecret. */
@@ -1621,12 +1694,14 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** @deprecated Prefer cliRuntime.executable for newly configured runtimes. */
   cliPathOverride?: string;
   /**
-   * CLI 配置目录（config profile）。目前仅 claude-code：以
+   * CLI 配置目录（config profile）。claude-code 以
    * `CLAUDE_CONFIG_DIR=<dir>` 启动，settings.json / 登录态 / transcript 全部来自该
    * 目录，全局 `~/.claude/settings.json`（其 env 与 model 优先级高于进程环境）不再
    * 参与。botmux 推导的 hook 安装位置、transcript、`.claude.json`、MCP 网关也跟随该
    * 目录（见 core/cli-config-dir.ts）。绝对路径或 `~/` 开头；其它 CLI 读到时丢弃。
-   * 与文件沙盒兼容：沙盒仍重定向到 BOT_HOME，但改为从此目录预置 env / 凭证 / 状态。
+   * Claude 与文件沙盒兼容：沙盒仍重定向到 BOT_HOME，从此目录预置 env / 凭证 / 状态。
+   * 本地 Codex pty/tmux 以 CODEX_HOME 启动，profile、history 和 rollout 使用同一目录；
+   * 不与实例池、隔离认证、沙盒或外部 launcher 组合。
    * 按会话冻结（`Session.cliConfigDir`），改动只影响新会话。
    */
   cliConfigDir?: string;
@@ -1708,6 +1783,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * toggle; the worker resolves the effective adapter at spawn time.
    */
   dshRuntime?: 'official' | 'tui';
+  /**
+   * Qoder CLI startup permission mode (`default` | `acceptEdits` | `auto` | `dontAsk` | `yolo`).
+   * Only meaningful when `cliId === 'qodercli'`; non-`qodercli` bots drop it on load.
+   * Subject to `disableCliBypass` as a hard security ceiling (`yolo` is forbidden when
+   * `disableCliBypass === true`). Unset preserves legacy behavior (`disableCliBypass ? 'default' : 'yolo'`).
+   */
+  qoderPermissionMode?: QoderPermissionMode;
   /** Default reasoning effort for newly created sessions on CLIs that support it. */
   reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
   /** Named Codex config layer. Frozen with its home when a session is created. */
@@ -1759,6 +1841,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   promptCache?: PromptCacheConfig;
   /**
+   * Claude Code only: opt-in MCP isolation for this bot. `isolation.strictMcpConfig`
+   * makes the adapter pass `--strict-mcp-config` with an `--mcp-config` allowlist
+   * built from `isolation.allowedMcpServers` plus the botmux gateway server.
+   * Missing on both layers = off. Other CLIs ignore the block.
+   */
+  claudeCode?: ClaudeCodeBotConfig;
+  /**
    * Claude Code only: automatic continuation after a transient model-provider
    * failure for this bot. Each field overrides the machine-wide
    * `providerRecovery` in config.json; unset fields inherit it
@@ -1767,6 +1856,23 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * settles a pending automatic continuation.
    */
   providerRecovery?: ProviderRecoveryConfig;
+  /**
+   * Default `/idlecompact` for this bot's sessions that set none themselves,
+   * and which idle-compact notices reach the topic (`notify`). Each field
+   * overrides the machine-wide `idleAutoCompact` in config.json; unset fields
+   * inherit it (services/idle-auto-compact-policy.ts). Missing on both layers =
+   * off unless a session turns it on, every notice sent. Read live by the
+   * daemon's idle sweep.
+   */
+  idleAutoCompact?: IdleAutoCompactConfig;
+  /**
+   * Idle native `/compact` for this bot's sessions. Each field overrides
+   * the machine-wide `dashboard.autoCompact*` fields in config.json;
+   * unset fields inherit them (services/auto-compact-policy.ts).
+   * `maxTokens: 0` or `null` disables a global absolute cap for this bot
+   * without falling back to it. Missing on both layers = off.
+   */
+  autoCompact?: AutoCompactConfig;
   /**
    * Codex App only, explicit opt-in: expose a restricted browser dynamic tool
    * backed by the locally installed Codex Chrome/Edge extension plugin.
@@ -1896,6 +2002,12 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   larkToolBinding?: boolean;
   /**
+   * 默认关闭。混合模式、飞书用户身份未勾选且应用绑定开启时，Bot 创建文档并转交本轮发起人；
+   * 没有真人发起人时转交机器 lark-cli 登录用户，Bot 保留编辑权限。其他模式保留休眠选择。
+   * 每次受管文档操作实时读取。见 core/lark-document-delivery-policy.ts。
+   */
+  larkBotDocumentDelivery?: boolean;
+  /**
    * 没有发起人时用主人的飞书身份（默认开启）。
    * 绑定会话里 `lark-cli --as user` 原本只认本轮发起人；脚本、Webhook、平台、无创建人的定时任务、
    * 发起人是主人的 bot 签名派发等回合没有可用的发起人，调用一律被拒。开启（未配置或 true）时这类回合改用
@@ -2000,6 +2112,12 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * specific tabs or workspaces.
    */
   herdr?: HerdrBackendConfig;
+  /**
+   * Cap (ms) of the herdr backend's idle poll backoff, 500–120000. Unset keeps
+   * the 5000 ms default; an invalid value is ignored with a warning. Separate
+   * from `herdr` so it does not depend on placement or `chatTypes`.
+   */
+  herdrIdlePollMaxMs?: number;
 
   /**
    * Configuration for the mojo backend (@byted/mojo headless CLI). Optional
@@ -2154,6 +2272,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   defaultWorkingDirAutoWorktreeNotify?: boolean;
   /** Per-bot default: auto-bind every new group chat to oncall on first new-topic. */
   defaultOncall?: BotDefaultOncall;
+  oncallTracePrompts?: Partial<TracePrompts>;
   /** Opt-in: accept app/chat-bound signed ambient defaults from a trusted creator. No grants. */
   signedChatDefaults?: boolean;
   /** Optional trusted HTTPS registry for private self-service room metadata. */
@@ -2465,10 +2584,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** Claude Code: a card effort pick reloads the idle session in place (conversation kept)
    *  instead of waiting for the next restart. Default off. */
   claudeEffortApplyNow?: boolean;
-  /** Claude Code: live-card Advisor button typing `/advisor <claudeAdvisorButtonModel>`,
-   *  plus a note once the CLI reports the result. Default off. */
+  /** Claude Code: live-card Advisor picker (follow default / on / off) for that
+   *  session only, never Claude Code's global setting. Default off. */
   claudeAdvisorButton?: boolean;
-  /** Model the Advisor button passes to `/advisor` (one alias or id). Default `opus`. */
+  /** Model the Advisor picker's "on" uses (one alias or id). Default `opus`. */
   claudeAdvisorButtonModel?: string;
   /**
    * Opt-in (default off): prefer the manual session title or the CLI's native
@@ -2618,9 +2737,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   replyCardActions?: boolean;
   /**
-   * Per-bot opt-in for the「下一步」row above the last reply card's footer.
+   * Per-bot switch for the「下一步」row above the last reply card's footer.
    * Claude Code uses its native prompt suggestion. Codex generates a draft
-   * after replying that the user can edit and confirm. Off by default.
+   * after replying that the user can edit and confirm. Default ON (absent =
+   * on); only an explicit false persists and disables the row.
    */
   replyCardNextStep?: boolean;
   /**
@@ -2632,8 +2752,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * away summary only then, about 3 minutes after the turn) and reports focus
    * back on the next input, a web terminal opening, or the summary landing —
    * one extra background model call per recapped turn. A turn the CLI does
-   * not recap, and every other CLI, gets no panel. Default (undefined) keeps
-   * reply cards unchanged.
+   * not recap, and every other CLI, gets no panel. Ordinary sessions default
+   * ON (undefined = on); sandboxed / credential-isolated sessions retain the
+   * legacy default OFF and require an explicit true to opt in. Explicit false
+   * disables the panel and persists as false in both cases.
    */
   replyCardRecap?: boolean;
   /** Tri-state override for in-card task & sub-session progress display:
@@ -2642,6 +2764,17 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   taskProgressInCard?: boolean;
   /** Optional per-bot step threshold override (2..10); undefined inherits dashboard.taskProgressMinSteps (default 3). */
   taskProgressMinSteps?: number;
+  /** Tri-state override for the #4583 bot-to-bot serial queue (messages from
+   *  OTHER bots wait behind the active turn unless they carry a first-line
+   *  `@steer`): undefined = inherit the global top-level
+   *  `botToBotSerialInput` (config.json, itself default ON), true = force
+   *  serial queueing on, false = let foreign-bot messages enter the normal
+   *  busy-input/steer path like human messages on steer-capable CLIs
+   *  (Claude Code / Codex / Codex App / Remote Runner). Resolved by
+   *  resolveBotToBotSerialInput in core/bot-to-bot-serial-input.ts; read live
+   *  on every ingress decision, so a Dashboard save is hot without restart.
+   *  Independent of the per-group `groupSerialInput` rule. */
+  botToBotSerialInput?: boolean;
   /**
    * bot@bot 同目录拉起 (cross-bot working-dir inheritance). When a bot is @-ed
    * into a chat/thread where a sibling bot already has an active session, it
@@ -2651,6 +2784,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * Toggled from the dashboard Bot Defaults tab; persisted via card-prefs-store.
    */
   botToBotSameDir?: boolean;
+  /**
+   * 单个 Bot 的 Bot↔Bot 互@熔断覆盖。字段缺省逐字段回退到全局
+   * config.json `botLoopBreaker`，再回退默认（开启、100 条/30 分钟）。
+   * `enabled:false` 关闭该 Bot 的接收端计数；`limit` 为按发送方隔离的上限。
+   * 关闭只用 enabled，不用 limit:0。Dashboard Bot 设置可配。
+   */
+  botLoopBreaker?: BotLoopBreakerConfig;
   /**
    * 平台团队页是否展示这个 bot. When false, this bot is hidden from the central
    * platform's team roster (人→机器→bot view). Default ON (undefined = shown);
@@ -2760,10 +2900,17 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * 校验与稀疏存储见 core/task-routing/model.ts 的 normalizeBotTaskRoutingConfig。
    */
   taskRouting?: BotTaskRoutingConfig;
+  /**
+   * Super-Agent（全局单入口路由 + 订阅直通 + Handback）配置。默认关闭（未配置或不设 `enabled: true`
+   * 时零行为变化）。校验与归一化见 core/superagent/model.ts 的 normalizeSuperAgentConfig。
+   */
+  superAgent?: SuperAgentConfig;
   /** Chat IDs excluded from group-join and new-topic auto-start (explicit requests still work). */
   autoStartExcludedChats?: string[];
   /** Bot-wide default listener. It applies to every joined group without an override. */
   globalMessageListener?: MessageListenerConfig;
+  /** Group mode changes revoke earlier inherited executions even after re-enabling. */
+  messageListenerGroupRevisions?: Record<string, string>;
   /** Per-chat exceptions to {@link globalMessageListener}; an absent entry inherits. */
   groupMessageListenerOverrides?: Record<string, GroupMessageListenerOverride>;
   /** @deprecated Read-only compatibility shape; normalized as custom overrides. */
@@ -3109,22 +3256,57 @@ export function vcMeetingAgentConfigActive(
   return cfg.vcMeetingAgent ?? {};
 }
 
+function createHostedLarkClientForConfig(
+  cfg: Pick<BotConfig, 'larkAppId' | 'larkTransport'>,
+  domain: string,
+  purpose: HostedClientPurpose,
+  logger: any,
+  transport: HostedLarkTransport = {},
+): LarkClient {
+  if (cfg.larkTransport?.mode !== 'hosted') throw new Error('Hosted client requested for direct bot');
+  return createHostedLarkClient({
+    appId: cfg.larkAppId,
+    platformUrl: cfg.larkTransport.platformUrl,
+    credentialRef: transport.credentialRef ?? cfg.larkTransport.credentialRef,
+    hostedBotId: transport.hostedBotId ?? cfg.larkTransport.hostedBotId,
+    credentialProvider: transport.credentialProvider,
+    generationProvider: transport.generationProvider,
+    purpose,
+    domain,
+    logger,
+    allowLoopbackHttp: transport.allowLoopbackHttp ?? hostedLoopbackHttpAllowed(),
+  });
+}
+
 function createRegisteredLarkClients(cfg: BotConfig, domain: string): { client: LarkClient | null; uploadClient: LarkClient | null } {
   // apiOnly bots have no Feishu credential or transport; constructing an SDK
   // client would reject on an empty secret and violate the zero-network contract.
   if (cfg.apiOnly === true) return { client: null, uploadClient: null };
-  const { Client } = larkSdk();
+  if (cfg.larkTransport?.mode === 'hosted') {
+    // Registered bots have no runtime-provider injection seam in M1. Accepting
+    // a persisted row without its credential source would defer a certain
+    // startup error until the first API request. Detached clients remain able
+    // to inject an in-memory provider through createDetachedLarkClient.
+    if (!cfg.larkTransport.credentialRef) {
+      throw new Error(`Hosted bot ${cfg.larkAppId} requires larkTransport.credentialRef for registered clients`);
+    }
+    return {
+      client: createHostedLarkClientForConfig(cfg, domain, 'normal', larkLogger),
+      uploadClient: createHostedLarkClientForConfig(cfg, domain, 'upload', larkLogger),
+    };
+  }
   const clientParams = {
     appId: cfg.larkAppId,
-    ...larkCredentialParams(cfg),
+    appSecret: cfg.larkAppSecret,
+    clientAssertion: cfg.clientAssertion,
     domain,
     logger: larkLogger,
   };
-  const client = new Client(clientParams);
+  const client = createDirectLarkClient(clientParams);
   configureLarkClientHttpTimeout(client);
   const uploadHttpInstance = larkUploadHttpInstance();
   const uploadClient = uploadHttpInstance
-    ? new Client({ ...clientParams, httpInstance: uploadHttpInstance as any })
+    ? createDirectLarkClient({ ...clientParams, httpInstance: uploadHttpInstance })
     : client;
   return { client, uploadClient };
 }
@@ -3140,9 +3322,10 @@ export function registerBot(cfg: BotConfig): BotState {
   const openApiBaseUrl = assertEffectiveClientAssertionCombo(
     normalizeBrand(cfg.brand),
     cfg.openApiBaseUrl,
-    !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+    cfg.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
   );
   const { client, uploadClient } = createRegisteredLarkClients(cfg, openApiBaseUrl);
+  syncHostedOAuthApp(cfg.larkAppId, cfg.larkTransport?.mode === 'hosted');
   const state: BotState = {
     config: cfg,
     nativeSubagentRuntimeState,
@@ -3259,6 +3442,10 @@ function clientAssertionIdentity(config: Pick<BotConfig, 'clientAssertion'>): st
   return JSON.stringify(config.clientAssertion ?? null);
 }
 
+function larkTransportIdentity(config: Pick<BotConfig, 'larkTransport'>): string {
+  return JSON.stringify(config.larkTransport ?? { mode: 'direct' });
+}
+
 /** Bind the event dispatcher's live WS handle to its registered Bot. */
 export function registerLarkDomainConnection(
   larkAppId: string,
@@ -3286,7 +3473,7 @@ export function refreshBotOpenApiTransport(larkAppId: string): boolean {
   const nextDomain = assertEffectiveClientAssertionCombo(
     normalizeBrand(state.config.brand),
     state.config.openApiBaseUrl,
-    !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
+    state.config.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
   );
   const previousDomain = activeOpenApiBaseUrls.get(larkAppId) ?? nextDomain;
   if (previousDomain === nextDomain) {
@@ -3322,7 +3509,7 @@ export function reloadBotOpenApiBaseUrl(larkAppId: string, openApiBaseUrl: strin
   assertEffectiveClientAssertionCombo(
     normalizeBrand(state.config.brand),
     openApiBaseUrl,
-    !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
+    state.config.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
   );
   state.config.openApiBaseUrl = openApiBaseUrl;
   return refreshBotOpenApiTransport(larkAppId);
@@ -3332,6 +3519,7 @@ function sameHotReloadIdentity(current: BotConfig, next: BotConfig): boolean {
   return current.larkAppId === next.larkAppId
     && current.larkAppSecret === next.larkAppSecret
     && clientAssertionIdentity(current) === clientAssertionIdentity(next)
+    && larkTransportIdentity(current) === larkTransportIdentity(next)
     && normalizeBrand(current.brand) === normalizeBrand(next.brand)
     && (current.apiOnly === true) === (next.apiOnly === true);
 }
@@ -3427,16 +3615,22 @@ const detachedLarkLogger = {
   trace: (..._msg: any[]) => { /* dropped */ },
 };
 
-export function createDetachedLarkClient(cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'clientAssertion' | 'openApiBaseUrl'>): LarkClient {
+export function createDetachedLarkClient(
+  cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'clientAssertion' | 'openApiBaseUrl' | 'larkTransport'>,
+  transport?: HostedLarkTransport,
+): LarkClient {
   const domain = assertEffectiveClientAssertionCombo(
     normalizeBrand(cfg.brand),
     cfg.openApiBaseUrl,
-    !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+    cfg.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
   );
-  const { Client } = larkSdk();
-  const client = new Client({
+  if (cfg.larkTransport?.mode === 'hosted') {
+    return createHostedLarkClientForConfig(cfg, domain, 'probe', detachedLarkLogger, transport);
+  }
+  const client = createDirectLarkClient({
     appId: cfg.larkAppId,
-    ...larkCredentialParams(cfg),
+    appSecret: cfg.larkAppSecret,
+    clientAssertion: cfg.clientAssertion,
     domain,
     logger: detachedLarkLogger,
   });
@@ -4528,12 +4722,19 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         throw new Error(`Bot config [${i}]: localIdentity larkAppId must be a local_<slug> identity, not a Feishu app id`);
       }
     }
-    const clientAssertion = assertLarkClientAssertionConfig(entry.clientAssertion, `Bot config [${i}].clientAssertion`);
+    const larkTransport = parseLarkTransportConfig(entry.larkTransport, `Bot config [${i}].larkTransport`);
+    const hostedTransport = larkTransport?.mode === 'hosted';
+    // Hosted configurations deliberately discard residual direct credentials at
+    // the trust boundary. Merely choosing a different SDK constructor is not
+    // enough: existing worker/setup/probe paths also read this config object.
+    const clientAssertion = hostedTransport
+      ? undefined
+      : assertLarkClientAssertionConfig(entry.clientAssertion, `Bot config [${i}].clientAssertion`);
     if (entry.apiOnly === true) {
       if (entry.larkAppSecret !== undefined && typeof entry.larkAppSecret !== 'string') {
         throw new Error(`Bot config [${i}]: larkAppSecret must be a string when provided (apiOnly bots may omit it)`);
       }
-    } else if (!clientAssertion && (!entry.larkAppSecret || typeof entry.larkAppSecret !== 'string')) {
+    } else if (!hostedTransport && !clientAssertion && (!entry.larkAppSecret || typeof entry.larkAppSecret !== 'string')) {
       throw new Error(`Bot config [${i}]: larkAppSecret or clientAssertion is required`);
     }
     // MOSA-managed onboarding persists the exact App/secret/owner binding so
@@ -4583,6 +4784,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     let cliConfigDir: string | undefined;
     try {
       cliConfigDir = cliSupportsConfigDir(entryCliId) ? normalizeCliConfigDir(entry.cliConfigDir) : undefined;
+      validateCodexConfigHome({ ...entry, cliId: entryCliId, cliConfigDir });
     } catch (e) {
       throw new Error(`Bot config [${i}]: ${(e as Error).message}`);
     }
@@ -4650,6 +4852,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     }
     if (entry.autoApprovePermissionRequests != null && typeof entry.autoApprovePermissionRequests !== 'boolean') {
       throw new Error(`Bot config [${i}]: autoApprovePermissionRequests must be true or false`);
+    }
+    if (entry.larkBotDocumentDelivery !== undefined && typeof entry.larkBotDocumentDelivery !== 'boolean') {
+      throw new Error(`Bot config [${i}]: larkBotDocumentDelivery must be true or false`);
     }
     if (entry.protectedResults === true && (!(entry.sandbox === true || entry.sandbox === 'oncall')
       || entry.larkToolBinding === false)) {
@@ -4744,7 +4949,13 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       const since = typeof rawDefault.since === 'number' && Number.isFinite(rawDefault.since)
         ? rawDefault.since
         : 0;
-      defaultOncall = { enabled: enabled && !!workingDir, workingDir, since };
+      const traceDir = typeof rawDefault.traceDir === 'string' ? rawDefault.traceDir.trim() : '';
+      const days = rawDefault.traceRetentionDays;
+      defaultOncall = {
+        enabled: enabled && !!workingDir, workingDir, since, ...(traceDir ? { traceDir } : {}),
+        ...(traceDir && [7, 30, 90].includes(days) ? { traceRetentionDays: days } : {}),
+        ...(rawDefault.traceBytedcli === true ? { traceBytedcli: true } : {}),
+      };
     }
 
     let defaultOncallAutoboundChats: string[] | undefined;
@@ -4908,8 +5119,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     if (droppedReservedEnv.length > 0 && shouldWarnDroppedReservedEnv(entry.larkAppId, droppedReservedEnv)) {
       // The hint names the field that ACTUALLY carries this CLI's profile dir.
       // cliConfigDir only applies to clis for which cliConfigDirEnvKey() is set
-      // (claude-code → CLAUDE_CONFIG_DIR); a codex bot's CODEX_HOME has no
-      // cliConfigDir mapping, so pointing there would be a second silent failure.
+      // (Claude → CLAUDE_CONFIG_DIR, Codex → CODEX_HOME). Other CLIs must
+      // not be directed to a field their adapters ignore.
       const configDirKey = cliConfigDirEnvKey(entryCliId);
       const cliHomeKeys = configDirKey && droppedReservedEnv.includes(configDirKey) ? [configDirKey] : [];
       const cliHomeHint = cliHomeKeys.length > 0
@@ -5101,7 +5312,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // apiOnly bots may omit the secret (never used — no Feishu connection);
       // fall back to '' so downstream env plumbing stays a string. Feishu image
       // upload etc. already degrade gracefully on an empty secret.
-      larkAppSecret: entry.larkAppSecret ?? '',
+      // Hosted rows never carry a residual direct secret beyond this parser.
+      // apiOnly retains its existing empty-string compatibility shadow.
+      larkAppSecret: hostedTransport ? '' : entry.larkAppSecret ?? '',
+      larkTransport,
       clientAssertion,
       botActorOwnerBindings,
       executionConcurrency: normalizeExecutionConcurrencyConfig(entry.executionConcurrency),
@@ -5120,6 +5334,18 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         } catch (error) {
           logger.warn(
             `[bot-registry:${entry.larkAppId}] ignoring invalid dispatchLaunchPolicy: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          return undefined;
+        }
+      })(),
+      claudeCode: (() => {
+        if (entry.claudeCode === undefined) return undefined;
+        try {
+          return normalizeClaudeCodeBotConfig(entry.claudeCode);
+        } catch (error) {
+          logger.warn(
+            `[bot-registry:${entry.larkAppId}] ignoring invalid claudeCode: `
             + `${error instanceof Error ? error.message : String(error)}`,
           );
           return undefined;
@@ -5148,6 +5374,30 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         } catch (error) {
           logger.warn(
             `[bot-registry:${entry.larkAppId}] ignoring invalid providerRecovery: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          return undefined;
+        }
+      })(),
+      idleAutoCompact: (() => {
+        if (entry.idleAutoCompact === undefined) return undefined;
+        try {
+          return normalizeIdleAutoCompactConfig(entry.idleAutoCompact);
+        } catch (error) {
+          logger.warn(
+            `[bot-registry:${entry.larkAppId}] ignoring invalid idleAutoCompact: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          return undefined;
+        }
+      })(),
+      autoCompact: (() => {
+        if (entry.autoCompact === undefined) return undefined;
+        try {
+          return normalizeAutoCompactConfig(entry.autoCompact);
+        } catch (error) {
+          logger.warn(
+            `[bot-registry:${entry.larkAppId}] ignoring invalid autoCompact: `
             + `${error instanceof Error ? error.message : String(error)}`,
           );
           return undefined;
@@ -5204,6 +5454,26 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       turnTimeoutMs: normalizeTurnTimeoutMs(entry.turnTimeoutMs),
       // dsh-only runtime variant; non-dsh CLIs drop it (same pattern as turnTimeoutMs).
       dshRuntime: entryCliId === 'dsh' ? normalizeDshRuntime(entry.dshRuntime) : undefined,
+      // Qoder-only startup permission mode; non-qodercli bots drop it and disableCliBypass caps 'yolo'.
+      qoderPermissionMode: (() => {
+        if (entryCliId !== 'qodercli') return undefined;
+        const raw = entry.qoderPermissionMode;
+        const normalized = normalizeQoderPermissionMode(raw);
+        if (normalized) {
+          return isQoderPermissionModeAllowed(normalized, entry.disableCliBypass === true)
+            ? normalized
+            // A valid yolo under disableCliBypass is dropped; the launch resolver caps it to default.
+            : undefined;
+        }
+        // Absent/empty means "unset" and keeps the legacy default (yolo unless bypass is on).
+        if (raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '')) {
+          return undefined;
+        }
+        // Present but unrecognized (e.g. a typo "acceptEdit") must fail closed to the
+        // safest non-bypass mode, not be conflated with unset and escalate to legacy yolo.
+        logger.warn(`bot ${entry.larkAppId ?? entry.botName ?? '?'}: ignoring unrecognized qoderPermissionMode ${JSON.stringify(raw)}; falling back to "default"`);
+        return 'default';
+      })(),
       // dsh profile names match the Dashboard profile-create contract.
       dshProfile: entryCliId === 'dsh' ? normalizeDshProfile(entry.dshProfile) : undefined,
       reasoningEffort: isConfigurableReasoningCliId(entryCliId)
@@ -5248,6 +5518,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       ...(triggerUserAuth ? { triggerUserAuth } : {}),
       ...(externalActorAuthorization ? { externalActorAuthorization } : {}),
       larkToolBinding: typeof entry.larkToolBinding === 'boolean' ? entry.larkToolBinding : undefined,
+      larkBotDocumentDelivery: entry.larkBotDocumentDelivery,
       larkUserOwnerFallback: typeof entry.larkUserOwnerFallback === 'boolean' ? entry.larkUserOwnerFallback : undefined,
       // Wire representation stays backwards compatible: oncall = legacy `true`;
       // only scratch is a string; off serializes as false.
@@ -5276,6 +5547,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       hcHerdrTabs: entry.hcHerdrTabs === true ? true : undefined,
       riff: entry.riff && typeof entry.riff === 'object' ? entry.riff : undefined,
       herdr: normalizeHerdrBackendConfig(entry.herdr),
+      herdrIdlePollMaxMs: parseHerdrIdlePollMaxMs(entry.herdrIdlePollMaxMs, i),
       mojo: entry.mojo && typeof entry.mojo === 'object' ? entry.mojo : undefined,
       // Positive integer only; ≤0 / non-int / absent → undefined (= no cap).
       maxLiveWorkers: typeof entry.maxLiveWorkers === 'number'
@@ -5326,6 +5598,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       allowedChatGroups,
       oncallChats,
       defaultOncall,
+      oncallTracePrompts: tracePromptOverrides(entry.oncallTracePrompts),
       signedChatDefaults: entry.signedChatDefaults === true || undefined,
       signedChatDefaultsRegistryUrl: typeof entry.signedChatDefaultsRegistryUrl === 'string' && entry.signedChatDefaultsRegistryUrl.startsWith('https://') ? entry.signedChatDefaultsRegistryUrl : undefined,
       defaultOncallAutoboundChats,
@@ -5502,16 +5775,28 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       foldBackgroundUpdates: entry.foldBackgroundUpdates === true || undefined,
       privateCard: entry.privateCard === true || undefined,
       replyCardActions: entry.replyCardActions === true || undefined,
-      replyCardNextStep: entry.replyCardNextStep === true || undefined,
-      replyCardRecap: entry.replyCardRecap === true || undefined,
+      // Default ON: only an explicit false is meaningful/persisted (undefined = on).
+      replyCardNextStep: entry.replyCardNextStep === false ? false : undefined,
+      // Recap's default depends on isolation: explicit true must survive reload
+      // so a sandboxed / credential-isolated bot's legacy opt-in stays enabled.
+      replyCardRecap: typeof entry.replyCardRecap === 'boolean' ? entry.replyCardRecap : undefined,
       taskProgressInCard: typeof entry.taskProgressInCard === 'boolean' ? entry.taskProgressInCard : undefined,
       taskProgressMinSteps: typeof entry.taskProgressMinSteps === 'number'
         && Number.isFinite(entry.taskProgressMinSteps)
         && entry.taskProgressMinSteps >= 2 && entry.taskProgressMinSteps <= 10
         ? Math.round(entry.taskProgressMinSteps)
         : undefined,
+      // Tri-state bot-to-bot serial queue override: an explicit boolean is kept
+      // (true/false both meaningful); absent/garbage → undefined = follow the
+      // global config.json default (which itself defaults ON).
+      botToBotSerialInput: typeof entry.botToBotSerialInput === 'boolean'
+        ? entry.botToBotSerialInput
+        : undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       botToBotSameDir: entry.botToBotSameDir === false ? false : undefined,
+      // Per-bot bot↔bot loop breaker override; invalid/garbage block → undefined
+      // (inherit global config.json / built-in defaults).
+      botLoopBreaker: normalizeBotLoopBreakerConfig(entry.botLoopBreaker),
       // 平台团队展示默认 ON：只有显式 false 有意义/落盘（undefined = 展示）。
       showInTeam: entry.showInTeam === false ? false : undefined,
       autoStartOnGroupJoin: entry.autoStartOnGroupJoin === true || undefined,
@@ -5538,14 +5823,25 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       autoStartOnNewTopic: entry.autoStartOnNewTopic === true || undefined,
       chatManagerEnabled: entry.chatManagerEnabled === true || undefined,
       chatManagerSharedTopic: entry.chatManagerSharedTopic === true || undefined,
-      // 非法的 steward 配置按关处理（不阻断 bot 启动）；Dashboard / /config 写入时已校验。
+      // 无法读取的卡片选项回退经典卡片；其余 steward 配置非法时按关处理，不阻断 bot 启动。
       steward: (() => {
-        const parsed = normalizeStewardConfig(entry.steward);
+        const raw = entry.steward;
+        const boardCard = normalizeBoardCardConfig(Object.hasOwn(entry, 'stewardBoardCard') ? entry.stewardBoardCard : raw?.boardCard);
+        const parsed = normalizeStewardConfig(raw && typeof raw === 'object' && !Array.isArray(raw)
+          ? { ...raw, boardCard: boardCard.ok ? boardCard.value : undefined }
+          : raw);
         return parsed.ok ? parsed.value ?? undefined : undefined;
       })(),
+      // Explicit hydration: unknown keys are otherwise dropped by this loader.
+      internalTaskExecution: validInternalTaskHostConfig(entry.internalTaskExecution) ? entry.internalTaskExecution : undefined,
       // 非法的 taskRouting 配置按关处理（不阻断 bot 启动）；写入路径已校验。
       taskRouting: (() => {
         const parsed = normalizeBotTaskRoutingConfig(entry.taskRouting);
+        return parsed.ok ? parsed.value ?? undefined : undefined;
+      })(),
+      // 非法的 superAgent 配置按关处理（不阻断 bot 启动）；写入路径已校验。
+      superAgent: (() => {
+        const parsed = normalizeSuperAgentConfig(entry.superAgent);
         return parsed.ok ? parsed.value ?? undefined : undefined;
       })(),
       autoStartExcludedChats: Array.isArray(entry.autoStartExcludedChats) ? entry.autoStartExcludedChats.filter((id: unknown): id is string => typeof id === 'string') : undefined,
@@ -5557,6 +5853,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // 才能用完整邮箱/手机号等标识 @ 群内任意成员（见 BotConfig 上的说明）。
       allowArbitraryMention: entry.allowArbitraryMention === true || undefined,
       globalMessageListener,
+      messageListenerGroupRevisions: normalizeMessageListenerGroupRevisions(entry.messageListenerGroupRevisions),
       groupMessageListenerOverrides: Object.keys(mergedGroupMessageListenerOverrides).length > 0
         ? mergedGroupMessageListenerOverrides
         : undefined,
@@ -5608,6 +5905,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       usageProvider,
       cardFooterExtension,
       budget: budget ?? undefined,
+      // 内部任务协议接入块不在解析层改写：daemon 的 validInternalTaskIngressConfig
+      // 是唯一校验缝，非法 enabled 块要保留到那里触发 warn 并 fail-closed，而不是在此静默丢弃。
+      internalTaskIngress: entry.internalTaskIngress as BotConfig['internalTaskIngress'],
     };
     const nativeSubagentRuntimeStatus: NativeSubagentRuntimeConfigState['status'] =
       entryCliId !== 'traex' || (normalizedNativeSubagentRuntime.ok && !normalizedNativeSubagentRuntime.value)

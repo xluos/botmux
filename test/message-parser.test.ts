@@ -1539,6 +1539,24 @@ describe('botmux internal callback buttons (🔊 语音总结 …) dropped from 
     expect(result.content).toContain('[🖥️ 打开终端]');
   });
 
+  it('drops the CLI runtime upgrade owner button on unstamped legacy cards', () => {
+    const card = {
+      body: { elements: [
+        { tag: 'markdown', content: 'Codex 0.177.1 可用' },
+        { tag: 'action', actions: [
+          { tag: 'button', text: { tag: 'plain_text', content: '一键更新' },
+            value: { action: 'cli_runtime_upgrade_run', nonce: 'abc' } },
+          { tag: 'button', text: { tag: 'plain_text', content: '外部按钮' },
+            value: { action: 'third_party_action' } },
+        ] },
+      ] },
+    };
+    const result = parseApiMessage(makeMsg('interactive', card));
+    expect(result.content).toContain('Codex 0.177.1 可用');
+    expect(result.content).not.toContain('一键更新');
+    expect(result.content).toContain('[外部按钮]');
+  });
+
   it('Format B: real buildReplyCardFooter + real voice button — neither chrome leaks', () => {
     // End-to-end sanity with the REAL builders: footer signature strip (master)
     // and callback-button strip (this change) must jointly leave only the body.
@@ -2148,6 +2166,34 @@ describe('Post message parsing', () => {
       },
     };
     expect(parseEventMessage(event).parsed.content).toBe(expected);
+  });
+
+  it('keeps blank lines inside a post code block while collapsing them in prose', () => {
+    const post = {
+      content: [[
+        { tag: 'text', text: '前文\n\n\n\n' },
+        { tag: 'code_block', language: 'PLAIN_TEXT', text: 'alpha\n\n\n\nomega\n' },
+        { tag: 'text', text: '\n\n\n后文' },
+      ]],
+    };
+    const expected = '前文\n\n```PLAIN_TEXT\nalpha\n\n\n\nomega\n```\n\n后文';
+
+    expect(parseApiMessage(makeMsg('post', post)).content).toBe(expected);
+    expect(extractAuthoredMessageText('post', JSON.stringify(post))).toBe(expected);
+  });
+
+  it('collapses exactly three newlines in prose on both sides of a code block', () => {
+    const post = {
+      content: [[
+        { tag: 'text', text: 'a\n\n\nb' },
+        { tag: 'code_block', language: '', text: 'c' },
+        { tag: 'text', text: 'd\n\n\ne' },
+      ]],
+    };
+    const expected = 'a\n\nb\n```\nc\n```\nd\n\ne';
+
+    expect(parseApiMessage(makeMsg('post', post)).content).toBe(expected);
+    expect(extractAuthoredMessageText('post', JSON.stringify(post))).toBe(expected);
   });
 
   it('uses a longer fence when post code contains triple backticks', () => {

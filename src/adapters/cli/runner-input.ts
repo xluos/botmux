@@ -41,6 +41,41 @@ export const RUNNER_INPUT_CHUNK_BYTES = 1024;
  *  pane pty between writes. */
 export const RUNNER_INPUT_THROTTLE_MS = 20;
 
+/** Sender-side line cap for framed runner control lines. Must stay in sync with
+ *  the receiving runner's stdin line cap (atomcode-runner `MAX_INPUT_FRAME_BYTES`
+ *  and the qoder runner equivalent). A line over this is rejected BEFORE any
+ *  write so the caller settles the turn as a proven non-write with its turn
+ *  identity intact; the runner-side discard is only a backstop for writers that
+ *  bypass this path. */
+export const RUNNER_INPUT_MAX_LINE_BYTES = 4 * 1024 * 1024;
+
+/** Bounded local image path metadata carried in framed runner input so runners
+ *  read & encode images natively without pushing multi-MB base64 over tmux. */
+export const RUNNER_INPUT_MAX_LOCAL_IMAGES = 8;
+export const RUNNER_INPUT_MAX_LOCAL_IMAGE_PATH_LENGTH = 4096;
+
+export function normalizeRunnerLocalImages(localImages?: readonly string[]): string[] | undefined {
+  if (!localImages || localImages.length === 0) return undefined;
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of localImages) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (
+      !trimmed
+      || trimmed.length > RUNNER_INPUT_MAX_LOCAL_IMAGE_PATH_LENGTH
+      || /[\x00-\x1f\x7f]/.test(trimmed)
+      || seen.has(trimmed)
+    ) {
+      continue;
+    }
+    seen.add(trimmed);
+    normalized.push(trimmed);
+    if (normalized.length >= RUNNER_INPUT_MAX_LOCAL_IMAGES) break;
+  }
+  return normalized.length > 0 ? normalized : undefined;
+}
+
 export function encodeRunnerInput(
   content: string,
   codexAppInput?: CodexAppTurnInput,
@@ -48,7 +83,9 @@ export function encodeRunnerInput(
   codexAppSteerable?: boolean,
   trustedCaller?: TrustedCaller,
   replyDispatchAttempt?: number,
+  localImages?: readonly string[],
 ): string {
+  const normalizedLocalImages = normalizeRunnerLocalImages(localImages);
   const payload = {
     type: 'message' as const,
     content,
@@ -57,6 +94,7 @@ export function encodeRunnerInput(
     ...(replyDispatchAttempt !== undefined ? { replyDispatchAttempt } : {}),
     ...(codexAppSteerable ? { codexAppSteerable: true as const } : {}),
     ...(trustedCaller ? { trustedCaller } : {}),
+    ...(normalizedLocalImages ? { localImages: normalizedLocalImages } : {}),
   };
   return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
 }
@@ -101,8 +139,18 @@ export async function writeRunnerInput(
   codexAppSteerable?: boolean,
   trustedCaller?: TrustedCaller,
   replyDispatchAttempt?: number,
+  maxLineBytes?: number,
+  localImages?: readonly string[],
 ): Promise<{ submitted: boolean; submissionDisposition: RunnerSubmissionDisposition }> {
-  const line = `${markerPrefix}${encodeRunnerInput(content, codexAppInput, replyTurnId, codexAppSteerable, trustedCaller, replyDispatchAttempt)}`;
+  const line = `${markerPrefix}${encodeRunnerInput(content, codexAppInput, replyTurnId, codexAppSteerable, trustedCaller, replyDispatchAttempt, localImages)}`;
+
+  // Reject an over-cap frame at the write boundary, where the turn identity is
+  // known, before the pre-flush Enter or any chunk reaches the runner. Returning
+  // `untouched` lets the worker's submission-failure path settle the exact turn
+  // instead of the runner discarding the committed line without a final.
+  if (maxLineBytes !== undefined && Buffer.byteLength(line, 'utf8') > maxLineBytes) {
+    return { submitted: false, submissionDisposition: 'untouched' };
+  }
 
   // Non-tmux fallback (raw PTY): a single write is fine — there's no send-keys
   // process to time out, and the PTY write isn't bounded the same way.

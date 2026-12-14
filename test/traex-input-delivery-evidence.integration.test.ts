@@ -9,7 +9,7 @@ import { createBracketedPasteCollector } from './helpers/bracketed-paste-collect
 import { fenceHomeRootedEnv } from './helpers/fence-home-env.js';
 import { cleanupPrivateTmuxRoot } from './helpers/private-tmux-cleanup.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
-import { useWorkerTestModulesCleanup, workerTestModules } from './helpers/worker-test-modules.js';
+import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 import { normaliseTraexInputNewlines, stripTraexInputCorrelation } from '../src/services/traex-skill-input.js';
 
 const delay = (ms: number) => new Promise<void>(done => setTimeout(done, ms));
@@ -20,7 +20,7 @@ type Submission = { text: string; nativeTurnId: string };
 
 beforeAll(() => {
   workerTestModules({ forceSource: !!process.env.BOTMUX_TEST_WORKER_BINARY });
-}, 120_000);
+}, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
 useWorkerTestModulesCleanup();
 const activeCleanups = new Set<() => Promise<void>>();
 afterEach(async () => {
@@ -132,8 +132,11 @@ setInterval(() => {
         BOTMUX_TIME_SCALE: '1',
         BOTMUX_TEST_SUBMIT_DEFERRED_RECHECK_MS: String(DEFERRED_RECHECK_MS),
         BOTMUX_TEST_STRUCTURED_SUBMIT_START_GRACE_MS: '3000',
-        BOTMUX_TEST_STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS: '3000',
-        BOTMUX_TEST_STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS: '5000',
+        // Force the adapter write to outlive both pre-start leases. On the old
+        // worker this deterministically drops om_first before its quarantine and
+        // deferred recheck exist, instead of depending on a loaded CI runner.
+        BOTMUX_TEST_STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS: mode === 'parked-manual' ? '100' : '3000',
+        BOTMUX_TEST_STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS: mode === 'parked-manual' ? '100' : '5000',
         BOTMUX_TEST_IDLE_QUIESCENCE_MS: '700',
         BOTMUX_TEST_IDLE_SPINNER_GUARD_MS: '900',
         BOTMUX_TEST_TRAEX_FIRST_PROMPT_FAST_POLL_MS: '300',

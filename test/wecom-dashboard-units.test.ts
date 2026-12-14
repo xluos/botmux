@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
 import { handleWecomConnectionsApi } from '../src/dashboard/wecom/api.js';
 import { WecomDashboardConfig } from '../src/dashboard/wecom/config.js';
+import { readIsolationEnforceableFor } from '../src/core/dashboard-ipc-server.js';
 import { handleWecomSessionApi, mergeWecomSessionSnapshot } from '../src/dashboard/wecom/session-api.js';
 import { WecomTerminalFront } from '../src/dashboard/wecom/terminal.js';
 import { requestWecomSessionControl } from '../src/dashboard/wecom/gateway-control-client.js';
@@ -14,6 +15,7 @@ import { selectSessionPage } from '../src/dashboard/session-pagination.js';
 import { verifyTerminalControlGrant } from '../src/core/terminal-control-grant.js';
 import { parseWecomConfig } from '../src/im/wecom/config/config.js';
 import { readWecomConfigPaths, registerWecomConfig, wecomConfigId } from '../src/im/wecom/config/discovery.js';
+import { withFileLock } from '../src/utils/file-lock.js';
 import { WecomBridge } from '../src/im/wecom/gateway/bridge.js';
 import { startWecomGatewayControl } from '../src/im/wecom/gateway/gateway-control.js';
 import type { TriggerRequest } from '../src/services/trigger-types.js';
@@ -237,9 +239,43 @@ describe('WeCom gateway control, config discovery, and native command triggers',
     cleanups.push(() => rmSync(root2, { recursive: true, force: true }));
     mkdirSync(join(root2, 'unscanned'));
     writeFileSync(join(root2, 'unscanned', 'hidden.json'), '{}');
-    await Promise.all([registerWecomConfig(join(root2, 'one.json'), root2), registerWecomConfig(join(root2, 'two.json'), root2)]);
-    expect(readWecomConfigPaths(root2)).toEqual(expect.arrayContaining([join(root2, 'config.json'), join(root2, 'one.json'), join(root2, 'two.json')]));
-    expect(readWecomConfigPaths(root2)).toHaveLength(3);
+    // Wide concurrent fan-out: every registration serializes on the same
+    // config-registry lock and performs a durable fsync write inside it. The
+    // old 100ms lock-wait budget turned this shape into FILE_LOCK_TIMEOUT on a
+    // loaded CI runner (two registrations already reproduced it); all
+    // registrations must succeed and every path must land exactly once.
+    const concurrentFiles = Array.from({ length: 12 }, (_, i) => join(root2, `concurrent-${i}.json`));
+    await Promise.all(concurrentFiles.map(file => registerWecomConfig(file, root2)));
+    const expectedPaths = [join(root2, 'config.json'), ...concurrentFiles];
+    expect(readWecomConfigPaths(root2)).toEqual(expect.arrayContaining(expectedPaths));
+    expect(readWecomConfigPaths(root2)).toHaveLength(expectedPaths.length);
+  });
+
+  it('waits for a healthy lock holder past the old 100ms budget instead of timing out', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'wecom-lock-hold-'));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const index = join(root, 'config-registry.json');
+    const lockPath = `${index}.lock`;
+    const heldFile = join(root, 'held.json');
+    // A separate top-level holder keeps the registry lock for 250ms (longer
+    // than the old 100ms wait budget) while a registration queues on it. The
+    // registration must wait for the live holder and then land its path;
+    // restoring `{ maxWaitMs: 100 }` in registerWecomConfig rejects here.
+    let releaseHold: () => void = () => {};
+    const holdReleased = new Promise<void>(resolve => { releaseHold = resolve; });
+    const holder = withFileLock(index, () => holdReleased);
+    const waitForLockFile = async () => {
+      for (let i = 0; i < 100 && !existsSync(lockPath); i++) await new Promise(resolve => setTimeout(resolve, 5));
+      expect(existsSync(lockPath)).toBe(true);
+    };
+    await waitForLockFile();
+    const registration = registerWecomConfig(heldFile, root);
+    registration.catch(() => { /* observed below; keeps the mutation rejection handled */ });
+    await new Promise(resolve => setTimeout(resolve, 250));
+    releaseHold();
+    await holder;
+    await registration;
+    expect(readWecomConfigPaths(root)).toContain(heldFile);
   });
 
   it('WeCom native command triggers render scoped templates, freeze admitted requests, and reject forbidden commands', async () => {
@@ -290,5 +326,66 @@ describe('WeCom gateway control, config discovery, and native command triggers',
     expect(service.commandTriggers(id, ['/solve', '/stop', '/native-command'])).toMatchObject({
       results: [{ cmd: '/solve', kind: null }, { cmd: '/stop', kind: 'daemon' }, { cmd: '/native-command', kind: 'passthrough' }],
     });
+  });
+
+  it('reports qodercli readIsolationSupported as false on darwin in both Dashboard IPC and WeCom config', () => {
+    // Dashboard IPC helper gates qodercli via qoderReadIsolationRedirectSupported.
+    expect(readIsolationEnforceableFor({ cliId: 'qodercli' }, 'darwin')).toBe(false);
+    expect(readIsolationEnforceableFor({ cliId: 'qodercli' }, 'linux')).toBe(true);
+    expect(readIsolationEnforceableFor({ cliId: 'codex' }, 'darwin')).toBe(true);
+    expect(readIsolationEnforceableFor({ cliId: 'atomcode' }, 'darwin')).toBe(true);
+    expect(readIsolationEnforceableFor({ cliId: 'qodercli', wrapperCli: 'custom' }, 'linux')).toBe(false);
+
+    // WeCom Dashboard config runtime() applies the same platform gate.
+    const root = mkdtempSync(join(tmpdir(), 'wecom-qoder-platform-'));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const qoderFile = join(root, 'config.json');
+    writeFileSync(qoderFile, JSON.stringify({
+      botId: 'qoder-wecom-bot',
+      secretEnv: 'FAKE_SECRET',
+      allowedUsers: ['alice'],
+      coreUrl: 'http://127.0.0.1:19445',
+      managedCore: {
+        botId: 'local_qoder',
+        cli: 'qodercli',
+        backend: 'pty',
+        workingDirectory: root,
+        stateDir: join(root, 'core-qoder'),
+        port: 19445,
+      },
+    }));
+    const codexFile = join(root, 'codex.json');
+    writeFileSync(codexFile, JSON.stringify({
+      botId: 'codex-wecom-bot',
+      secretEnv: 'FAKE_SECRET',
+      allowedUsers: ['alice'],
+      coreUrl: 'http://127.0.0.1:19446',
+      managedCore: {
+        botId: 'local_codex',
+        cli: 'codex',
+        backend: 'pty',
+        workingDirectory: root,
+        stateDir: join(root, 'core-codex'),
+        port: 19446,
+      },
+    }));
+    writeFileSync(join(root, 'config-registry.json'), JSON.stringify({ version: 1, paths: [qoderFile, codexFile] }));
+
+    const service = new WecomDashboardConfig(root, () => ({}));
+    const qoderId = wecomConfigId(qoderFile);
+    const codexId = wecomConfigId(codexFile);
+
+    const origDesc = Object.getOwnPropertyDescriptor(process, 'platform');
+    try {
+      Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+      expect(service.get(qoderId).runtime?.readIsolationSupported).toBe(false);
+      expect(service.get(codexId).runtime?.readIsolationSupported).toBe(true);
+
+      Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+      expect(service.get(qoderId).runtime?.readIsolationSupported).toBe(true);
+      expect(service.get(codexId).runtime?.readIsolationSupported).toBe(true);
+    } finally {
+      if (origDesc) Object.defineProperty(process, 'platform', origDesc);
+    }
   });
 });

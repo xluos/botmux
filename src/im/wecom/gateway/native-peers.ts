@@ -17,12 +17,16 @@ export interface NativePeerRequest {
   sourceBotId: string;
   sourceUser: string;
   sourceChat: string;
-  chatType: 'single' | 'group';
+  chatType: 'single' | 'group' | 'topic';
+  /** chatType=topic 时的帖子坐标，供目标 Bot 按 topic grant 鉴权与帖子隔离。 */
+  topic?: { postId: string; replyId?: string };
   requestId: string;
   trace: string[];
   request?: unknown;
   sessionId?: string;
   triggerId?: string;
+  /** `mention`: the source's group reply, its chain, the budget the target carries on, and whether it mentions the target or replies to it. */
+  mention?: { text: string; chainId: string; budget: number; kind?: 'mention' | 'reply' };
 }
 
 /**

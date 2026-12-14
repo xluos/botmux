@@ -252,7 +252,7 @@ More commands: [CLI Commands](/en/cli-commands).
 You can follow up. What happens to a new message depends on who sent it:
 
 - **A person**: it goes to the CLI right away. CLIs that accept input while busy (such as Claude Code and Codex) may fold it into the current turn as an addition; ZCode stops the current turn and takes the new message instead; other CLIs queue it and enter it after the turn ends. With serial handling of multi-person messages turned on for the group, people's messages queue too.
-- **Another bot**: it is queued and entered in order after the current turn ends; it never joins that turn. A bot that really needs to cut in puts `@steer` on the first semantic line of the body.
+- **Another bot**: by default it is queued and entered in order after the current turn ends; it never joins that turn. A bot that really needs to cut in puts `@steer` on the first semantic line of the body. This behaviour is controlled by the **Serialize bot-to-bot messages** switch: the global toggle in Dashboard → Settings → Bot-to-bot messages is on by default, and each bot can override it with a three-state choice — follow global (currently on/off) / enabled / disabled — in Bot Defaults → Cross-bot. When the global switch or a single bot's override is off, other bots are treated like people and their messages can be inserted directly into the current turn on CLIs that accept input while busy (such as Claude Code, Codex, Codex App and Remote Runner). Even with queueing off, a peer bot can still put `@steer` on the first semantic line to cut in explicitly; the directive is stripped and never reaches the model. The setting takes effect immediately after saving, with no restart. The per-group serial handling of multi-person messages is a separate switch and is unaffected.
 
 To stop and change course right away:
 
@@ -373,6 +373,19 @@ Yes. Both Feishu (feishu.cn) and Lark (larksuite.com) work:
 
 - When you scan to create an app, China vs. international is **detected automatically**; when you paste the AppID / Secret by hand, you choose once.
 - Each bot connects to the domain of its own edition. One machine can run Feishu and Lark bots side by side, with separate login credentials.
+
+### Can I update an agent CLI from its Lark notice?
+
+Yes. The primary bot checks the host CLIs configured for the fleet and sends new-version notices to its owner. Supported installations show an update button. Progress, success and failure appear on the same card. Botmux verifies the version at the original launcher after installation. This action does not ask Botmux to restart itself or any sessions.
+
+| CLI | Host installation eligible for the update button |
+| --- | --- |
+| Codex / Codex App | Official `@openai/codex` in a writable npm global prefix |
+| Claude Code | Official `@anthropic-ai/claude-code` in a writable npm global prefix |
+| Antigravity CLI | Official `agy` in the installer's default location, via `agy update` |
+| Cursor CLI | Official `agent` or `cursor-agent` in the installer's default location, via `update --channel cursor` |
+
+Use the original installer for custom wrappers, remote runners, native Claude Code installs and system package managers. Botmux does not order Cursor builds with the same release date and different commit hashes.
 
 ### Can I launch the CLI through ccr, a custom gateway, or a wrapper?
 

@@ -55,9 +55,21 @@ export interface NativeCoreState {
     sourceUser: string;
     sessionId?: string;
     triggerId?: string;
-    status: 'pending' | 'accepted' | 'uncertain';
+    status: 'pending' | 'accepted' | 'uncertain' | 'cancelled';
     request?: unknown;
+    /** `mention`: a group hand-over taken as task `taskKey` at `at`. Absent: a quota-limit hand-over. */
+    operation?: 'mention';
+    taskKey?: string;
+    at?: number;
+    /** Key of the `/stop` message that cancelled this mention hand-over, so restart redelivery keeps the combined reply. */
+    cancelledByStopKey?: string;
   }>;
+  /**
+   * Groups a person messaged this bot in, by chat id: when, last (epoch ms).
+   * The platform lets a bot post in a conversation only after someone wrote
+   * to it there, so a group hand-over is taken only for these.
+   */
+  seenGroups?: Record<string, number>;
   epoch: number;
 }
 

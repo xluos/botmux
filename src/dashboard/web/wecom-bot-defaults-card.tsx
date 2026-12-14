@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { WecomConnectionAction, WecomConnectionDto } from '../../im/wecom/contract/dashboard-dto.js';
 import { isRemoteCliId } from '../../core/remote-cli-ids.js';
+import { defaultReplyDeliveryFor } from '../../core/reply-delivery-default.js';
 import { selectionKeyForBot } from '../../setup/cli-selection.js';
 import type { BotProfileSharedParts, CardPrefPatch, PatchBot } from './bot-defaults-page.js';
 import {
@@ -95,6 +96,7 @@ export function WecomBotDefaultsCard(props: WecomBotDefaultsCardProps) {
     HerdrConfigSection,
     CodexAppDisplaySection,
     PromptInjectionSection,
+    ReplyDeliverySection,
     SessionOwnerReminderSection,
     SenderTagSection,
     RuntimeEnvironmentSection,
@@ -143,6 +145,14 @@ export function WecomBotDefaultsCard(props: WecomBotDefaultsCardProps) {
       config?.botConfig?.cliLaunchMode as any,
     ),
     defaultWorkingDir: config?.workingDirectory,
+    // As in Feishu: unset follows the CLI's default. The toggle shows the
+    // EFFECTIVE mode (explicit value wins, otherwise the CLI default — doubao
+    // is transcript, every other CLI send), so a doubao connection with no
+    // stored value renders the switch on instead of the reverse state.
+    replyDeliveryDefault: defaultReplyDeliveryFor(config?.cli),
+    replyDelivery: (config?.botConfig as { replyDelivery?: 'send' | 'transcript' } | undefined)?.replyDelivery
+      ?? defaultReplyDeliveryFor(config?.cli),
+    replyDeliverySupported: true,
     codexBrowser: (config?.botConfig?.codexBrowser as any)?.enabled === true,
     codexBrowserAutoApproveOrigins: (config?.botConfig?.codexBrowser as any)?.autoApproveOrigins === true,
     teamRole: config?.role?.content ?? '',
@@ -193,6 +203,13 @@ export function WecomBotDefaultsCard(props: WecomBotDefaultsCardProps) {
           defaultWorkingDirAutoWorktreeNotify: settings.defaultWorkingDirAutoWorktreeNotify !== false,
           sandbox: mode !== 'off',
           mode,
+          // Explicit receipt so the shared BotAgentSection can distinguish a
+          // current daemon (key present, possibly null after clear) from an old
+          // daemon that omits the field entirely. Spreading ...settings would
+          // drop the key when the value was deleted.
+          qoderPermissionMode: typeof settings.qoderPermissionMode === 'string'
+            ? settings.qoderPermissionMode
+            : null,
           ...(settings.herdr ? { herdr: JSON.stringify(settings.herdr) } : {}),
           ...(settings.riff ? { riff: JSON.stringify(settings.riff) } : {}),
         },
@@ -449,6 +466,7 @@ export function WecomBotDefaultsCard(props: WecomBotDefaultsCardProps) {
               {shows('prompt-injection') ? (
                 <section className="bd-tile" id={botDefaultsSectionDomId('prompt-injection')}>
                   <PromptInjectionSection bot={bot} patchBot={patchBot} />
+                  {shows('reply-delivery') ? <ReplyDeliverySection bot={bot} patchBot={patchBot} /> : null}
                 </section>
               ) : null}
               {shows('owner-reminder') ? (

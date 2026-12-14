@@ -25,9 +25,11 @@ import {
   setNativeGatewayAskLivenessChecker,
 } from '../src/core/ask-broker.js';
 import { createAskPersistStore } from '../src/core/ask-persist-store.js';
-import { askResponseBody, parseAskBody, registerAskForResponse, verifiedAskMention } from '../src/core/ask-api.js';
+import { askResponseBody, noWaitUnsupportedReason, parseAskBody, registerAskForResponse, verifiedAskMention } from '../src/core/ask-api.js';
 import { codexAsyncAnswerNeedsRawInput, codexAsyncAskOriginEligible } from '../src/services/codex-async-user-input.js';
 import { NATIVE_STANDALONE_ASK_ORIGIN } from '../src/core/ask-types.js';
+import { isHookPermissionAsk } from '../src/core/ask-hook/types.js';
+import { getHookAdapter } from '../src/core/ask-hook/registry.js';
 import { authorizeSessionScopedIpc, bindSessionScopedIpcIdentity } from '../src/core/daemon-ipc-session-auth.js';
 import { frozenReplyContextForTurn } from '../src/core/reply-target.js';
 import { isSilentMessageListenerSession } from '../src/core/message-listener-silence.js';
@@ -50,14 +52,18 @@ const WELL_WITHIN_DEADLINE_MS = 30_000;
 
 type GatewaySession = ReturnType<typeof gatewaySession>;
 
-/** A restored native-core session: `turn` is the gateway turn now live, if any. */
-function gatewaySession(turn?: { turnId: string; dispatchAttempt: number }, workerGeneration = 2) {
+/** A restored native-core session: `turn` is the gateway turn now live, if any.
+ * `showsAsks`: the gateway that dispatched it shows its asks (a WeCom task;
+ * not a DingTalk turn or a turn handed over from another bot). */
+function gatewaySession(turn?: { turnId: string; dispatchAttempt: number }, workerGeneration = 2, showsAsks = true) {
   return {
     larkAppId: APP, chatId: CHAT, chatType: 'p2p' as const, scope: 'chat' as const,
     session: { sessionId: SESSION, scope: 'chat', chatId: CHAT, rootMessageId: CHAT, status: 'active' } as any,
     worker: { killed: false }, workerGeneration,
     managedTurnOrigin: { capability: 'cap', ...(turn ?? {}) } as Record<string, unknown>,
-    asyncTriggerResults: new Map(turn ? [[turn.turnId, { status: 'pending' }]] : []),
+    asyncTriggerResults: new Map(turn
+      ? [[turn.turnId, { status: 'pending', ...(showsAsks ? { nativeGatewayShowsAsks: true } : {}) }]]
+      : []),
     activeInteractiveTurn: turn ? { turnId: turn.turnId } : undefined,
   };
 }
@@ -114,7 +120,9 @@ function post(body: Record<string, unknown>, options: { replyCardTarget?: unknow
     readJsonBody: async () => body,
     jsonRes: (_res: unknown, status: number, payload: unknown) => { responses.push({ status, payload }); },
     parseAskBody,
+    noWaitUnsupportedReason,
     NATIVE_STANDALONE_ASK_ORIGIN,
+    isHookPermissionAsk, getHookAdapter,
     findActiveBySessionId: (id: string) => id === SESSION ? ds : undefined,
     shouldReturnAskStartupNotReady: () => false,
     isTrustedHostIpcRequest: () => true,
@@ -214,6 +222,14 @@ describe('botmux ask on a native gateway core', () => {
     deliverAndAnswer(ds);
     await done;
     expect(responses.at(-1)).toMatchObject({ status: 200, payload: { kind: 'answered', by: 'alice' } });
+  });
+
+  it('in a live turn whose gateway does not show asks, refuses at once as unsupported, asking nothing', async () => {
+    boot(directories(), gatewaySession({ turnId: 'turn', dispatchAttempt: 4 }, 2, false));
+    const { done, responses } = post(hookAsk({ originTurnId: 'turn', originDispatchAttempt: 4 }));
+    await done;
+    expect(responses).toEqual([{ status: 400, payload: expect.objectContaining({ error: 'unsupported' }) }]);
+    expect(listPendingAsks()).toEqual([]);
   });
 
   it('refuses an asynchronous Codex App question with an accurate error, asking nothing', async () => {
@@ -320,5 +336,23 @@ describe('an explicit ask answered before a restart', () => {
     const other = post({ ...explicit, prompt: 'Delete the branch?' });
     await other.done;
     expect(other.responses).toEqual([{ status: 200, payload: expect.objectContaining(ended) }]);
+  });
+});
+
+describe('--no-wait on delivery modes without a sweep consumer', () => {
+  it('rejects no-wait on a native-gateway core instead of losing the answer', async () => {
+    const shared = directories();
+    boot(shared, gatewaySession({ turnId: 'turn-a', dispatchAttempt: 1 }));
+    const body = hookAsk({
+      originKind: 'explicit', requestId: 'no-wait-gw', noWait: true,
+      originTurnId: 'turn-a', originDispatchAttempt: 1,
+    });
+    const { done, responses } = post(body);
+    await done;
+    expect(responses).toEqual([{
+      status: 400,
+      payload: expect.objectContaining({ error: 'no_wait_native_gateway_unsupported' }),
+    }]);
+    expect(listPendingAsks()).toEqual([]);
   });
 });

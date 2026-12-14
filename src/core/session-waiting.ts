@@ -2,6 +2,9 @@ import type { DaemonSession } from './types.js';
 import { sessionExecutionActivity } from './session-execution-activity.js';
 import type { SessionWaitReason, SessionWaiting } from './session-wait-state.js';
 import { classifyPreviousTurnDispatch } from './wait-dispatch.js';
+import { liveTypeAheadTurnIds } from './type-ahead-prompt-queue.js';
+import { hasStartingCardNativeAcceptance } from './starting-card-health.js';
+import { hasReportedCliInputBacklog } from './cli-input-backlog.js';
 export type { SessionWaiting } from './session-wait-state.js';
 
 const observed = new WeakMap<DaemonSession, { scope: string; reason: SessionWaitReason; sinceMs: number }>();
@@ -40,8 +43,11 @@ export function sessionWaiting(ds: DaemonSession, nowMs = Date.now()): SessionWa
   else if (ds.worktreeCreating || ds.pendingRepoCommitInFlight) reason = 'workspace';
   else if (ds.pendingRepo) reason = 'repository';
   else if (ds.tuiPromptCardId) reason = 'user_input';
+  else if (liveWorker && ds.lastScreenStatus === 'idle' && hasReportedCliInputBacklog(ds)) reason = 'cli_input';
   else if (liveWorker && target?.mode === 'waiting-exact-turn' && capture?.turnId
-    && capture.turnId !== target.turnId && ds.lastScreenStatus === 'working') reason = 'previous_turn';
+    && capture.turnId !== target.turnId && ds.lastScreenStatus === 'working'
+    && !((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) === 'antigravity'
+      && !!target.turnId && hasStartingCardNativeAcceptance(ds, target.turnId))) reason = 'previous_turn';
   else if (liveWorker && ds.lastScreenStatus === 'limited' && !ds.usageLimit?.retryReady) reason = 'model_limit';
   else if (liveWorker && !ds.cliReady
     && (ds.lastScreenStatus === 'starting' || (!ds.lastScreenStatus && !ds.workerReady))) reason = 'cli_start';
@@ -68,7 +74,7 @@ export function sessionWaiting(ds: DaemonSession, nowMs = Date.now()): SessionWa
     waiting.dispatch = {
       state: classifyPreviousTurnDispatch({
         targetTurnId,
-        queuedTurnIds: ds.typeAheadPromptTurnIds,
+        queuedTurnIds: liveTypeAheadTurnIds(ds),
         delivery: targetTurnId ? ds.typeAheadDeliveryByTurnId?.get(targetTurnId) : undefined,
         cliId,
       }),

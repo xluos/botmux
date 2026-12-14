@@ -39,6 +39,11 @@ import {
   type SessionCleanupHours,
 } from '../global-config.js';
 import {
+  BOT_LOOP_BREAKER_LIMIT_MAX,
+  BOT_LOOP_BREAKER_LIMIT_MIN,
+  type BotLoopBreakerConfig,
+} from '../core/bot-loop-breaker-config.js';
+import {
   installCodexNotifierHook,
   isCodexNotifierHookInstalled,
 } from '../features/codex-notifier/index.js';
@@ -51,6 +56,7 @@ import { normalizeExecutionConcurrencyConfig, type ExecutionConcurrencyConfig } 
 import { isLocalDevInstall } from '../utils/install-info.js';
 import { isAutoUpdateSupportedInstall } from '../utils/global-install.js';
 import { isValidTimeZone } from '../utils/timezone.js';
+import { isValidSessionTmpIdleMaxDays, validateSessionTmpRootWrite } from '../core/session-temp-config.js';
 
 /**
  * Snapshot returned by `resolveDashboardSettings` — mirrors the existing
@@ -62,10 +68,20 @@ export interface ResolvedDashboardSettingsView {
   groupNamePrefix: string;
   /** Whether new groups @-mention their owner with the "group is ready" notice. Default ON. */
   groupOwnerNotice: boolean;
+  /** Machine-wide default for bot-to-bot serial queueing (#4583). Default ON;
+   *  only an explicit stored `false` shows the switch off. Per-bot
+   *  `botToBotSerialInput` tri-state overrides it. */
+  botToBotSerialInput: boolean;
   worktreeRoot: string;
+  /** Backing root for per-session TMPDIR; '' = historical user cache. */
+  sessionTmpRoot: string;
+  /** 0/OFF keeps every active session's scratch; positive = opt-in idle days. */
+  sessionTmpIdleMaxDays: number;
   /** User-owned per-brand OpenAPI origins; empty string means unset. */
   larkOpenApiBaseUrls?: { feishu: string; lark: string };
   publicReadOnly: boolean;
+  /** Default-OFF switch: local TCP peers auto-resolve as legacy owner. */
+  trustLocalPeer: boolean;
   openTerminalInFeishu: boolean;
   taskProgressInCard: boolean;
   taskProgressMinSteps: number;
@@ -167,7 +183,7 @@ export interface ResolvedDashboardSettingsView {
     olderThanHours: SessionCleanupHours;
     intervalMinutes: number;
   };
-  /** Machine-wide multi-topic orchestration switch. Default ON. The nested
+  /** Machine-wide multi-topic orchestration switch. Default OFF. The nested
    *  task-tree card switch is default OFF and optional. */
   multiTopic: { enabled: boolean; taskTreeCard?: boolean };
   /** Machine-wide task-routing config; enabled defaults false. */
@@ -315,8 +331,12 @@ export type ApplySettingsWriteResult =
 export type ApplySettingsWriteError =
   | 'invalid_groupNamePrefix'
   | 'invalid_groupOwnerNotice'
+  | 'invalid_botToBotSerialInput'
   | 'invalid_worktreeRoot'
+  | 'invalid_sessionTmpRoot'
+  | 'invalid_sessionTmpIdleMaxDays'
   | 'invalid_publicReadOnly'
+  | 'invalid_trustLocalPeer'
   | 'invalid_openTerminalInFeishu'
   | 'invalid_taskProgressInCard'
   | 'invalid_taskProgressMinSteps'
@@ -385,6 +405,9 @@ export type ApplySettingsWriteError =
   | 'invalid_sessionCleanup_archiveCodex'
   | 'invalid_sessionCleanup_olderThanHours'
   | 'invalid_sessionCleanup_intervalMinutes'
+  | 'invalid_botLoopBreaker'
+  | 'invalid_botLoopBreaker_enabled'
+  | 'invalid_botLoopBreaker_limit'
   | 'invalid_scheduleTimeZone'
   | 'invalid_oauthRedirectBase'
   | 'invalid_httpProxy'
@@ -537,6 +560,18 @@ export async function applySettingsWrite(
     groupOwnerNoticePatch = obj.groupOwnerNotice ? null : false;
   }
 
+  // Bot-to-bot serial queue global default (#4583 companion switch). Same
+  // default-ON storage convention: an explicit `false` persists, `true`
+  // removes the top-level key so untouched installs keep the legacy behaviour
+  // and a future default change still reaches them.
+  let botToBotSerialInputPatch: false | null | undefined;
+  if ('botToBotSerialInput' in obj) {
+    if (typeof obj.botToBotSerialInput !== 'boolean') {
+      return { ok: false, error: 'invalid_botToBotSerialInput' };
+    }
+    botToBotSerialInputPatch = obj.botToBotSerialInput ? null : false;
+  }
+
   // The directory must already exist: a typo would otherwise have the next
   // `git worktree add` create it, on whatever disk holds its nearest parent.
   // Unwritable would fail every later `git worktree add`.
@@ -556,12 +591,33 @@ export async function applySettingsWrite(
     }
   }
 
+  let sessionTmpRootPatch: string | null | undefined;
+  if ('sessionTmpRoot' in obj) {
+    const validated = validateSessionTmpRootWrite(obj.sessionTmpRoot);
+    if (!validated.ok) return { ok: false, error: 'invalid_sessionTmpRoot' };
+    sessionTmpRootPatch = validated.value;
+  }
+
+  let sessionTmpIdleMaxDaysPatch: number | null | undefined;
+  if ('sessionTmpIdleMaxDays' in obj) {
+    if (!isValidSessionTmpIdleMaxDays(obj.sessionTmpIdleMaxDays)) {
+      return { ok: false, error: 'invalid_sessionTmpIdleMaxDays' };
+    }
+    sessionTmpIdleMaxDaysPatch = obj.sessionTmpIdleMaxDays === 0 ? null : obj.sessionTmpIdleMaxDays;
+  }
+
   const patch: DashboardGlobalConfig = {};
   if ('publicReadOnly' in obj) {
     if (typeof obj.publicReadOnly !== 'boolean') {
       return { ok: false, error: 'invalid_publicReadOnly' };
     }
     patch.publicReadOnly = obj.publicReadOnly;
+  }
+  if ('trustLocalPeer' in obj) {
+    if (typeof obj.trustLocalPeer !== 'boolean') {
+      return { ok: false, error: 'invalid_trustLocalPeer' };
+    }
+    patch.trustLocalPeer = obj.trustLocalPeer;
   }
   if ('openTerminalInFeishu' in obj) {
     if (typeof obj.openTerminalInFeishu !== 'boolean') {
@@ -972,6 +1028,44 @@ export async function applySettingsWrite(
     touched = true;
   }
 
+  if ('botLoopBreaker' in obj) {
+    // null clears the machine-wide block (back to resolver defaults). Otherwise
+    // merge over the existing block so a partial patch keeps the other field.
+    if (obj.botLoopBreaker === null) {
+      deps.mergeGlobalConfig({ botLoopBreaker: null });
+      touched = true;
+    } else {
+      const raw = obj.botLoopBreaker;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { ok: false, error: 'invalid_botLoopBreaker' };
+      }
+      const blb = raw as Record<string, unknown>;
+      const next: BotLoopBreakerConfig = { ...(deps.readGlobalConfig().botLoopBreaker ?? {}) };
+      if ('enabled' in blb) {
+        if (typeof blb.enabled !== 'boolean') {
+          return { ok: false, error: 'invalid_botLoopBreaker_enabled' };
+        }
+        next.enabled = blb.enabled;
+      }
+      if ('limit' in blb) {
+        if (
+          typeof blb.limit !== 'number'
+          || !Number.isSafeInteger(blb.limit)
+          || blb.limit < BOT_LOOP_BREAKER_LIMIT_MIN
+          || blb.limit > BOT_LOOP_BREAKER_LIMIT_MAX
+        ) {
+          return { ok: false, error: 'invalid_botLoopBreaker_limit' };
+        }
+        next.limit = blb.limit;
+      }
+      if (!('enabled' in blb) && !('limit' in blb)) {
+        return { ok: false, error: 'invalid_botLoopBreaker' };
+      }
+      deps.mergeGlobalConfig({ botLoopBreaker: next });
+      touched = true;
+    }
+  }
+
   if ('promptCache' in obj) {
     // Whole-block replacement (the Settings form always sends every field it
     // shows); null clears the machine-wide default. Same strict normalizer as
@@ -1196,8 +1290,23 @@ export async function applySettingsWrite(
     touched = true;
   }
 
+  if (botToBotSerialInputPatch !== undefined) {
+    deps.mergeGlobalConfig({ botToBotSerialInput: botToBotSerialInputPatch });
+    touched = true;
+  }
+
   if (worktreeRootPatch !== undefined) {
     deps.mergeGlobalConfig({ worktreeRoot: worktreeRootPatch });
+    touched = true;
+  }
+
+  if (sessionTmpRootPatch !== undefined) {
+    deps.mergeGlobalConfig({ sessionTmpRoot: sessionTmpRootPatch });
+    touched = true;
+  }
+
+  if (sessionTmpIdleMaxDaysPatch !== undefined) {
+    deps.mergeGlobalConfig({ sessionTmpIdleMaxDays: sessionTmpIdleMaxDaysPatch });
     touched = true;
   }
 

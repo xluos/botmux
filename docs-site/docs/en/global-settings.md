@@ -24,8 +24,11 @@ You can also edit `~/.botmux/config.json` directly. Every item below lists its J
 | Run scheduled tasks in a specific timezone | General → Scheduled tasks → Timezone | `scheduleTimeZone` | Follow host |
 | Prefix group names created by `/g` | General → Group Creation | `groupNamePrefix` | None |
 | Prefix automatic session titles in Codex Desktop | [Config file only](#codex-app-title-prefix) | `codexAppTitlePrefix` | None |
+| Turn idle auto-compact on for every session by default, with fewer notices | [Config file only](#idle-auto-compact) | `idleAutoCompact` | Off, every notice posted |
 | Hide worktrees in the repo picker | General → Repo Picker | `repoPickerMode` | Repos + worktrees |
 | Put new worktrees on a larger disk | General → Worktrees | `worktreeRoot` | Next to the main repo |
+| Put session build/tool scratch on a larger disk | General → Session temporary directories | `sessionTmpRoot` | `~/.cache/botmux/session-tmp` |
+| Reclaim active-session scratch after a proven idle period | General → Session temporary directories | `sessionTmpIdleMaxDays` | 0 (off) |
 | Let Claude carry on by itself after a transient model-service failure | General → Auto-continue after provider failures | `providerRecovery` | Off |
 | Download new versions through a proxy | System & Maintenance → Auto Maintenance → GitHub download proxy | `httpProxy` | Not set |
 | Skip pasting the callback URL after `/login` | General → Access → OAuth callback base URL | `oauthRedirectBase` | Not set |
@@ -107,6 +110,27 @@ Botmux names new `codex-app` sessions after the first actual task. To identify t
 
 For example, “Debug image uploads” becomes `botmux: Debug image uploads`. Spaces and separators are kept as configured. The prefix is limited to 24 Unicode code points and the full title to 48. Omit the field or leave it empty for no prefix. It applies to automatic titles for new sessions from all `codex-app` bots on this machine. It doesn't change existing titles or sessions, other CLIs, or Feishu group names.
 
+## Idle auto-compact defaults {#idle-auto-compact}
+
+[`/idlecompact`](/en/slash-commands) is turned on session by session. To have sessions on this machine start with it on, or to post fewer compact notices, add this top-level field to `~/.botmux/config.json`, keeping your other settings:
+
+```json
+{
+  "idleAutoCompact": { "enabled": true, "minutes": 50, "notify": "compacted" }
+}
+```
+
+| Option | Meaning | Default |
+|---|---|---|
+| `enabled` | Whether sessions with no setting of their own start with it on | Off |
+| `minutes` | Idle minutes before those sessions are compacted, 1–59 | 55 |
+| `notify` | Which notices are posted in the topic: `all` every one; `compacted` no "skipped, context too small" notice, while completed compacts and failures (write refused, interrupted) are still posted; `none` nothing, log only | `all` |
+
+- Precedence: a session's own setting (`/idlecompact on|off|minutes` or the card button, an explicit off included) > the bot's `idleAutoCompact` in bots.json (overrides this field by field) > this.
+- The default is applied when a session's worker becomes ready, and checked again by the once-a-minute idle sweep, so a change takes effect within a minute without a restart. A session on by default is handled exactly like one turned on by hand.
+- Note: `idleSuspendMinutes` (idle timeout) and `maxLiveWorkers` (live session cap) do not wait for the compact. To compact before suspending, set `minutes` a few minutes below `idleSuspendMinutes`. Conversely, a session with idle auto-compact on (by hand or by default) that has run a turn is skipped by the operator idle sweep (`botmux maintenance suspend-idle`), CPU idle-spin reclaim and memory-pressure reclaim until it is suspended or its worker restarts; with the global default on, that covers every supported session.
+- Applies only to sessions that support `/idlecompact`: Claude Code; Codex on the tmux/hc backend without RPC input; and the Qoder CLI (any local backend; remote-runner, adopted, headless, and VC-receiver sessions excluded).
+
 ## Scheduled cleanup of idle sessions
 
 Lots of open sessions eat memory. Want sessions nobody has used for a while to close on their own → turn on "General → Scheduled tasks → Auto-clean idle sessions on a schedule".
@@ -116,7 +140,7 @@ Lots of open sessions eat memory. Want sessions nobody has used for a while to c
 | Option | Meaning | Default |
 |---|---|---|
 | Auto-clean idle sessions on a schedule (`enabled`) | Master switch | Off |
-| Idle threshold (`olderThanHours`) | How old the last message must be: 24 hours / 72 hours / 7 days | 7 days (168) |
+| Idle threshold (`olderThanHours`) | How old the last message must be: 24 hours / 72 hours / 7 days / 14 days / 30 days | 7 days (168) |
 | Check interval (`intervalMinutes`) | Minutes between checks, minimum 5 | 60 |
 | Archive Codex threads on close / cleanup (`archiveCodex`) | Archive the matching Codex thread when a session closes (manual close or idle cleanup), restore it on reopen | Off |
 
@@ -196,6 +220,36 @@ An invalid timezone name is skipped and the next level is used. The auto-update 
 - **Worktree directory** (General → Worktrees, `worktreeRoot`): botmux creates new worktrees under this directory, e.g. `/data00/worktrees`. Useful when the system disk is small and a larger data disk is mounted. Worktrees are laid out under it by the main repo's own path: a worktree of `/root/iserver/botmux` becomes `/data00/worktrees/root/iserver/botmux-wt-…`, so repos with the same name in different places don't collide. Use an absolute path (may start with `~/`) to an existing, writable directory. Only affects worktrees created from then on; existing ones stay where they are and keep working, also if you change the directory again later. If the directory later goes missing or stops being writable (e.g. the data disk isn't mounted, or was remounted read-only), new worktrees are created next to the main repo instead and a warning is logged. Clear it and save to go back to creating them next to the main repo; takes effect within about 2 seconds.
 
 A pending `/tw` or `/repo wt` request and a deleted-worktree recovery retain the recorded path. If it is under the current `worktreeRoot` and that directory is missing or unwritable, restore the volume and retry. Botmux checks whether the directory exists and is writable. A writable, empty mount point left on the system disk after unmounting passes that check. Set `worktreeRoot` to a subdirectory on the data volume, such as `/data00/worktrees`, that disappears when the volume is unmounted.
+
+## Session temporary directories {#session-tmp}
+
+Location: General → Session temporary directories. Each session has its own backing directory for `TMPDIR`, temporary clones, build outputs, tool caches, Unix sockets and FIFOs, while tools continue to see the short `/tmp/bm<uid>/<alias8>/...` spelling.
+
+- **`sessionTmpRoot`**: unset by default, retaining `~/.cache/botmux/session-tmp`. To move scratch to a data disk, use `/data00/session-tmp` or `~/session-tmp`. The directory must be outside BOTMUX_HOME, private to the current user (0700), existing, writable and searchable. It must be empty on first use or carry botmux's dedicated ownership marker. Ordinary non-empty directories, filesystem roots, other users' directories and shared-writable directories are rejected.
+- If a configured directory later disappears or becomes unwritable, new spawn/resume **fails explicitly**. Botmux does not recreate a mountpoint or silently fall back to the system disk, and running processes are not migrated. A session with existing default scratch stays pinned there; after a normal close or explicit idle collection, its next resume uses the new root. A → B → C switches retain every historical root for close-time and periodic cleanup.
+- **`sessionTmpIdleMaxDays`**: default `0`, which fully protects active-session scratch. A positive integer enables collection only when the whole tree exceeds the age threshold, the ordinary grace has elapsed, process/environment/cwd/open-file probing succeeds with zero references, and the final claim-lock/rename checks pass. Mounted trees, unavailable enumeration and unreadable metadata are always retained.
+
+⚠️ Idle collection is deliberately lossy capacity management. It does not close the session or delete Botmux session rows / CLI-native conversation history, but clones, build outputs, downloads and browser/tool state inside scratch are permanently removed. Resume recreates only an empty directory, not those contents. Enable it only when such temporary contents are disposable.
+
+Dashboard and CLI share validation. Saving changes config only and never restarts daemons:
+
+```bash
+botmux session-tmp status
+botmux session-tmp root /data00/session-tmp
+botmux session-tmp idle-max-days 30
+# Restore the default root / disable idle collection
+botmux session-tmp root --unset
+botmux session-tmp idle-max-days --unset
+```
+
+Equivalent config:
+
+```json
+{
+  "sessionTmpRoot": "/data00/session-tmp",
+  "sessionTmpIdleMaxDays": 30
+}
+```
 
 ## Auto-continue after provider failures {#provider-recovery}
 

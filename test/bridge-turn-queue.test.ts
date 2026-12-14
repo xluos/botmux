@@ -2550,6 +2550,31 @@ describe('onLarkTurnStarted evidence', () => {
     }]]);
   });
 
+  it('keeps full and exact content proof after removing a real Claude paste shell', () => {
+    const seen: unknown[] = [];
+    const q = queueWith((turn, evidence) => seen.push([turn.turnId, evidence]));
+    q.mark('om_wrapped', makeFingerprint(marked), Date.now(), normaliseForFingerprint(marked));
+    const wrapped = `\n\n<pasted_content id="0022">\n${marked}\n</pasted_content id="0022">\n`;
+    q.ingest([user('u-wrapped', wrapped)], '/claude/projects/x/wrapped-session.jsonl');
+    expect(seen).toEqual([['om_wrapped', {
+      fullContentMatch: true,
+      exactContentMatch: true,
+      sourceJsonlPath: '/claude/projects/x/wrapped-session.jsonl',
+    }]]);
+  });
+
+  it.each(['quoted', 'unquoted'])('does not grant exact proof to %s mismatched wrapper ids', style => {
+    const seen: Array<[string, { exactContentMatch?: boolean }]> = [];
+    const q = queueWith((turn, evidence) => seen.push([turn.turnId, evidence]));
+    q.mark('om_mismatched', makeFingerprint(marked), Date.now(), normaliseForFingerprint(marked));
+    const wrapped = style === 'quoted'
+      ? `<pasted_content id="one">\n${marked}\n</pasted_content id="two">`
+      : `<pasted_content id=one>\n${marked}\n</pasted_content id=two>`;
+    q.ingest([user(`u-${style}`, wrapped)]);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.[1].exactContentMatch).toBe(false);
+  });
+
   it('reports fingerprint-only and truncated binds as non-proof', () => {
     const seen: boolean[] = [];
     const q = queueWith((_turn, evidence) => seen.push(evidence.fullContentMatch));
@@ -2618,6 +2643,15 @@ describe('input held in Claude\'s own queue', () => {
     expect(isHeldInCliQueue(q.peek()[0])).toBe(false);
   });
 
+  it('binds and releases a real paste-wrapped enqueue through appended unwrapped candidates', () => {
+    const wrapped = `\n\n<pasted_content id="0022">\n${text}\n</pasted_content id="0022">\n`;
+    const q = marked(text);
+    q.ingest([queueOp('enqueue', 1_000, wrapped)]);
+    expect(isHeldInCliQueue(q.peek()[0])).toBe(true);
+    q.ingest([queueOp('remove', 2_000, text, 'cancelled')]);
+    expect(isHeldInCliQueue(q.peek()[0])).toBe(false);
+  });
+
   it('keeps both marks held when a remove has exact and residue-only interpretations', () => {
     const first = '<user_message>echo foo\nbar with enough content</user_message>';
     const second = '<user_message>echo foo\\\nbar with enough content</user_message>';
@@ -2683,6 +2717,62 @@ describe('input held in Claude\'s own queue', () => {
     // accept a late line as legacy full-content proof.
     expect(q.pruneExpired(TTL, markAt + CLI_QUEUE_HOLD_MAX_MS + 2_000).map(turn => turn.turnId))
       .toEqual(['lark-A', 'lark-B']);
+  });
+
+  it('previews conflict-group expiry and settles only that group before a later FIFO mark', () => {
+    const a = 'echo foo\nbar with enough content to identify the turn';
+    const b = 'echo foo\\\nbar with enough content to identify the turn';
+    const q = new BridgeTurnQueue();
+    q.mark('lark-A', makeFingerprint(a), markAt, normaliseForFingerprint(a), 1);
+    q.mark('lark-B', makeFingerprint(b), markAt + 1, normaliseForFingerprint(b), 1);
+    q.mark('later', makeFingerprint('later unmatched mark'), markAt, normaliseForFingerprint('later unmatched mark'));
+    q.ingest([
+      queueOp('enqueue', 1_000, withSoftNewlineResidue(a)),
+      queueOp('enqueue', 2_000, withSoftNewlineResidue(b)),
+    ]);
+
+    const at = markAt + CLI_QUEUE_HOLD_MAX_MS + 2_000;
+    expect(q.peekExpired(TTL, at).map(turn => turn.turnId)).toEqual(['lark-A', 'lark-B', 'later']);
+    const first = q.peek().find(turn => turn.turnId === 'lark-A')!;
+    expect(q.pruneExpired(TTL, at, first).map(turn => turn.turnId)).toEqual(['lark-A', 'lark-B']);
+    expect(q.peek().map(turn => turn.turnId)).toEqual(['later']);
+    expect(q.pruneExpired(TTL, at).map(turn => turn.turnId)).toEqual(['later']);
+  });
+
+  it('does not expire a later conflict group when only an earlier ordinary turn is settled', () => {
+    const a = 'echo foo\nbar with enough content to identify the turn';
+    const b = 'echo foo\\\nbar with enough content to identify the turn';
+    const q = new BridgeTurnQueue();
+    q.mark('ordinary-first', makeFingerprint('ordinary expired head'), markAt, normaliseForFingerprint('ordinary expired head'));
+    q.mark('lark-A', makeFingerprint(a), markAt, normaliseForFingerprint(a), 1);
+    q.mark('lark-B', makeFingerprint(b), markAt + 1, normaliseForFingerprint(b), 1);
+    q.ingest([
+      queueOp('enqueue', 1_000, withSoftNewlineResidue(a)),
+      queueOp('enqueue', 2_000, withSoftNewlineResidue(b)),
+    ]);
+
+    const at = markAt + CLI_QUEUE_HOLD_MAX_MS + 2_000;
+    const ordinary = q.peek().find(turn => turn.turnId === 'ordinary-first')!;
+    expect(q.pruneExpired(TTL, at, ordinary).map(turn => turn.turnId)).toEqual(['ordinary-first']);
+    expect(q.peek().map(turn => turn.turnId)).toEqual(['lark-A', 'lark-B']);
+  });
+
+  it('expires an active no-fingerprint conflict group after its fingerprinted member is tombstoned', () => {
+    const a = 'echo foo\nbar with enough content to identify the turn';
+    const b = 'echo foo\\\nbar with enough content to identify the turn';
+    const q = new BridgeTurnQueue();
+    q.mark('lark-A', makeFingerprint(a), markAt, normaliseForFingerprint(a), 1);
+    q.mark('no-fp-active', undefined, markAt + 1, normaliseForFingerprint(b), 1);
+    q.ingest([
+      queueOp('enqueue', 1_000, withSoftNewlineResidue(a)),
+      queueOp('enqueue', 2_000, withSoftNewlineResidue(b)),
+    ]);
+    expect(q.dropPendingTurn('lark-A', 1)?.turnId).toBe('lark-A');
+
+    const at = markAt + CLI_QUEUE_HOLD_MAX_MS + 2_000;
+    expect(q.peekExpired(TTL, at).map(turn => turn.turnId)).toEqual(['no-fp-active']);
+    expect(q.pruneExpired(TTL, at, undefined, true).map(turn => turn.turnId)).toEqual(['no-fp-active']);
+    expect(q.peek()).toEqual([]);
   });
 
   it('expires a conflict group atomically when a member is write-held', () => {
@@ -2909,11 +2999,67 @@ describe('input held in Claude\'s own queue', () => {
     expect(q.pruneExpired(TTL, markAt + CLI_QUEUE_HOLD_MAX_MS + TTL + 1).map(t => t.turnId)).toEqual(['t1']);
   });
 
-  it('stops holding at the upper bound, so a dropped input cannot block the queue for good', () => {
+  it('re-anchors a latched future expiry anchor after a clock rollback instead of stalling FIFO', () => {
+    // Fixed wall-clock epochs: T0=10:00, roll back one hour to 09:00.
+    const T0 = 1_793_613_600_000;
+    const HOUR = 3_600_000;
+    const TTL_MS = 120_000;
+    const q = new BridgeTurnQueue();
+    // A future mark restored at T0 with its TTL anchor latched to T0.
+    q.mark('future-head', makeFingerprint(text), T0 + HOUR, text, undefined, { expiryAnchorMs: T0 });
+    expect(q.pruneExpired(TTL_MS, T0)).toEqual([]);
+
+    // Clock rolls back to T0 - 1h; the regular sweep must correct the anchor.
+    const rolledBack = T0 - HOUR;
+    expect(q.pruneExpired(TTL_MS, rolledBack)).toEqual([]);
+
+    // One normal TTL after the rollback sweep: both the read-only preview and
+    // the mutating sweep must now expire the head rather than wait for 10:00.
+    const afterTtl = rolledBack + TTL_MS + 1;
+    expect(q.peekExpired(TTL_MS, afterTtl).map(t => t.turnId)).toEqual(['future-head']);
+    expect(q.pruneExpired(TTL_MS, afterTtl).map(t => t.turnId)).toEqual(['future-head']);
+  });
+
+  it('retains unique whole-exact native acceptance across a three-hour wait and deferred write failure', () => {
     const q = marked();
     q.ingest([queueOp('enqueue', 1_000, text)]);
+    const later = markAt + 3 * 60 * 60_000;
+    expect(q.peekExpired(TTL, later)).toEqual([]);
+    expect(q.pruneExpired(TTL, later)).toEqual([]);
+    expect(q.dropPendingTurn('t1')).toBeNull();
+    q.ingest([queueOp('dequeue', later - markAt),
+      { type: 'user', uuid: 'late-user', message: { role: 'user', content: text } },
+      { type: 'assistant', uuid: 'late-answer', message: { role: 'assistant', content: [{ type: 'text', text: 'done' }], stop_reason: 'end_turn' } },
+      { type: 'system', subtype: 'turn_duration', uuid: 'late-duration' },
+    ] as TranscriptEvent[]);
+    expect(q.drainEmittable({ explicitTerminalOnly: true }).map(t => t.turnId)).toEqual(['t1']);
+  });
+
+  it('bounds a truncated native enqueue without whole-exact acceptance', () => {
+    const q = marked();
+    q.ingest([queueOp('enqueue', 1_000, text.slice(-35))]);
+    expect(isHeldInCliQueue(q.peek()[0])).toBe(true);
     expect(q.pruneExpired(TTL, markAt + 1_000 + CLI_QUEUE_HOLD_MAX_MS)).toEqual([]);
-    expect(q.pruneExpired(TTL, markAt + 1_000 + CLI_QUEUE_HOLD_MAX_MS + 1).map(t => t.turnId)).toEqual(['t1']);
+    expect(q.peekExpired(TTL, markAt + 1_001 + CLI_QUEUE_HOLD_MAX_MS).map(t => t.turnId)).toEqual(['t1']);
+    expect(q.pruneExpired(TTL, markAt + 1_001 + CLI_QUEUE_HOLD_MAX_MS).map(t => t.turnId)).toEqual(['t1']);
+  });
+
+  it('does not give duplicate pending marks durable ownership of one enqueue', () => {
+    const q = marked();
+    q.mark('t2', makeFingerprint(text), markAt, normaliseForFingerprint(text));
+    q.ingest([queueOp('enqueue', 1_000, text), queueOp('enqueue', 2_000, text)]);
+    expect(q.peek().map(isHeldInCliQueue)).toEqual([true, true]);
+    expect(q.pruneExpired(TTL, markAt + 3 * 60 * 60_000).map(t => t.turnId)).toEqual(['t1', 't2']);
+  });
+
+  it('retains exact paste-wrapped acceptance but bounds residue-only acceptance', () => {
+    const q = marked();
+    q.ingest([queueOp('enqueue', 1_000, `<pasted_content id="abc">${text}</pasted_content id="abc">`)]);
+    expect(q.peekExpired(TTL, markAt + 3 * 60 * 60_000)).toEqual([]);
+    const sent = '<user_message>echo foo\\\nbar with enough content</user_message>';
+    const weak = marked(sent);
+    weak.ingest([queueOp('enqueue', 1_000, withSoftNewlineResidue(sent))]);
+    expect(weak.pruneExpired(TTL, markAt + 3 * 60 * 60_000).map(t => t.turnId)).toEqual(['t1']);
   });
 
   it('stops holding when Claude returns to its prompt, then runs the normal TTL from there', () => {

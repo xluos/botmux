@@ -47,6 +47,7 @@ import { REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } 
  *                                  (see chat-reply-mode-store). Default 'chat'.
  */
 import { rmwBotEntry } from './config-store.js';
+import { replyCardRecapDefaultOn, resolveReplyCardRecap } from './reply-card-recap-policy.js';
 import { REACTION_EMOJI_KEYS, parseReactionEmoji, readReactionEmoji, type ReactionEmojiKey } from '../core/reaction-emoji.js';
 import {
   getBot,
@@ -94,7 +95,7 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   /** Claude Code: a live-card effort pick reloads the idle session in place.
    *  Default false; only true persists. */
   claudeEffortApplyNow: boolean;
-  /** Claude Code: live-card Advisor button. Default false; only true persists. */
+  /** Claude Code: live-card Advisor picker. Default false; only true persists. */
   claudeAdvisorButton: boolean;
   /** Prefer manual or CLI auto-summarized session title in streaming card headers. Default false; only true persists. */
   streamingCardAutoTitle: boolean;
@@ -131,15 +132,22 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
    *  Default false; only an explicit true enables it. */
   replyCardActions: boolean;
   /** Next-input suggestion button on the last reply card of a turn.
-   *  Default false; only an explicit true enables it. */
+   *  Default TRUE (absent = on; only an explicit false persists). */
   replyCardNextStep: boolean;
   /** Collapsed「本轮回顾」panel on the last reply card of a turn.
-   *  Default false; only an explicit true enables it. */
+   *  Ordinary bots default on; isolated bots retain the legacy opt-in default. */
   replyCardRecap: boolean;
+  /** Context-dependent absence default, exposed so UI dirty state can tell an
+   *  isolated default-off from an explicit user override. */
+  replyCardRecapDefault: boolean;
   /** Per-bot override for in-card task & sub-session progress: null = inherit global, true = on, false = off. */
   taskProgressInCard: boolean | null;
   /** Per-bot step threshold override (2..10): null = inherit global. */
   taskProgressMinSteps: number | null;
+  /** Per-bot tri-state override for the #4583 bot-to-bot serial queue:
+   *  null = inherit global config (default ON), true = force serial,
+   *  false = allow foreign-bot messages into the busy-input/steer path. */
+  botToBotSerialInput: boolean | null;
   /** In-card activity in unified replies, native CoT in legacy replies.
    *  Default TRUE (absent = on; only explicit false persists). Per-chat
    *  opt-out lives in noCotChats (`/cot off`), not here. */
@@ -202,7 +210,9 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
 }
 
 /** Current card prefs for a bot (`usageDisplay` defaults to 'streaming';
- * `botToBotSameDir` defaults true; other booleans default false). */
+ * `botToBotSameDir`, `cotEnabled`, `replyCardNextStep` and a few other booleans
+ * default true — each field's own comment states which; recap's default also
+ * depends on isolation, and the remaining booleans default false). */
 export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
   try {
     const c = getBot(larkAppId).config;
@@ -238,14 +248,16 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       foldBackgroundUpdates: c.foldBackgroundUpdates === true,
       privateCard: c.privateCard === true,
       replyCardActions: c.replyCardActions === true,
-      replyCardNextStep: c.replyCardNextStep === true,
-      replyCardRecap: c.replyCardRecap === true,
+      replyCardNextStep: c.replyCardNextStep !== false,
+      replyCardRecap: resolveReplyCardRecap(c),
+      replyCardRecapDefault: replyCardRecapDefaultOn(c),
       taskProgressInCard: typeof c.taskProgressInCard === 'boolean' ? c.taskProgressInCard : null,
       taskProgressMinSteps: typeof c.taskProgressMinSteps === 'number'
         && Number.isFinite(c.taskProgressMinSteps)
         && c.taskProgressMinSteps >= 2 && c.taskProgressMinSteps <= 10
         ? Math.round(c.taskProgressMinSteps)
         : null,
+      botToBotSerialInput: typeof c.botToBotSerialInput === 'boolean' ? c.botToBotSerialInput : null,
       cotEnabled: c.cotEnabled !== false,
       senderTag: c.senderTag !== false,
       senderTagHideEmail: c.senderTagHideEmail === true,
@@ -302,10 +314,12 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       foldBackgroundUpdates: false,
       privateCard: false,
       replyCardActions: false,
-      replyCardNextStep: false,
-      replyCardRecap: false,
+      replyCardNextStep: true,
+      replyCardRecap: true,
+      replyCardRecapDefault: true,
       taskProgressInCard: null,
       taskProgressMinSteps: null,
+      botToBotSerialInput: null,
       cotEnabled: true,
       senderTag: true,
       senderTagHideEmail: false,
@@ -333,8 +347,10 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
 
 /**
  * Persist a partial card-prefs change. Only the keys present in `patch` are
- * touched; a `false` value removes the key (keeps bots.json tidy — absent means
- * the default). Returns the full resolved prefs after the write.
+ * touched. Sparse storage is field-specific: most booleans persist only their
+ * non-default side, while recap preserves explicit true as well as false so a
+ * frozen-isolated or future-isolated session cannot lose its opt-in. Returns
+ * the full resolved prefs after the write.
  */
 export async function updateBotCardPrefs(
   larkAppId: string,
@@ -482,8 +498,13 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'foldBackgroundUpdates', patch.foldBackgroundUpdates);
     apply(entry, 'privateCard', patch.privateCard);
     apply(entry, 'replyCardActions', patch.replyCardActions);
-    apply(entry, 'replyCardNextStep', patch.replyCardNextStep);
-    apply(entry, 'replyCardRecap', patch.replyCardRecap);
+    // Next step is default-TRUE: false persists, true/absent clears the key.
+    applyDefaultTrue(entry, 'replyCardNextStep', patch.replyCardNextStep);
+    if (patch.replyCardRecap !== undefined) {
+      // Preserve explicit ON for frozen-isolated sessions and future isolation
+      // changes; deleting true can silently turn those sessions off.
+      entry.replyCardRecap = patch.replyCardRecap;
+    }
     if (patch.taskProgressInCard !== undefined) {
       if (typeof patch.taskProgressInCard === 'boolean') entry.taskProgressInCard = patch.taskProgressInCard;
       else delete entry.taskProgressInCard;
@@ -495,6 +516,16 @@ async function updateBotCardPrefsInternal(
         entry.taskProgressMinSteps = Math.round(patch.taskProgressMinSteps);
       } else {
         delete entry.taskProgressMinSteps;
+      }
+    }
+    // Tri-state bot-to-bot serial queue: explicit true/false persists as-is
+    // (both are meaningful overrides of the global default-ON); null/undefined
+    // clears the key so the bot follows the global config.
+    if (patch.botToBotSerialInput !== undefined) {
+      if (typeof patch.botToBotSerialInput === 'boolean') {
+        entry.botToBotSerialInput = patch.botToBotSerialInput;
+      } else {
+        delete entry.botToBotSerialInput;
       }
     }
     // [legacy-thinkingCard] 显式拨开关时清旧名（懒迁移）；随 normalizeCotEnabled 一并移除（不早于 v3.33.0）。
@@ -565,13 +596,17 @@ async function updateBotCardPrefsInternal(
         foldBackgroundUpdates: entry.foldBackgroundUpdates === true,
         privateCard: entry.privateCard === true,
         replyCardActions: entry.replyCardActions === true,
-        replyCardNextStep: entry.replyCardNextStep === true,
-        replyCardRecap: entry.replyCardRecap === true,
+        replyCardNextStep: entry.replyCardNextStep !== false,
+        replyCardRecap: resolveReplyCardRecap(entry),
+        replyCardRecapDefault: replyCardRecapDefaultOn(entry),
         taskProgressInCard: typeof entry.taskProgressInCard === 'boolean' ? entry.taskProgressInCard : null,
         taskProgressMinSteps: typeof entry.taskProgressMinSteps === 'number'
           && Number.isFinite(entry.taskProgressMinSteps)
           && entry.taskProgressMinSteps >= 2 && entry.taskProgressMinSteps <= 10
           ? Math.round(entry.taskProgressMinSteps)
+          : null,
+        botToBotSerialInput: typeof entry.botToBotSerialInput === 'boolean'
+          ? entry.botToBotSerialInput
           : null,
         cotEnabled: normalizeCotEnabled(entry),
         senderTag: entry.senderTag !== false,
@@ -686,10 +721,12 @@ async function updateBotCardPrefsInternal(
     bot.config.replyCardActions = patch.replyCardActions || undefined;
   }
   if (patch.replyCardNextStep !== undefined) {
-    bot.config.replyCardNextStep = patch.replyCardNextStep || undefined;
+    // Default true: store false explicitly, clear (→ default on) when true.
+    bot.config.replyCardNextStep = patch.replyCardNextStep === false ? false : undefined;
   }
   if (patch.replyCardRecap !== undefined) {
-    bot.config.replyCardRecap = patch.replyCardRecap || undefined;
+    // Mirror the locked-file representation, including explicit true.
+    bot.config.replyCardRecap = patch.replyCardRecap;
   }
   if (patch.taskProgressInCard !== undefined) {
     bot.config.taskProgressInCard = typeof patch.taskProgressInCard === 'boolean' ? patch.taskProgressInCard : undefined;
@@ -699,6 +736,13 @@ async function updateBotCardPrefsInternal(
       && Number.isFinite(patch.taskProgressMinSteps)
       && patch.taskProgressMinSteps >= 2 && patch.taskProgressMinSteps <= 10
       ? Math.round(patch.taskProgressMinSteps)
+      : undefined;
+  }
+  if (patch.botToBotSerialInput !== undefined) {
+    // Mirror the persisted tri-state exactly: boolean override or undefined
+    // (follow global). The ingress paths resolve the effective value live.
+    bot.config.botToBotSerialInput = typeof patch.botToBotSerialInput === 'boolean'
+      ? patch.botToBotSerialInput
       : undefined;
   }
   if (patch.thinkingCardToolResult !== undefined) {
@@ -817,6 +861,7 @@ async function updateBotCardPrefsInternal(
     `groupJoinCommandEnabled=${r.result.groupJoinCommandEnabled} groupJoinCommand.len=${r.result.groupJoinCommand.length} ` +
     `regularGroupReplyMode=${r.result.regularGroupReplyMode} regularGroupMentionMode=${r.result.regularGroupMentionMode} ` +
     `botToBotSameDir=${r.result.botToBotSameDir} autoInviteOwnerOnGroupAdd=${r.result.autoInviteOwnerOnGroupAdd} docSubscribeDefaultMode=${r.result.docSubscribeDefaultMode} ` +
+    `botToBotSerialInput=${r.result.botToBotSerialInput ?? 'inherit'} ` +
     `summaryMemory=${r.result.summaryMemory} summaryMemoryPath=${r.result.summaryMemoryPath} ` +
     `autoStartOnGroupJoinPrompt.len=${r.result.autoStartOnGroupJoinPrompt.length} ` +
     `autoStartOnGroupJoinSeed.len=${r.result.autoStartOnGroupJoinSeed.length}`,

@@ -1,8 +1,9 @@
 /**
  * Same-host peer gateways: the server side of directory / fallback / result /
- * interrupt requests from the other WeCom connections of this host, and the
- * client calls this gateway makes to a peer (directory lookup, a quota-limit
- * hand-over and its result).
+ * interrupt / mention requests from the other WeCom connections of this host,
+ * and the client calls this gateway makes to a peer (directory lookup, a
+ * quota-limit hand-over and its result; group mentions are sent from
+ * bridge/mention-delivery.ts).
  *
  * Trust is the same-host rule of config/peer-trust.ts, judged again at every
  * step from both connections' current configuration files: before a request
@@ -22,10 +23,13 @@ import {
 } from '../../config/peer-trust.js';
 import { wecomRoot } from '../../config/discovery.js';
 import { nativeTaskAllowed, nativeReserve, type NativeCoreState } from '../native-core.js';
+import { WECOM_MENTION_CHAIN_BUDGET, WECOM_MENTION_TEXT_MAX, type WecomMentionRejection } from '../mention-relay.js';
+import { messageKey } from './inbound.js';
+import { turnRepository, wecomTurnEnvelope, wecomTurnRequest } from './turn-request.js';
 import type { TriggerRequest, TriggerResponse } from '../../../../services/trigger-types.js';
 import type { WecomInboundMessage } from '../../protocol/types.js';
 import type { Task, WecomBridgePolicy } from './types.js';
-import type { WecomBridge } from '../bridge.js';
+import type { WecomBridge, WecomInflightMentionAdmission } from '../bridge.js';
 
 /** The hand-over's peer no longer accepts this connection, or the record predates the current trust rule. */
 export class WecomPeerAuthorityChangedError extends Error {
@@ -34,7 +38,7 @@ export class WecomPeerAuthorityChangedError extends Error {
   }
 }
 
-const PEER_OPERATIONS: readonly string[] = ['directory', 'fallback', 'result', 'interrupt'];
+const PEER_OPERATIONS: readonly string[] = ['directory', 'fallback', 'result', 'interrupt', 'mention'];
 
 /** What this connection (the target) records of one hand-over a source asked for. */
 type PeerReceipt = NonNullable<NativeCoreState['peerReceipts']>[string];
@@ -56,7 +60,8 @@ function root(bridge: WecomBridge): string {
 export function peerAccepted(this: WecomBridge, peerId: string, operation: WecomPeerOperation): boolean {
   try {
     const own = this.policy();
-    if (own.trustSameOwnerBots === false) {
+    if (own.trustSameOwnerBots === false
+      || (operation === 'mention' && own.botToBotMention !== true)) {
       return false;
     }
     const target = readLocalWecomConnection(peerId, root(this));
@@ -95,6 +100,57 @@ export function localPeerIds(this: WecomBridge): string[] {
   }
 }
 
+/** This connection's display name — the name a peer's reply mentions it by — or undefined without one. */
+export function selfDisplayName(this: WecomBridge): string | undefined {
+  try {
+    return readLocalWecomConnection(selfId(this), root(this))?.displayName?.trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The peers a group reply of this connection may mention now: the mention
+ * targets (below) whose gateway is running. A turn's instruction names these.
+ */
+export function mentionablePeers(this: WecomBridge): Array<{ id: string; name: string }> {
+  return this.mentionTargets().filter(peer => this.peerOnline(peer.id));
+}
+
+/**
+ * The peers a group reply of this connection hands a mention over to, by
+ * display name: the other connections of this host with a display name that
+ * is not this connection's and no other connection's (an ambiguous name names
+ * nobody), that accept a `mention` from this connection. Running or not: a
+ * peer that is down (a restart) is asked again and the group told if it never
+ * comes back (mention-delivery.ts). Whether a peer may post in the group is
+ * the peer's to judge.
+ */
+export function mentionTargets(this: WecomBridge): Array<{ id: string; name: string }> {
+  let connections: Array<{ id: string; config: { displayName?: string } }>;
+  try {
+    connections = readLocalWecomConnections(root(this));
+  } catch {
+    return [];
+  }
+  const me = selfId(this);
+  const own = this.selfDisplayName();
+  const uses = new Map<string, number>();
+  for (const { config } of connections) {
+    const name = config.displayName?.trim();
+    if (name) {
+      uses.set(name, (uses.get(name) ?? 0) + 1);
+    }
+  }
+  return connections.flatMap(({ id, config }) => {
+    const name = config.displayName?.trim();
+    if (id === me || !name || name === own || uses.get(name) !== 1) {
+      return [];
+    }
+    return this.peerAccepted(id, 'mention') ? [{ id, name }] : [];
+  });
+}
+
 /** Send one request to a peer connection of this host. */
 export function sendPeer(this: WecomBridge, peerId: string, body: NativePeerRequest): Promise<Record<string, unknown>> {
   return (this.options.peerRequest ?? requestNativePeer)(peerId, body, root(this));
@@ -113,10 +169,33 @@ export function peerBody(
     sourceBotId: this.options.botId,
     sourceUser: message.userId,
     sourceChat: message.conversationId,
-    chatType: message.chatType,
+    // 频道保留 topic 身份与帖子坐标：对端据此做 topic grant 鉴权和帖子隔离，
+    // 不能降级成 group（否则目标 Bot 的 topic:<id> 授权会被判 denied）。
+    chatType: message.chatType === 'single' ? 'single' : message.chatType === 'topic' ? 'topic' : 'group',
+    ...(message.chatType === 'topic' && message.replyContext.topic
+      ? { topic: { postId: message.replyContext.topic.postId, ...(message.replyContext.topic.replyId ? { replyId: message.replyContext.topic.replyId } : {}) } }
+      : {}),
     requestId,
     trace: [selfId(this), peerId],
   };
+}
+
+/**
+ * The instruction the backup connection runs a handed-over turn with. The
+ * rebuild deliberately drops the source instruction (its delivery/role lines
+ * are source-bot policy); only the user text is carried in the envelope. When
+ * the source turn carried downloaded media, its `<attachments>` block names
+ * paths in the SOURCE connection's bucket, which this connection's sandbox does
+ * not grant and which are not transferred yet. Say so explicitly so the backup
+ * model does not pretend to have seen the image/file; full cross-connection
+ * transfer is a separate follow-up.
+ */
+export function peerFallbackInstruction(sourceInstruction: unknown): string {
+  const base = '处理本机受控交接请求。结果仅返回源网关，由源网关投递；不要发送消息或使用飞书工具。';
+  if (typeof sourceInstruction === 'string' && sourceInstruction.includes('<attachments')) {
+    return `${base}源消息包含图片或文件，但这些附件保存在源 Bot 的附件目录、未转移到本备用 Bot，你无法读取；不要声称已查看其内容，请简要告知用户在原 Bot 重新发送该图片或文件。`;
+  }
+  return base;
 }
 
 /** Whether this connection (the target) accepts `operation` from `sourceId` under both current configurations. */
@@ -144,7 +223,8 @@ function peerRequestInScope(input: NativePeerRequest, me: string): boolean {
     && typeof input.sourceChat === 'string'
     && !!input.sourceChat
     && input.sourceChat.length <= 256
-    && (input.chatType === 'single' || input.chatType === 'group')
+    && (input.chatType === 'single' || input.chatType === 'group' || input.chatType === 'topic')
+    && (input.chatType !== 'topic' || (!!input.topic && typeof input.topic.postId === 'string' && !!input.topic.postId))
     && Array.isArray(input.trace)
     && input.trace.length === 2
     && new Set(input.trace).size === 2
@@ -176,6 +256,9 @@ export async function receivePeer(this: WecomBridge, input: NativePeerRequest): 
   if (!sourceAccepted(this, input.sourceId, input.sourceBotId, input.operation)) {
     throw new Error('wecom_peer_untrusted');
   }
+  if (input.operation === 'mention') {
+    return acceptMention(this, input);
+  }
   const p = this.policy();
   // The connections of one enterprise see the same user and conversation ids.
   const message: WecomInboundMessage = {
@@ -184,7 +267,13 @@ export async function receivePeer(this: WecomBridge, input: NativePeerRequest): 
     conversationId: input.sourceChat,
     chatType: input.chatType,
     text: '',
-    replyContext: { requestId: input.requestId },
+    ...(input.chatType === 'topic' && input.topic
+      ? {
+          topicPostId: input.topic.postId,
+          ...(input.topic.replyId ? { topicReplyId: input.topic.replyId } : {}),
+          replyContext: { requestId: input.requestId, topic: { topicId: input.sourceChat, postId: input.topic.postId, ...(input.topic.replyId ? { replyId: input.topic.replyId } : {}) } },
+        }
+      : { replyContext: { requestId: input.requestId } }),
     attachments: [],
   };
   const receiptMode = input.operation === 'result'
@@ -272,7 +361,7 @@ async function acceptFallback(
     target: { kind: 'turn' },
     envelope: { format: 'text', sourceName: '本机显式授权交接', trusted: false, rawText: raw.envelope.rawText },
     payloadTrusted: true,
-    instruction: '处理本机受控交接请求。结果仅返回源网关，由源网关投递；不要发送消息或使用飞书工具。',
+    instruction: peerFallbackInstruction(raw.instruction),
     presentation: { thinking: 'hidden', topicMessage: null },
     options: { asyncReturnSessionId: true, idempotencyKey: input.requestId },
   };
@@ -308,6 +397,197 @@ async function acceptFallback(
   }
 }
 
+/** A refusal of a group hand-over: definite, told in the group by the source. */
+const refuseMention = (reason: WecomMentionRejection): Record<string, unknown> => ({ ok: false, reason });
+
+/**
+ * `mention`: a trusted peer's group reply mentioned this bot. Taken as a new
+ * task of the person who started the chain, in that group, unless the request
+ * is malformed (thrown) or definitely refused (`{ ok: false, reason }`):
+ *
+ *  - the chain has no budget left for it;
+ *  - nobody has written to this bot in the group (it could not post there);
+ *  - this bot does not let that person talk (its own allowed users and quota:
+ *    trust between the bots carries no permission);
+ *  - that person's conversation here is busy (a task in progress, or paused);
+ *  - its repository selection no longer holds.
+ *
+ * The receipt and the task are saved together; a replay of the same request
+ * answers from the receipt. The task has no platform callback to answer on,
+ * so its answer is posted as proactive messages.
+ */
+async function acceptMention(bridge: WecomBridge, input: NativePeerRequest): Promise<Record<string, unknown>> {
+  const mention = input.mention;
+  if (input.chatType !== 'group'
+    || !mention
+    || typeof mention !== 'object'
+    || typeof mention.text !== 'string'
+    || !mention.text.trim()
+    || mention.text.length > WECOM_MENTION_TEXT_MAX
+    || typeof mention.chainId !== 'string'
+    || !/^[\w-]{1,128}$/.test(mention.chainId)
+    || !Number.isSafeInteger(mention.budget)
+    || (mention.kind !== undefined && mention.kind !== 'mention' && mention.kind !== 'reply')) {
+    throw new Error('wecom_peer_request_invalid');
+  }
+  const kind = mention.kind ?? 'mention';
+  const native = bridge.state.native!;
+  const hash = peerRequestHash({ text: mention.text, chainId: mention.chainId, budget: mention.budget, kind, sourceChat: input.sourceChat });
+  const prior = native.peerReceipts?.[input.requestId];
+  if (prior) {
+    if (prior.operation !== 'mention' || prior.hash !== hash || prior.sourceId !== input.sourceId || prior.sourceUser !== input.sourceUser) {
+      throw new Error('wecom_peer_request_conflict');
+    }
+    // A durable cancellation is terminal for every replay (lost response, retry, restart).
+    if (prior.status === 'cancelled') {
+      return refuseMention('cancelled');
+    }
+    return { ok: true, accepted: true };
+  }
+  // A second copy while the first is still being taken: the source asks again later.
+  if (bridge.mentionAdmissions.has(input.requestId)) {
+    throw new Error('wecom_peer_dispatch_uncertain');
+  }
+  if (mention.budget < 0 || mention.budget >= WECOM_MENTION_CHAIN_BUDGET) {
+    return refuseMention('chain_limit');
+  }
+  const message: WecomInboundMessage = {
+    messageId: input.requestId,
+    userId: input.sourceUser,
+    conversationId: input.sourceChat,
+    chatType: 'group',
+    text: mention.text,
+    replyContext: { requestId: input.requestId },
+    attachments: [],
+  };
+  const route = bridge.routeForMessage(message);
+  const key = messageKey(bridge, message);
+  const sessionId = bridge.state.routes[route];
+  /** What refuses the hand-over now, judged again after every await. */
+  const refusal = (): WecomMentionRejection | undefined => {
+    if (!bridge.state.native!.seenGroups?.[input.sourceChat]) {
+      return 'not_in_group';
+    }
+    if (bridge.capability(message) === 'denied') {
+      return 'denied';
+    }
+    const current = bridge.state.routes[route];
+    if (current !== sessionId
+      || (current && bridge.state.sessionLocks?.[current])
+      || Object.values(bridge.state.tasks).some(task => task.route === route && !task.delivered)) {
+      return 'busy';
+    }
+    return undefined;
+  };
+  const early = refusal();
+  if (early) {
+    return refuseMention(early);
+  }
+  // A `/stop` for this chat+user may arrive while the repository lookup is
+  // awaited and the task does not exist yet: the stop fast path marks this
+  // entry (bridge/inbound.ts stopBesideTheLane), and the post-wait section
+  // cancels instead of writing the task. Nothing between that check and the
+  // task write awaits, so a marked admission never becomes a task.
+  const admission: WecomInflightMentionAdmission = {
+    userId: message.userId,
+    chatType: message.chatType,
+    conversationId: message.conversationId,
+    receipt: { hash, sourceId: input.sourceId, sourceUser: input.sourceUser },
+  };
+  bridge.mentionAdmissions.set(input.requestId, admission);
+  try {
+    const policy = bridge.policy();
+    const repository = await turnRepository.call(bridge, { route, message, key, policy, sessionId });
+    if (bridge.halted || bridge.poisoned) {
+      throw new Error('wecom_gateway_unavailable');
+    }
+    if (admission.stopKey) {
+      // The initiator stopped this conversation while we waited. The stop
+      // fast path already saved the request id's terminal `cancelled` receipt
+      // (so a lost response, a retry or a restart replays the same refusal);
+      // written here too only if it is somehow missing.
+      (native.peerReceipts ??= {})[input.requestId] ??= {
+        hash,
+        sourceId: input.sourceId,
+        sourceUser: input.sourceUser,
+        status: 'cancelled',
+        operation: 'mention',
+        at: Date.now(),
+        cancelledByStopKey: admission.stopKey,
+      };
+      bridge.save();
+      return refuseMention('cancelled');
+    }
+    if (!sourceAccepted(bridge, input.sourceId, input.sourceBotId, 'mention')) {
+      throw new Error('wecom_peer_untrusted');
+    }
+    if ('refusal' in repository) {
+      bridge.save();
+      return refuseMention('repository');
+    }
+    const late = refusal();
+    if (late) {
+      return refuseMention(late);
+    }
+    const now = Date.now();
+    if (!nativeReserve(native, bridge.policy(), message, key, now)) {
+      return refuseMention('denied');
+    }
+    const sourceName = readLocalWecomConnection(input.sourceId, root(bridge))?.displayName?.trim() || '同机机器人';
+    // The answer to a mention goes back only if this bot may hand over to the
+    // source (trust both ways, a unique display name): the turn is told so.
+    const noReturn = kind === 'mention' && !bridge.mentionTargets().some(peer => peer.id === input.sourceId);
+    const current = bridge.policy();
+    const header = kind === 'reply'
+      ? `[同机机器人「${sourceName}」在群里回复了你对它的 @；这次协作由企业微信用户 ${input.sourceUser} 发起]`
+      : `[同机机器人「${sourceName}」在群里 @ 了你；这次协作由企业微信用户 ${input.sourceUser} 发起]`;
+    const frozen = wecomTurnRequest.call(bridge, {
+      message,
+      key,
+      envelope: wecomTurnEnvelope(current.senderTag === false ? mention.text : `${header}\n${mention.text}`),
+      policy: current,
+      sessionId,
+      selected: repository.selected,
+      relay: { sourceName, kind, ...(noReturn ? { noReturn: true as const } : {}) },
+    });
+    bridge.state.tasks[key] = {
+      message,
+      route,
+      request: frozen.request,
+      streamId: key,
+      createdAt: now,
+      model: frozen.model,
+      // No platform callback to open a stream on: the answer goes out as proactive messages.
+      admissionNotice: 'none',
+      proactive: true,
+      workingDirectory: frozen.workingDirectory,
+      relay: {
+        sourceId: input.sourceId,
+        sourceName,
+        requestId: input.requestId,
+        chainId: mention.chainId,
+        budget: mention.budget,
+        kind,
+        ...(noReturn ? { noReturn: true as const } : {}),
+      },
+    };
+    (native.peerReceipts ??= {})[input.requestId] = {
+      hash,
+      sourceId: input.sourceId,
+      sourceUser: input.sourceUser,
+      status: 'accepted',
+      operation: 'mention',
+      taskKey: key,
+      at: now,
+    };
+    bridge.save();
+    bridge.admission('accepted', message);
+    return { ok: true, accepted: true };
+  } finally {
+    bridge.mentionAdmissions.delete(input.requestId);
+  }
+}
+
 export async function peerCall(
   this: WecomBridge,
   task: Task,
@@ -329,5 +609,10 @@ export async function peerCall(
   if (task.revoked || !this.taskAllowed(task)) {
     throw new Error('wecom_peer_authority_changed');
   }
-  return task.stopRequested && operation === 'result' ? { ok: true, state: 'interrupted' } : response;
+  // Only a lane-confirmed/host stop may rewrite the peer's real result as
+  // interrupted. A speculative pending stop must preserve the peer response
+  // (e.g. still running): synthesizing interrupted here persists a terminal
+  // "任务已停止。" that a later denied /stop cannot roll back for a dispatched
+  // peer task.
+  return this.isTaskStopAuthoritative(task) && operation === 'result' ? { ok: true, state: 'interrupted' } : response;
 }

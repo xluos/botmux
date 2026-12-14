@@ -1,9 +1,9 @@
 // 第一个 import：测试围栏（unit-setup / bun-test-fence）没生效时整个文件直接拒跑。
 import './helpers/require-fenced-data-dir.js';
 import { describe, expect, it, vi } from 'vitest';
-import { accessSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { accessSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 
 // Tests run as root here, where a real permission check always passes.
 // `require` inside the factory, not the vitest-only `importOriginal` argument:
@@ -45,7 +45,10 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
   const settingsView: ResolvedDashboardSettingsView = {
     groupNamePrefix: '',
     worktreeRoot: '',
+    sessionTmpRoot: '',
+    sessionTmpIdleMaxDays: 0,
     publicReadOnly: false,
+    trustLocalPeer: false,
     openTerminalInFeishu: false,
     enableLocalCliOpen: false,
     localCliOpenMode: 'attach',
@@ -223,6 +226,32 @@ describe('applySettingsWrite happy paths', () => {
     expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ worktreeRoot: null });
   });
 
+  it('writes a trimmed sessionTmpRoot and normalizes the historical default to unset', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-session-tmp-root-'));
+    try {
+      const deps = makeDeps();
+      const r = await applySettingsWrite({ sessionTmpRoot: ` ${dir} ` }, deps);
+      expect(r.ok).toBe(true);
+      expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ sessionTmpRoot: dir });
+
+      const historical = join(homedir(), '.cache', 'botmux', 'session-tmp');
+      const resetDeps = makeDeps();
+      const reset = await applySettingsWrite({ sessionTmpRoot: historical }, resetDeps);
+      expect(reset.ok).toBe(true);
+      expect(resetDeps.mergeGlobalConfig).toHaveBeenCalledWith({ sessionTmpRoot: null });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('writes a positive idle threshold and omits the default zero from persistence', async () => {
+    const deps = makeDeps();
+    expect((await applySettingsWrite({ sessionTmpIdleMaxDays: 7 }, deps)).ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ sessionTmpIdleMaxDays: 7 });
+    expect((await applySettingsWrite({ sessionTmpIdleMaxDays: 0 }, deps)).ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ sessionTmpIdleMaxDays: null });
+  });
+
   it('writes publicReadOnly toggle and echoes the resolved snapshot', async () => {
     const deps = makeDeps();
     const r = await applySettingsWrite({ publicReadOnly: true }, deps);
@@ -230,6 +259,20 @@ describe('applySettingsWrite happy paths', () => {
     expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ publicReadOnly: true });
     expect(deps.mergeMaintenanceConfig).not.toHaveBeenCalled();
     expect(deps.resolveDashboardSettings).toHaveBeenCalledOnce();
+  });
+
+  it('writes trustLocalPeer toggle and rejects non-boolean values', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ trustLocalPeer: true }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ trustLocalPeer: true });
+
+    const badString = await applySettingsWrite({ trustLocalPeer: 'true' }, makeDeps());
+    expect(badString.ok).toBe(false);
+    if (!badString.ok) expect(badString.error).toBe('invalid_trustLocalPeer');
+
+    const badNumber = await applySettingsWrite({ trustLocalPeer: 1 }, makeDeps());
+    expect(badNumber.ok).toBe(false);
   });
 
   it('writes openTerminalInFeishu toggle', async () => {
@@ -702,6 +745,70 @@ describe('applySettingsWrite — validation errors', () => {
       expect(r.ok).toBe(false);
       if (r.ok) throw new Error('expected failure');
       expect(r.error).toBe('invalid_worktreeRoot');
+      expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects invalid sessionTmpRoot values, BOTMUX_HOME boundaries and symlink aliases', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-session-tmp-root-invalid-'));
+    const botmuxHome = join(homedir(), '.botmux');
+    const linked = join(dir, 'linked-botmux-home');
+    const file = join(dir, 'not-a-dir');
+    const nonempty = join(dir, 'ordinary-nonempty');
+    const shared = join(dir, 'shared-root');
+    mkdirSync(botmuxHome, { recursive: true });
+    mkdirSync(nonempty, { recursive: true, mode: 0o700 });
+    writeFileSync(join(nonempty, 'unrelated'), 'keep');
+    mkdirSync(shared, { recursive: true, mode: 0o755 });
+    symlinkSync(botmuxHome, linked, 'junction');
+    writeFileSync(file, '');
+    const configuredData = process.env.SESSION_DATA_DIR;
+    const configuredHome = configuredData ? resolve(configuredData, '..') : botmuxHome;
+    try {
+      for (const sessionTmpRoot of [
+        42, null, 'relative/dir', '~other/tmp', resolve('/'), join(dir, 'missing'), file,
+        nonempty, shared,
+        botmuxHome, join(botmuxHome, 'scratch'), linked, join(linked, 'scratch'),
+        configuredHome, join(configuredHome, 'scratch'),
+      ]) {
+        const deps = makeDeps();
+        const r = await applySettingsWrite({ sessionTmpRoot }, deps);
+        expect(r.ok, String(sessionTmpRoot)).toBe(false);
+        if (!r.ok) expect(r.error).toBe('invalid_sessionTmpRoot');
+        expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects an unwritable sessionTmpRoot and invalid idle thresholds', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-session-tmp-root-unwritable-'));
+    vi.mocked(accessSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+    });
+    try {
+      const deps = makeDeps();
+      const r = await applySettingsWrite({ sessionTmpRoot: dir }, deps);
+      expect(r).toEqual({ ok: false, error: 'invalid_sessionTmpRoot' });
+      expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+      for (const sessionTmpIdleMaxDays of [-1, 1.5, Number.POSITIVE_INFINITY, '7', null]) {
+        const invalid = await applySettingsWrite({ sessionTmpIdleMaxDays }, makeDeps());
+        expect(invalid).toEqual({ ok: false, error: 'invalid_sessionTmpIdleMaxDays' });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not persist a valid sessionTmpRoot when a later field is invalid', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-session-tmp-root-atomic-'));
+    try {
+      const deps = makeDeps();
+      const r = await applySettingsWrite({ sessionTmpRoot: dir, repoPickerMode: 'invalid' }, deps);
+      expect(r).toEqual({ ok: false, error: 'invalid_repoPickerMode' });
       expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -1601,9 +1708,18 @@ describe('applySettingsWrite sessionCleanup', () => {
     });
   });
 
-  it('rejects an unsupported olderThanHours', async () => {
+  it.each([336, 720])('accepts the long thresholds (%s)', async hours => {
     const deps = makeDeps();
-    const r = await applySettingsWrite({ sessionCleanup: { olderThanHours: 12 } }, deps);
+    const r = await applySettingsWrite({ sessionCleanup: { enabled: true, olderThanHours: hours } }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({
+      sessionCleanup: expect.objectContaining({ enabled: true, olderThanHours: hours }),
+    });
+  });
+
+  it.each([12, 100])('rejects an unsupported olderThanHours (%s)', async hours => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ sessionCleanup: { olderThanHours: hours } }, deps);
     expect(r).toEqual({ ok: false, error: 'invalid_sessionCleanup_olderThanHours' });
     expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
   });

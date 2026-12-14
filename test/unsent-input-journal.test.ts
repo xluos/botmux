@@ -96,9 +96,11 @@ describe('unsent input journal', () => {
     expect(saveUnsentInputs(path, [
       { content: 'review result', turnId: 'om_bot', queueAfterActiveTurn: true, foreignBotInput: true, trustedCaller: bot },
       { content: 'group fifo', turnId: 'om_serial', queueAfterActiveTurn: true, trustedCaller: bot },
-    ], 1_000)).toBe(2);
+      { content: 'stop now', turnId: 'om_steer', steeredBotInput: true, trustedCaller: bot },
+    ], 1_000)).toBe(3);
     const { inputs } = takeUnsentInputs(path, { nowMs: 2_000 });
-    expect(inputs.map(isHeldBotInput)).toEqual([true, false]);
+    expect(inputs.map(isHeldBotInput)).toEqual([true, false, false]);
+    expect(inputs.map((input) => input.steeredBotInput === true)).toEqual([false, false, true]);
     settleTakenUnsentInputs(path);
   });
 
@@ -127,6 +129,23 @@ it('refreshes an existing legacy scheduledRun with host trigger and recovery evi
   });
   expect(restored).toHaveLength(1);
   expect(restored[0].scheduledRun).toMatchObject({ trigger: 'dashboard', recoveryOfTurnId: originalTurn });
+});
+
+it('leaves predecessor input bytes unclaimed during capacity observation and available to an ordinary owner', () => {
+  const path = join(dir, 'capacity-observer.unsent.json');
+  const inputs = [{ turnId: 'om_unknown', content: 'original uncertain input' }];
+  saveUnsentInputs(path, inputs);
+  const before = readFileSync(path);
+  const sent: unknown[] = [];
+  const scope = { sessionId: 's', restoredUnsentInputs: new Set(),
+    unsentInputJournalPath: () => path, takeUnsentInputs, removeTakenUnsentInputs,
+    settleTakenUnsentInputs, log: () => {}, send: (message: unknown) => sent.push(message), t: (x: string) => x };
+  const restore = loadWorkerFunction<any>('takeUnsentInputsFromPredecessor', scope);
+  expect(restore({ cliId: 'claude-code', executionCapacityObservation: { identity: {} } })).toEqual([]);
+  expect(readFileSync(path)).toEqual(before);
+  expect(scope.restoredUnsentInputs.size).toBe(0);
+  expect(sent).toEqual([]);
+  expect(restore({ cliId: 'claude-code' })).toEqual(inputs);
 });
 
 it('compacts 341 legacy scheduled inputs at worker restore and never resurrects discarded inputs after another restart', () => {

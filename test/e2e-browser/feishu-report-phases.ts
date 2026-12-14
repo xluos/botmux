@@ -1,3 +1,4 @@
+import { boundedCleanup, registerScenarioResource } from './scenario-lifecycle.js';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import type { Browser, BrowserContext, Page } from 'playwright';
@@ -7,11 +8,7 @@ import {
   checkPrerequisites,
   clickDirectStartIfPresent,
   closeSession,
-  createAgent,
-  createBrowser,
-  createPage,
   expectedReplyMarker,
-  navigateToMessenger,
   openChat,
   openThreadForMessage,
   scrollThreadToBottom,
@@ -27,6 +24,7 @@ import {
   waitForStreamingCard,
 } from './helpers.js';
 import { publishPageVideo } from './e2e-video.js';
+import { openFeishuSession, releaseFeishuSession } from './feishu-session.js';
 import { MOCK_CODEX_REPLY_PREFIX } from '../helpers/mock-llm-server/marker-extractor.js';
 
 export const FEISHU_PHASE_SCENARIOS = [
@@ -63,7 +61,7 @@ export interface FeishuPhaseContext {
     teardown: () => Promise<{ reportPaths?: string[] } | void> | { reportPaths?: string[] } | void,
   ): void;
   scope: 'case' | 'document';
-  case?: { runId: string; name: string };
+  case?: { runId: string; name: string; projectName: string };
 }
 
 const PHASE_META: Record<
@@ -94,7 +92,7 @@ interface LiveSession {
 // phase of one attempt shares its runId.
 const sessions = new Map<string, LiveSession>();
 
-function requireCase(ctx: FeishuPhaseContext): { runId: string; name: string } {
+function requireCase(ctx: FeishuPhaseContext): { runId: string; name: string; projectName: string } {
   if (ctx.scope !== 'case' || !ctx.case) {
     throw new Error('Feishu phase nodes must run as case steps');
   }
@@ -115,9 +113,14 @@ async function withReportTraces(
   agent: PlaywrightAgent,
   run: () => Promise<void>,
 ): Promise<void> {
+  const session = sessionFor(ctx);
+  registerScenarioResource(() => session.browser.close(), true);
+  registerScenarioResource(() => session.context.close(), true);
+  registerScenarioResource(() => session.page.close());
+  registerScenarioResource(() => session.agent.destroy());
   const remove = reportHooks(agent).addDumpUpdateListener?.((_dump, execution) => {
     const executionId = execution?.id;
-    if (!executionId) return;
+    if (!executionId || ctx.signal.aborted) return;
     ctx.report.addTrace({ type: 'midscene-execution', executionId });
   });
   try {
@@ -130,12 +133,13 @@ async function withReportTraces(
 
 function registerCleanup(ctx: FeishuPhaseContext, session: LiveSession): void {
   const runId = requireCase(ctx).runId;
-  ctx.onTeardown(() => releaseSession(session, runId));
+  ctx.onTeardown(() => releaseSession(session, runId, ctx.signal));
 }
 
 async function releaseSession(
   session: LiveSession,
   runId: string,
+  signal?: AbortSignal,
 ): Promise<{ reportPaths?: string[]; reportSources?: unknown[] } | void> {
   if (session.released) return;
   session.released = true;
@@ -144,41 +148,26 @@ async function releaseSession(
   const reportPaths: string[] = [];
   const reportSources: unknown[] = [];
   try {
-    const flushed = await reportHooks(session.agent).flushReport?.();
+    const flushed = await boundedCleanup('Feishu report flush', async () => reportHooks(session.agent).flushReport?.());
     if (flushed) reportPaths.push(path.resolve(flushed));
   } catch (error) {
     console.error('Feishu agent report flush failed:', error);
   }
   try {
-    const source = await reportHooks(session.agent)._createReportSource?.(runId);
+    const source = await boundedCleanup('Feishu report source', async () => reportHooks(session.agent)._createReportSource?.(runId));
     if (source) reportSources.push(source);
   } catch (error) {
     console.error('Feishu agent report source failed:', error);
   }
   try {
-    await closeSession(session.agent, session.page);
+    await releaseFeishuSession(session, { closeBotSession: !signal?.aborted, publishVideo: false });
   } catch {
-    // The button is a best-effort teardown.
+    // The page or agent may already be gone.
   }
   try {
-    await session.agent.destroy();
-  } catch {
-    // The page may already be gone.
-  }
-  try {
-    await session.context.close();
-  } catch {
-    // Closing a failed context still needs to reach the video save below.
-  }
-  try {
-    await publishPageVideo(session.page, session.caseName, session.fileStem);
+    await boundedCleanup('Feishu video publish', () => publishPageVideo(session.page, session.caseName, session.fileStem));
   } catch (error) {
     console.error('Feishu video publish failed:', error);
-  }
-  try {
-    await session.browser.close();
-  } catch {
-    // Browser already closed.
   }
   return {
     ...(reportPaths.length ? { reportPaths } : {}),
@@ -199,9 +188,9 @@ export async function openAndSend(ctx: FeishuPhaseContext): Promise<{ summary: s
     await releaseSession(previous, caseInfo.runId);
   }
 
-  const browser = await createBrowser();
-  const { context, page } = await createPage(browser);
-  const agent = createAgent(page);
+  const { browser, context, page, agent } = await openFeishuSession(undefined, {
+    laneKey: caseInfo.projectName,
+  });
   reportHooks(agent)._prepareForTestRunner?.();
   const marker = meta.kind === 'codex'
     ? `CODEX_E2E_MARKER_${Date.now()}`
@@ -228,7 +217,6 @@ export async function openAndSend(ctx: FeishuPhaseContext): Promise<{ summary: s
   registerCleanup(ctx, session);
 
   await withReportTraces(ctx, agent, async () => {
-    await navigateToMessenger(page);
     await openChat(page, agent, meta.botName);
     await sendMessage(agent, msg, page);
     if (meta.kind === 'codex') {

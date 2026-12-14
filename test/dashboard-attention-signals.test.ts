@@ -27,6 +27,7 @@ import {
   publishSessionMessagePreviewPatch,
 } from '../src/core/session-activity.js';
 import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
+import { deriveSessionTaskStatus } from '../src/core/session-task-status.js';
 import { Aggregator } from '../src/dashboard/aggregator.js';
 import { fillNativeTopicId } from '../src/core/native-topic-id.js';
 import { attentionWaitSince } from '../src/dashboard/web/ui.js';
@@ -36,6 +37,7 @@ import {
   resetTerminalProxy,
 } from '../src/core/terminal-url.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { recordWorkerCliInputBacklog } from '../src/core/cli-input-backlog.js';
 
 function makeDs(overrides: Partial<DaemonSession> = {}): DaemonSession {
   return {
@@ -84,6 +86,38 @@ describe('attention signals', () => {
     const quiet = composeRowFromActive(makeDs());
     expect(quiet.pendingRepo).toBe(false);
     expect(quiet.tuiPromptActive).toBe(false);
+  });
+
+  it('restored rows retain an in-flight blocker and its human-readable reason', () => {
+    const ds = makeDs();
+    ds.session.lastMessageAt = new Date(1000).toISOString();
+    ds.session.lastTurn = { turnId: 'old', outcome: 'delivered', at: 900, summary: '上一轮' };
+    ds.session.turnDeliveryBlocks = {
+      current: { at: 1100, messageId: 'om_block', reason: '缺生产库权限' },
+    };
+    const row = composeRowFromPersistedActive(ds.session);
+    expect(row.turnDeliveryBlocks).toEqual(ds.session.turnDeliveryBlocks);
+    expect(deriveSessionTaskStatus(row, 1200)).toEqual({
+      kind: 'needs_you', reason: 'attention', detail: '缺生产库权限', at: 1100,
+    });
+  });
+
+  it('exposes live queued input separately from parked-session queued state', () => {
+    const worker = {} as any;
+    const ds = makeDs({ worker, workerReady: true, cliReady: true, lastScreenStatus: 'idle' });
+    recordWorkerCliInputBacklog(worker, { pending: true });
+    try {
+      const row = composeRowFromActive(ds, { includeTokenUsage: false });
+      expect(row).toMatchObject({ status: 'idle', queued: false, inputPending: true });
+      expect(row.waiting).toMatchObject({ reason: 'cli_input' });
+
+      recordWorkerCliInputBacklog(worker, { pending: false });
+      const drained = composeRowFromActive(ds, { includeTokenUsage: false });
+      expect(drained.inputPending).toBeUndefined();
+      expect(drained.waiting).toBeNull();
+    } finally {
+      recordWorkerCliInputBacklog(worker, { pending: false });
+    }
   });
 
   it('composeRowFromActive exposes live background work for the kanban keep-on-board rule', () => {

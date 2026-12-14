@@ -6,7 +6,17 @@ vi.mock('../src/core/managed-origin-capability.js', () => ({ readManagedOriginCa
 vi.mock('../src/utils/daemon-discovery.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/utils/daemon-discovery.js')>(), findOnlineDaemon: mocks.daemon,
 }));
-import { bridgeCodexUserInput, postCodexAsk, codexUserInputAnswer, parseCodexUserInputQuestions } from '../src/services/codex-user-input.js';
+import {
+  bridgeCodexPermissionRequest,
+  bridgeCodexUserInput,
+  CodexAskAnswerInvalidError,
+  CodexAskCancelledError,
+  codexUserInputAnswer,
+  isAskCancellationError,
+  parseCodexUserInputQuestions,
+  postCodexAsk,
+} from '../src/services/codex-user-input.js';
+import { parseAskBody } from '../src/core/ask-api.js';
 import { NATIVE_STANDALONE_ASK_ORIGIN } from '../src/core/ask-types.js';
 import { CODEX_ASYNC_ASK_ORIGIN, CODEX_ASYNC_RESTORE_ASK_ORIGIN } from '../src/services/codex-async-user-input.js';
 const params = { threadId: 'native-thread', turnId: 'native-turn', questions: [
@@ -24,6 +34,52 @@ beforeEach(() => {
   mocks.loopback.mockResolvedValue(Response.json(result));
 });
 describe('Codex native user input bridge', () => {
+  it.each(['allow', 'deny', 'other-answerer', 'timedOut', 'invalidated', 'malformed', 'missing-answerer', 'comment', 'custom', 'note'])(
+    'turns only a clean human allow into a single-operation accept: %s', async mode => {
+      mocks.post.mockImplementation(async () => Response.json(mode === 'timedOut' || mode === 'invalidated' ? { kind: mode }
+        : { kind: 'answered', by: mode === 'missing-answerer' ? undefined : mode === 'other-answerer' ? 'ou_other' : 'ou_owner',
+          ...(mode === 'comment' ? { comment: 'Not this operation' } : {}),
+          ...(mode === 'custom' ? { customAnswers: ['Not this operation'] } : {}),
+          ...(mode === 'note' ? { notes: ['only in staging'] } : {}),
+          answers: mode === 'malformed' ? [['allow', 'deny']] : [[mode === 'deny' ? 'deny' : 'allow']] }));
+      const decision = await bridgeCodexPermissionRequest(context, 'item/commandExecution/requestApproval',
+        { threadId: 'thread', turnId: 'turn', itemId: 'item', command: 'echo request' });
+      // Never acceptForSession: every later operation needs its own answer.
+      expect(decision).toEqual({ decision: ['allow', 'other-answerer'].includes(mode) ? 'accept' : 'decline' });
+      const body = JSON.parse(mocks.post.mock.calls[0][2].body);
+      expect(body).toMatchObject({ originKind: 'native-permission', originTurnId: 'reply-turn', timeoutMs: 600_000,
+        questions: [{ multiSelect: false, allowCustom: false, options: [{ key: 'allow' }, { key: 'deny' }] }] });
+      expect(body.questions[0].prompt).toContain('echo request');
+      expect(body).not.toHaveProperty('answererOpenId');
+      expect(parseAskBody(body)).not.toHaveProperty('error');
+    });
+
+  it('requires the exact file diff before asking for a file permission', async () => {
+    mocks.post.mockImplementation(async () => Response.json({ kind: 'answered', by: 'ou_owner', answers: [['allow']] }));
+    const request = { threadId: 'thread', turnId: 'turn', itemId: 'item' };
+    await expect(bridgeCodexPermissionRequest(context, 'item/fileChange/requestApproval', request))
+      .rejects.toThrow('missing the proposed diff');
+    await expect(bridgeCodexPermissionRequest(context, 'item/fileChange/requestApproval', { ...request, proposedChanges: [] }))
+      .rejects.toThrow('missing the proposed diff');
+    expect(mocks.post).not.toHaveBeenCalled();
+    expect(await bridgeCodexPermissionRequest(context, 'item/fileChange/requestApproval', { ...request,
+      proposedChanges: [{ path: '/tmp/review.txt', diff: '-old\n+new' }] })).toEqual({ decision: 'accept' });
+    expect(JSON.parse(mocks.post.mock.calls[0][2].body).questions[0].prompt).toContain('/tmp/review.txt');
+  });
+
+  it('rejects incomplete native operation identities and oversized requests before posting', async () => {
+    const request = { threadId: 'thread', turnId: 'turn', itemId: 'item', command: 'echo request' };
+    for (const field of ['threadId', 'turnId', 'itemId']) {
+      await expect(bridgeCodexPermissionRequest(context, 'item/commandExecution/requestApproval', { ...request, [field]: undefined }))
+        .rejects.toThrow('exact operation identity');
+    }
+    await expect(bridgeCodexPermissionRequest(context, 'item/permissions/requestApproval', request))
+      .rejects.toThrow('exact operation identity');
+    await expect(bridgeCodexPermissionRequest(context, 'item/commandExecution/requestApproval',
+      { ...request, command: 'x'.repeat(25_000) })).rejects.toThrow('too large');
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+
   it('marks standalone native questions without changing their authenticated origin or recipient', async () => {
     await postCodexAsk({ ...context, standalone: true, requestId: 'native-question-request' }, [{ prompt: 'Native question', multiSelect: false,
       options: [{ key: '1', label: 'A' }, { key: '2', label: 'B' }] }]);
@@ -109,5 +165,94 @@ describe('Codex native user input bridge', () => {
     }, { status: 422 }));
     await expect(bridgeCodexUserInput(context, params))
       .rejects.toThrow('Confirmation card could not be delivered: No verified document-turn recipient');
+  });
+
+  it('throws typed CodexAskCancelledError for terminal cancellations and keeps card_delivery_failed/HTTP wrappers distinct', async () => {
+    const parsed = parseCodexUserInputQuestions(params);
+    const cancellationCases: Array<[string, Record<string, unknown>, string]> = [
+      ['timedOut', { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true }, 'ask not answered (timedOut)'],
+      ['invalidated', { kind: 'invalidated', reason: 'daemon restarted', selected: null, by: null, comment: null, timedOut: false }, 'ask not answered (invalidated: daemon restarted)'],
+      ['cancelled', { kind: 'cancelled', selected: null, by: null, comment: null, timedOut: false }, 'ask not answered (cancelled)'],
+      ['expired', { kind: 'expired', selected: null, by: null, comment: null, timedOut: false }, 'ask not answered (expired)'],
+    ];
+    for (const [label, badResult, expectedMessage] of cancellationCases) {
+      let thrown: unknown;
+      try {
+        codexUserInputAnswer(parsed, badResult as any);
+      } catch (err) {
+        thrown = err;
+      }
+      expect(thrown, label).toBeInstanceOf(CodexAskCancelledError);
+      expect((thrown as Error).message, label).toBe(expectedMessage);
+      expect(isAskCancellationError(thrown), label).toBe(true);
+    }
+
+    // allowCustom: false rejection also throws typed CodexAskCancelledError with legacy message.
+    const strictQuestions = parseCodexUserInputQuestions({
+      questions: [{ id: 'permission', question: 'Allow?', allowCustom: false, options: [{ label: 'Allow' }, { label: 'Deny' }] }],
+    });
+    let disallowedErr: unknown;
+    try {
+      codexUserInputAnswer(strictQuestions, {
+        kind: 'answered',
+        by: 'ou_owner',
+        answers: [['Allow']],
+        comment: 'extra text',
+        timedOut: false,
+      });
+    } catch (err) {
+      disallowedErr = err;
+    }
+    expect(disallowedErr).toBeInstanceOf(CodexAskCancelledError);
+    expect((disallowedErr as Error).message).toBe('ask not answered (cancelled: custom input disallowed)');
+    expect(isAskCancellationError(disallowedErr)).toBe(true);
+
+    // card_delivery_failed must NOT throw CodexAskCancelledError and must NOT match isAskCancellationError,
+    // even when its reason echoes an "ask not answered (...)" phrase.
+    let deliveryErr: unknown;
+    try {
+      codexUserInputAnswer(parsed, {
+        kind: 'invalidated',
+        failureCode: 'card_delivery_failed',
+        reason: 'ask not answered (cancelled)',
+        selected: null,
+        by: null,
+        comment: null,
+        timedOut: false,
+      });
+    } catch (err) {
+      deliveryErr = err;
+    }
+    expect(deliveryErr).toBeInstanceOf(Error);
+    expect(deliveryErr).not.toBeInstanceOf(CodexAskCancelledError);
+    expect((deliveryErr as Error).message).toBe('Confirmation card could not be delivered: ask not answered (cancelled)');
+    expect(isAskCancellationError(deliveryErr)).toBe(false);
+
+    // Direct isAskCancellationError checks: typed error & anchored plain messages match; wrapped/other errors do not.
+    expect(isAskCancellationError(new CodexAskCancelledError('timedOut'))).toBe(true);
+    expect(isAskCancellationError(new Error('ask not answered (timedOut)'))).toBe(true);
+    expect(isAskCancellationError(new Error('ask not answered (invalidated: daemon restarted)'))).toBe(true);
+    expect(isAskCancellationError(new Error('ask broker HTTP 502: ask not answered (timedOut)'))).toBe(false);
+    expect(isAskCancellationError(new Error('Confirmation card could not be delivered: ask not answered (cancelled)'))).toBe(false);
+    expect(isAskCancellationError(new CodexAskAnswerInvalidError('ask returned invalid answers for question 1'))).toBe(false);
+    expect(isAskCancellationError(new Error('ask not answered (unexpected)'))).toBe(false);
+    expect(isAskCancellationError('ask not answered (timedOut)')).toBe(false);
+
+    // End-to-end HTTP 502 & 422 delivery failures echoing cancellation text stay non-cancellation errors.
+    mocks.post.mockResolvedValueOnce(new Response('ask not answered (timedOut)', { status: 502 }));
+    const httpErr = await bridgeCodexUserInput(context, params).catch(e => e);
+    expect(httpErr).toBeInstanceOf(Error);
+    expect(httpErr).not.toBeInstanceOf(CodexAskCancelledError);
+    expect((httpErr as Error).message).toContain('ask broker HTTP 502: ask not answered (timedOut)');
+    expect(isAskCancellationError(httpErr)).toBe(false);
+
+    mocks.post.mockResolvedValueOnce(Response.json({
+      error: 'card_delivery_failed', detail: 'ask not answered (cancelled)',
+    }, { status: 422 }));
+    const deliveredErr = await bridgeCodexUserInput(context, params).catch(e => e);
+    expect(deliveredErr).toBeInstanceOf(Error);
+    expect(deliveredErr).not.toBeInstanceOf(CodexAskCancelledError);
+    expect((deliveredErr as Error).message).toBe('Confirmation card could not be delivered: ask not answered (cancelled)');
+    expect(isAskCancellationError(deliveredErr)).toBe(false);
   });
 });

@@ -35,6 +35,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
   };
   return {
     id: 'codex-app',
+    emitsStructuredRateLimit: true,
     // Whole ~/.codex kept REAL (see codex.ts): under the deny-by-default file
     // sandbox a path not in authPaths doesn't exist, so codex can't open its
     // SQLite state/log DBs and hangs ~57s then exits 1. Binding the dir real
@@ -54,7 +55,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
       return [(cachedCodexBin ??= resolveCommandEntry(rawCodexBin))];
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, quietResume, workingDir, botName, groupJoinPrompt, groupJoinTitleBootstrap, botOpenId, larkAppId, locale, model, reasoningEffort, allowCodexReasoningCatalog, serviceTier, codexBrowser }) {
+    buildArgs({ sessionId, resume, resumeSessionId, quietResume, workingDir, botName, groupJoinPrompt, groupJoinTitleBootstrap, botOpenId, larkAppId, locale, model, reasoningEffort, allowCodexReasoningCatalog, serviceTier, codexBrowser, disableCliBypass }) {
       const args = [
         runnerArgv0('codex-app-runner', resolveRunnerPath('codex-app-runner.js', { testOverrideEnv: 'BOTMUX_TEST_CODEX_APP_RUNNER_PATH' })),
         '--session-id', sessionId,
@@ -63,6 +64,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
       ];
       if (resume && resumeSessionId) args.push('--thread-id', resumeSessionId);
       if (quietResume) args.push('--strict-resume');
+      if (disableCliBypass) args.push('--disable-cli-bypass');
       pushOpt(args, '--cwd', workingDir);
       // The runner renders these into the app's <identity> (runnerIdentityArgs).
       args.push(...runnerIdentityArgs(botName, botOpenId, larkAppId));

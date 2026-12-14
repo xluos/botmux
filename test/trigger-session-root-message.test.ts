@@ -38,7 +38,7 @@ vi.mock('../src/bot-registry.js', async importOriginal => {
 
 const mockIsInChat = vi.fn(async () => true);
 vi.mock('../src/services/groups-store.js', () => ({
-  isInChat: (...args: any[]) => mockIsInChat(...args),
+  botInChat: (...args: any[]) => mockIsInChat(...args),
 }));
 
 vi.mock('../src/services/oncall-store.js', () => ({
@@ -859,6 +859,28 @@ describe('triggerSessionTurn rootMessageId target', () => {
       expect(res.triggerId).toMatch(/^trg_runas_/);
       expect(ds.session.replyTargets?.[res.triggerId!]?.senderOpenId).toBe(PERSON);
       expect(mockSendMessage).not.toHaveBeenCalled();
+    });
+
+    it.each([{ scope: [CHAT] }, { scope: [] }])('admits an existing session inside the trusted connector scope $scope', async ({ scope }) => {
+      const send = vi.fn();
+      const ds = existingDs({ worker: { send } as any });
+      const result = await triggerSessionTurn(runAsRequest({ sessionId: 'sess_existing' }), {
+        ...deps(new Map([[sessionKey(ROOT, APP), ds]])), verifiedUserWebhook: true, webhookChatScope: scope,
+      });
+      expect(result.ok).toBe(true);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect((send.mock.calls[0]![0] as PendingCliInput).trustedCaller?.requestUserOpenId).toBe(PERSON);
+    });
+
+    it('rejects a sessionId outside the connector scope even when the supplied chatId is allowed', async () => {
+      const send = vi.fn();
+      const ds = existingDs({ worker: { send } as any });
+      const result = await triggerSessionTurn(runAsRequest({ chatId: 'oc_allowed', sessionId: 'sess_existing' }), {
+        ...deps(new Map([[sessionKey(ROOT, APP), ds]])), verifiedUserWebhook: true, webhookChatScope: ['oc_allowed'],
+      });
+      expect(result).toMatchObject({ ok: false, errorCode: 'chat_not_allowed' });
+      expect(admit).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
     });
 
     it('keeps the verified person and the untrusted webhook event on the same turn', async () => {
@@ -2308,6 +2330,46 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(ds.session.model).toBe('frozen-model');
     expect(ds.spawnModelOverride).toBeUndefined();   // no per-trigger override either
     expect(ds.session.reasoningEffort).toBe('low');
+  });
+
+  it.each([[false,false],[false,true],[true,false],[true,true]])('aborts on a failed async recheck before write-ahead and releases only a fresh reservation (existing=%s, offline=%s)', async (existing,offline) => {
+    const send = vi.fn(), beforeDispatch = vi.fn();
+    const ds = existingDs({worker:{killed:false,send} as any,workerGeneration:7});
+    const activeSessions = new Map<string, DaemonSession>();
+    const key = sessionKey(ROOT, APP);
+    if (existing) activeSessions.set(key, ds);
+    const result = await triggerSessionTurn(request(), { larkAppId: APP, activeSessions }, {
+      stableTurnId: 'member_gate', beforeDispatch,
+      recheckBeforeDispatch: async () => { await Promise.resolve(); if (offline) throw new Error('offline'); return false; },
+    });
+    expect(result).toMatchObject({ok:false,errorCode:offline ? 'run_as_unresolved' : 'run_as_not_allowed'});
+    expect(activeSessions.get(key)).toBe(existing ? ds : undefined);
+    expect(beforeDispatch).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(mockForkWorker).not.toHaveBeenCalled();
+  });
+
+  it('never reserves a cold wake for human followers before the last membership check', async () => {
+    const key = sessionKey(ROOT, APP);
+    const activeSessions = new Map<string, DaemonSession>();
+    const human = existingDs({worker:{killed:false, send:vi.fn()} as any});
+    const req = request();
+    req.presentation = {topicMessage:null};
+    const beforeDispatch = vi.fn();
+    const result = await triggerSessionTurn(req, {larkAppId:APP,activeSessions}, {
+      stableTurnId:'cold_wake', beforeDispatch,
+      recheckBeforeDispatch: async () => {
+        await Promise.resolve();
+        if (!activeSessions.has(key)) activeSessions.set(key,human);
+        return false;
+      },
+    });
+    expect(result).toMatchObject({ok:false,errorCode:'run_as_not_allowed'});
+    expect(activeSessions.get(key)).toBe(human);
+    expect(mockCreateSession).not.toHaveBeenCalled();
+    expect(mockCloseSession).not.toHaveBeenCalled();
+    expect(beforeDispatch).not.toHaveBeenCalled();
+    expect(mockForkWorker).not.toHaveBeenCalled();
   });
 
   it('uses an internal stable turn id without changing the public trigger schema', async () => {

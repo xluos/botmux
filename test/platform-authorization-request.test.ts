@@ -4,6 +4,7 @@
  *
  * Run:  npx vitest run --project unit test/platform-authorization-request.test.ts
  */
+import { readFileSync } from 'node:fs';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
   askPlatformToAuthorize,
@@ -12,6 +13,14 @@ import {
 import { LINK_RESEND_MS } from '../src/core/provider-auth-request.js';
 import type { CredentialRequest, CredentialRequestResult } from '../src/platform/credential-request-client.js';
 import type { TriggerUserAuthCredentialSourceConfig } from '../src/services/trigger-user-auth.js';
+import { hostedTurnProvenance } from '../src/core/hosted-turn-provenance.js';
+
+const turnGolden = JSON.parse(readFileSync(new URL('./fixtures/hosted-turn-proof-golden.json', import.meta.url), 'utf8')) as {
+  iat: number;
+  payloadJson: string;
+  token: string;
+};
+const turnClaims = JSON.parse(turnGolden.payloadJson) as Record<string, unknown>;
 
 const bot = (capabilities: string[], credentialSource?: TriggerUserAuthCredentialSourceConfig) => ({
   larkAppId: 'cli_bot',
@@ -233,4 +242,61 @@ describe('askPlatformToAuthorize', () => {
     expect(await b).toEqual({ kind: 'sent', deduped: true });
     expect(requests).toHaveLength(1);
   });
+
+  it('binds hosted authorization to the current source and preserves its metadata on dedup', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(turnGolden.iat * 1000 + 1000);
+    const sessionId = 'sess-hosted';
+    const turnId = turnClaims.messageId as string;
+    try {
+      const sourceRef = hostedTurnProvenance.capture({
+        appId: 'cli_example', eventId: turnClaims.eventId as string, eventType: turnClaims.eventType as string,
+        messageId: turnId, bodySha256: turnClaims.bodySha256 as string,
+        generation: 42, incarnation: 7, turnProof: turnGolden.token, turnGrantId: turnClaims.turnGrantId as string,
+      });
+      hostedTurnProvenance.bind(sourceRef, { appId: 'cli_example', sessionId, turnId, dispatchAttempt: 1 });
+      const hostedTurn = {
+        turnGrantId: turnClaims.turnGrantId as string,
+        authorizeUrl: 'https://platform.example.test/credentials?hostedTurn=grant-2026-0001', expiresAt: 2_000_000,
+      };
+      const { requests, deps } = setup([{ ok: true, status: 'sent', deduped: false,
+        requestId: 'cr_hosted', expiresAt: 1_999_000, turnGrantId: hostedTurn.turnGrantId, hostedTurn }]);
+      const config = { ...bot(['lark-user']), larkAppId: 'cli_example', larkTransport: { mode: 'hosted' as const, platformUrl: 'https://platform.example.test' } };
+      const args = { botConfig: config, unionId: 'on_alice', sessionId, turnId };
+      expect(await askPlatformToAuthorize(args, deps)).toEqual({
+        kind: 'sent', deduped: false, requestId: 'cr_hosted', expiresAt: 1_999_000,
+        turnGrantId: hostedTurn.turnGrantId, hostedTurn,
+      });
+      expect(requests[0]).toMatchObject({
+        sessionId, turnId, platformUrl: 'https://platform.example.test',
+        hostedTurn: { turnProof: turnGolden.token, turnGrantId: hostedTurn.turnGrantId,
+          requestDigest: expect.stringMatching(/^[a-f0-9]{64}$/) },
+      });
+      expect(await askPlatformToAuthorize(args, deps)).toMatchObject({
+        kind: 'sent', deduped: true, requestId: 'cr_hosted', hostedTurn,
+      });
+      expect(requests).toHaveLength(1);
+      expect(await askPlatformToAuthorize({ ...args, turnId: 'om_without_source' }, deps))
+        .toEqual({ kind: 'unavailable' });
+      expect(requests).toHaveLength(1);
+    } finally {
+      hostedTurnProvenance.clearSession(sessionId);
+      vi.useRealTimers();
+    }
+  });
+});
+
+it('publishes exact-scope ready evidence only from a current platform ready response',async()=>{
+ const platform=await import('../src/core/platform-credential-source.js');
+ const {observePlatformAuthorizationReady}=await import('../src/core/platform-authorization-request.js');
+ const binding=vi.spyOn(platform,'activePlatformCredentialBindingKey').mockReturnValue('test-binding');
+ const seen:any[]=[];const stop=observePlatformAuthorizationReady(r=>seen.push(r));
+ try{
+  const f=setup([{ok:true,status:'ready'}]);
+  expect(await askPlatformToAuthorize({botConfig:bot(['lark-user']),openId:'ou_a',scopes:['doc:write'],isCurrent:()=>true},f.deps)).toMatchObject({kind:'ready'});
+  expect(seen).toHaveLength(1);expect(seen[0]).toMatchObject({appId:'cli_bot',openId:'ou_a',unionId:'on_alice',tools:['lark-cli'],scopes:['doc:write'],bindingKey:'test-binding'});
+  let live=true;const g=setup([{ok:true,status:'ready'}]);g.deps.request.mockImplementation(async()=>{live=false;return{ok:true,status:'ready'};});
+  expect(await askPlatformToAuthorize({botConfig:bot(['lark-user']),openId:'ou_b',scopes:['doc:write'],isCurrent:()=>live},g.deps)).toMatchObject({kind:'unavailable'});
+  expect(seen).toHaveLength(1);
+ }finally{stop();binding.mockRestore();}
 });

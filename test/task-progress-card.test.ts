@@ -286,4 +286,141 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     expect(idlePlanEl?.tag).toBe('collapsible_panel');
     expect(idlePlanEl?.expanded).toBe(false);
   });
+
+  it('collapses idle Antigravity child reports into a receipt count', () => {
+    const taskProgress: SessionTaskProgressSnapshot = {
+      todos: null,
+      children: [
+        { kind: 'subagent', id: 'one', title: 'Overview', state: 'reported' },
+        { kind: 'subagent', id: 'two', title: 'Comparison', state: 'reported' },
+      ],
+    };
+    const card = JSON.parse(buildStreamingCard(
+      'sess_1', 'om_root_1', '', '测试任务', '', 'idle', 'antigravity', 'hidden', 'nonce1',
+      undefined, false, false, 'zh', undefined, undefined, false, { context: null, tokens: null, taskProgress },
+    ));
+    const panel = card.elements.find((element: any) => element.element_id === TASK_PROGRESS_STREAM_ELEMENT_ID);
+    expect(panel).toMatchObject({ tag: 'collapsible_panel', expanded: false });
+    expect(panel.header.title.content).toContain('2/2');
+    expect(panel.elements[0].content).toContain('Comparison');
+  });
+
+  it('renders the Antigravity receipt count and status color in both card schemas', () => {
+    const reportedOnly: SessionTaskProgressSnapshot = {
+      todos: null,
+      children: [
+        { kind: 'subagent', id: 'one', title: 'Overview', state: 'reported' },
+        { kind: 'subagent', id: 'two', title: 'Comparison', state: 'reported' },
+      ],
+    };
+
+    // Card 2.0 unified reply card uses a grey text_tag for settled receipts.
+    const v2 = buildTaskProgressElements(reportedOnly, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      collapsed: false,
+      locale: 'zh',
+      schemaVersion: '2.0',
+    });
+    const v2Markdown = v2.find((element) => element.tag === 'markdown') as { content: string };
+    expect(v2Markdown.content.split('\n')[0]).toMatch(/<text_tag color='grey'>[^<]*2\/2<\/text_tag>/);
+    expect(v2Markdown.content).toContain("<font color='grey'>✓</font>");
+    expect(v2Markdown.content).toContain('Overview');
+
+    // Card 1.0 streaming card uses the v1-safe font-colored header.
+    const v1 = buildTaskProgressElements(reportedOnly, {
+      elementId: TASK_PROGRESS_STREAM_ELEMENT_ID,
+      collapsed: false,
+      locale: 'zh',
+      schemaVersion: '1.0',
+    });
+    const v1Markdown = v1.find((element) => element.tag === 'markdown') as { content: string };
+    expect(v1Markdown.content.split('\n')[0]).toMatch(/<font color='grey'>[^<]*2\/2<\/font>/);
+
+    // English locale preserves the same receipt count and color.
+    const en = buildTaskProgressElements(reportedOnly, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      collapsed: false,
+      locale: 'en',
+      schemaVersion: '2.0',
+    });
+    const enMarkdown = en.find((element) => element.tag === 'markdown') as { content: string };
+    expect(enMarkdown.content.split('\n')[0]).toMatch(/<text_tag color='grey'>[^<]*2\/2<\/text_tag>/);
+
+    // One receipt plus one still-running child: the tag stays blue and the
+    // ratio counts only settled (reported) rows.
+    const mixed: SessionTaskProgressSnapshot = {
+      todos: null,
+      children: [
+        { kind: 'subagent', id: 'one', title: 'Overview', state: 'reported' },
+        { kind: 'subagent', id: 'two', title: 'Comparison', state: 'running' },
+      ],
+    };
+    const mixedElements = buildTaskProgressElements(mixed, {
+      elementId: TASK_PROGRESS_STREAM_ELEMENT_ID,
+      collapsed: false,
+      locale: 'zh',
+      schemaVersion: '1.0',
+    });
+    const mixedMarkdown = mixedElements.find((element) => element.tag === 'markdown') as { content: string };
+    expect(mixedMarkdown.content.split('\n')[0]).toMatch(/<font color='blue'>[^<]*1\/2<\/font>/);
+  });
+
+  it('keeps child receipts neutral when every plan step is complete', () => {
+    const taskProgress: SessionTaskProgressSnapshot = {
+      todos: sampleSettledProgress().todos,
+      children: [{ kind: 'subagent', id: 'one', title: 'Image generation', state: 'reported' }],
+    };
+    const expanded = buildTaskProgressElements(taskProgress, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      collapsed: false,
+      locale: 'zh',
+      schemaVersion: '2.0',
+    });
+    const summary = (expanded[0]?.content as string).split('\n')[0];
+    expect(summary).toMatch(/<text_tag color='grey'>[^<]*4\/4[^<]*1\/1<\/text_tag>/);
+
+    const card = JSON.parse(buildStreamingCard(
+      'sess_1', 'om_root_1', '', '测试任务', '', 'idle', 'antigravity', 'hidden', 'nonce1',
+      undefined, false, false, 'zh', undefined, undefined, false, { context: null, tokens: null, taskProgress },
+    ));
+    const panel = card.elements.find((element: any) => element.element_id === TASK_PROGRESS_STREAM_ELEMENT_ID);
+    expect(panel).toMatchObject({ tag: 'collapsible_panel', expanded: false });
+    expect(panel.header.title.content).toMatch(/4\/4.*1\/1/);
+  });
+
+  it('renders a failed spawn row as a red failure and keeps the collapsed header honest (#4987)', () => {
+    const failedProgress: SessionTaskProgressSnapshot = {
+      todos: null,
+      children: [
+        { kind: 'subagent', id: 'call_reject', title: '排查 PIA 构建 panic', state: 'failed' },
+      ],
+    };
+
+    const expanded = buildTaskProgressElements(failedProgress, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      collapsed: false,
+      locale: 'zh',
+      schemaVersion: '2.0',
+    });
+    const markdown = expanded.find((element) => element.tag === 'markdown') as { content: string };
+    // Red failure tag + symbol + hint, and the title stays legible (not greyed).
+    expect(markdown.content).toContain("子任务异常 · 1/1");
+    expect(markdown.content).toContain("<font color='red'>✕</font>");
+    expect(markdown.content).toContain('失败');
+    expect(markdown.content).toContain('排查 PIA 构建 panic');
+    expect(markdown.content).not.toContain("<font color='grey'>排查 PIA 构建 panic</font>");
+
+    const collapsed = buildTaskProgressElements(failedProgress, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      collapsed: true,
+      locale: 'zh',
+      schemaVersion: '2.0',
+    });
+    const panel = collapsed[0] as { tag: string; header: { title: { content: string } } };
+    expect(panel.tag).toBe('collapsible_panel');
+    // A collapsed failure must not masquerade as a green “已完成”.
+    expect(panel.header.title.content).toContain('子任务异常');
+    expect(panel.header.title.content).toContain('1/1');
+    expect(panel.header.title.content).not.toContain('子任务已完成');
+  });
 });

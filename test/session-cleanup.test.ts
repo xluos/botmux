@@ -4,6 +4,7 @@ import {
   AUTO_CLEANUP_HOUR_OPTIONS,
   cleanupIdleSessions,
   idleCleanupCutoffMs,
+  idleCleanupHoursLabel,
   isDormantCleanupCandidate,
   parseIdleCleanupHours,
   selectCleanupCandidates,
@@ -26,7 +27,7 @@ function row(id: string, patch: Record<string, unknown> = {}) {
 describe('dashboard idle session cleanup selection', () => {
   it('accepts only the supported cleanup thresholds', () => {
     expect(AUTO_CLEANUP_HOUR_OPTIONS).toEqual(SESSION_CLEANUP_HOUR_OPTIONS);
-    expect(IDLE_CLEANUP_HOUR_OPTIONS).toEqual([1, 24, 72, 168, 0]);
+    expect(IDLE_CLEANUP_HOUR_OPTIONS).toEqual([1, 24, 72, 168, 336, 720, 0]);
     // Lock the option table to the parser: a new option added without updating
     // the string whitelist must not silently parse to null in the UI.
     for (const hours of IDLE_CLEANUP_HOUR_OPTIONS) {
@@ -40,8 +41,15 @@ describe('dashboard idle session cleanup selection', () => {
     expect(parseIdleCleanupHours('72')).toBe(72);
     expect(parseIdleCleanupHours('7d')).toBe(168);
     expect(parseIdleCleanupHours('168')).toBe(168);
+    expect(parseIdleCleanupHours(336)).toBe(336);
+    expect(parseIdleCleanupHours('336')).toBe(336);
+    expect(parseIdleCleanupHours('14d')).toBe(336);
+    expect(parseIdleCleanupHours(720)).toBe(720);
+    expect(parseIdleCleanupHours('30d')).toBe(720);
 
     expect(parseIdleCleanupHours(12)).toBeNull();
+    expect(parseIdleCleanupHours(100)).toBeNull();
+    expect(parseIdleCleanupHours('100')).toBeNull();
     expect(parseIdleCleanupHours('24h')).toBeNull();
     expect(parseIdleCleanupHours('bad')).toBeNull();
     for (const invalid of [undefined, null, false, true, '', ' ', [], {}, -1]) {
@@ -78,6 +86,26 @@ describe('dashboard idle session cleanup selection', () => {
     expect(result.matched).toBe(3); expect(result.olderThanHours).toBe(0);
   });
 
+  it('never sweeps restored unresolved blockers, but resolved rows remain eligible', async () => {
+    const blocked = (id: string, status: 'idle' | 'dormant') => row(id, {
+      status, lastMessageAt: NOW - 25 * hour,
+      lastTurn: { turnId: 't0', outcome: 'delivered', at: NOW - 26 * hour },
+      turnDeliveryBlocks: { t1: { at: NOW - 2 * hour, reason: '仍缺权限' } },
+    });
+    const closed: string[] = [];
+    const result = await cleanupIdleSessions([
+      blocked('idle-blocked', 'idle'), blocked('dormant-blocked', 'dormant'),
+      row('resolved', {
+        turnDeliveryBlocks: { t1: { at: NOW - 2 * hour, resolvedBy: 'redacted' } },
+      }),
+    ], 0, async candidate => {
+      closed.push(candidate.sessionId);
+      return { sessionId: candidate.sessionId, ok: true };
+    }, NOW);
+    expect(closed).toEqual(['resolved']);
+    expect(result.matched).toBe(1);
+  });
+
   it('never sweeps queued backlog rows at any threshold', () => {
     // dashboard-rows projects queued sessions as status 'idle'; their parked
     // queuedPrompt draft must keep them out of every sweep, including 1H and
@@ -104,6 +132,23 @@ describe('dashboard idle session cleanup selection', () => {
     ], 24, NOW);
 
     expect(candidates.map(s => s.sessionId)).toEqual(['old-idle']);
+  });
+
+  it('labels the day-sized options in days', () => {
+    expect(idleCleanupHoursLabel(168)).toBe('7d');
+    expect(idleCleanupHoursLabel(336)).toBe('14d');
+    expect(idleCleanupHoursLabel(720)).toBe('30d');
+    expect(idleCleanupHoursLabel(72)).toBe('72H');
+    expect(idleCleanupHoursLabel(0)).toBe('All');
+  });
+
+  it('treats the fourteen-day option as 336 hours', () => {
+    const candidates = selectIdleCleanupCandidates([
+      row('thirteen-days', { lastMessageAt: NOW - 13 * 24 * hour }),
+      row('fifteen-days', { lastMessageAt: NOW - 15 * 24 * hour }),
+    ], 336, NOW);
+
+    expect(candidates.map(s => s.sessionId)).toEqual(['fifteen-days']);
   });
 
   it('treats the seven-day option as 168 hours', () => {

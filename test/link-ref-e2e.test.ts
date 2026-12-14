@@ -204,7 +204,12 @@ describe('LinkRef end-to-end URL integrity', () => {
 
     expect(sent.code, sent.stderr).toBe(0);
     expect(sent.providerRequests).toHaveLength(1);
-    for (const record of detail) expect(sent.providerRequests[0]).toContain(record.problemDetailUrl);
+    // #4989: underscores in registered URLs must reach the provider raw; the
+    // card layer no longer percent-encodes RFC 3986 unreserved `_` as `%5F`.
+    expect(sent.providerRequests[0]).not.toContain('%5F');
+    for (const record of detail) {
+      expect(sent.providerRequests[0]).toContain(record.problemDetailUrl);
+    }
     expect(diagnostics).toContainEqual(expect.objectContaining({ registered: 154, limited: 0 }));
   });
 

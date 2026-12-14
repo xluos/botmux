@@ -11,22 +11,35 @@ import type { BotConfig } from '../bot-registry.js';
 import {
   requestCredentialAuthorization,
   type CredentialRequest,
+  type CredentialRequestMetadata,
   type CredentialRequestResult,
 } from '../platform/credential-request-client.js';
 import { withHardTimeout } from '../platform/credential-grant-client.js';
 import { TRIGGER_USER_AUTH_TOOLS, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { logger } from '../utils/logger.js';
 import { capabilityOfTool, policyFromConfig } from './identity-policy.js';
-import { platformUnionIdFor } from './platform-credential-source.js';
+import { hostedTurnGrantSourceFor, platformUnionIdFor } from './platform-credential-source.js';
+import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
+import { activePlatformCredentialBindingKey } from './platform-credential-source.js';
 import { LINK_RESEND_MS } from './provider-auth-request.js';
+
+export interface PlatformAuthorizationReadyReceipt {
+ appId:string;openId?:string;unionId:string;tools:readonly TriggerUserAuthTool[];scopes:readonly string[];
+ bindingKey:string;epoch:number;unionEpoch:number;issuedAt:number;expiresAt:number;
+}
+const readyObservers=new Set<(receipt:PlatformAuthorizationReadyReceipt)=>void>();
+/** Host observation only: no credentials or new authorization route. */
+export function observePlatformAuthorizationReady(observer:(receipt:PlatformAuthorizationReadyReceipt)=>void):()=>void {
+ readyObservers.add(observer);return()=>{readyObservers.delete(observer);};
+}
 
 export type PlatformAuthorizationRequestResult =
   /** The platform sent the card (`deduped`: an earlier card still covers this). */
-  | { kind: 'sent'; deduped: boolean }
+  | ({ kind: 'sent'; deduped: boolean } & CredentialRequestMetadata)
   /** The person lacks nothing on this machine. */
-  | { kind: 'ready' }
+  | ({ kind: 'ready' } & CredentialRequestMetadata)
   /** The platform could not deliver the card to the person (`repeat`: already reported within the last minutes). */
-  | { kind: 'undeliverable'; repeat?: true }
+  | ({ kind: 'undeliverable'; repeat?: true } & CredentialRequestMetadata)
   /** The platform has no authorization-request endpoint: use the plain credentials page. */
   | { kind: 'legacy' }
   /** Several cards were already sent to the person today; nothing was sent. */
@@ -37,7 +50,10 @@ export type PlatformAuthorizationRequestResult =
   | { kind: 'unavailable'; guardRefused?: true; writeOutcomeUnknown?: true };
 
 export interface PlatformAuthorizationRequestArgs {
-  botConfig: Pick<BotConfig, 'larkAppId' | 'triggerUserAuth'>;
+  botConfig: Pick<BotConfig, 'larkAppId' | 'larkTransport' | 'triggerUserAuth'>;
+  /** Hosted source binding; direct callers may omit both. */
+  sessionId?: string;
+  turnId?: string;
   /** The person's open_id for this bot's app; its union_id is looked up unless given. */
   openId?: string;
   unionId?: string;
@@ -75,8 +91,8 @@ const ASK_TIMEOUT_MS = 15_000;
 
 /** The same answer again within the window: a sent card is deduped, a failure is marked as a repeat. */
 function asRepeat(answer: PlatformAuthorizationRequestResult): PlatformAuthorizationRequestResult {
-  return answer.kind === 'sent' ? { kind: 'sent', deduped: true }
-    : answer.kind === 'undeliverable' || answer.kind === 'request_cap' ? { kind: answer.kind, repeat: true } : answer;
+  return answer.kind === 'sent' ? { ...answer, deduped: true }
+    : answer.kind === 'undeliverable' || answer.kind === 'request_cap' ? { ...answer, repeat: true } : answer;
 }
 
 /** Every platform-backed tool the bot runs as the person: one card covers all of them. */
@@ -108,7 +124,9 @@ export async function askPlatformToAuthorize(
     const tools = platformTools(args.botConfig).filter(tool => !args.tools || args.tools.includes(tool));
     if (!tools.length) return { kind: 'unavailable' };
     const scopes = tools.includes('lark-cli') ? [...new Set(args.scopes ?? [])].sort() : [];
-    const key = JSON.stringify([args.botConfig.larkAppId, who, tools, scopes]);
+    const hostedSource = hostedTurnGrantSourceFor(args.botConfig, args.sessionId, args.turnId);
+    if (hostedSource === null) return unavailable('hosted turn source unavailable');
+    const key = JSON.stringify([args.botConfig.larkAppId, who, tools, scopes, hostedSource?.turnGrantId ?? null]);
     const now = d.now();
     const hit = recent.get(key);
     if (hit && now - hit.at < LINK_RESEND_MS) return asRepeat(hit.answer);
@@ -116,6 +134,7 @@ export async function askPlatformToAuthorize(
     const shared = inFlight.get(key);
     if (shared) {
       const result = asRepeat(await shared);
+      if(!callerAllowed(args))return{kind:'unavailable',guardRefused:true};
       if (result.kind === 'unavailable' && result.guardRefused) {
         // The owner became invalid while resolving the person. That says
         // nothing about this caller: let valid joiners start or share a new
@@ -126,7 +145,7 @@ export async function askPlatformToAuthorize(
       return result;
     }
     let dispatched=false;
-    const pending = withHardTimeout(signal => ask({...args,isCurrent:()=>!signal.aborted && callerAllowed(args)}, tools, scopes, d,
+    const pending = withHardTimeout(signal => ask({...args,isCurrent:()=>!signal.aborted && callerAllowed(args)}, tools, scopes, hostedSource, d,
       ()=>{dispatched=true;}), ASK_TIMEOUT_MS)
       .catch(() => unavailable(`no answer within ${ASK_TIMEOUT_MS}ms`,dispatched));
     inFlight.set(key, pending);
@@ -141,7 +160,8 @@ export async function askPlatformToAuthorize(
 }
 
 async function ask(
-  args: PlatformAuthorizationRequestArgs, tools: TriggerUserAuthTool[], scopes: string[], d: Deps,onDispatch:()=>void,
+  args: PlatformAuthorizationRequestArgs, tools: TriggerUserAuthTool[], scopes: string[],
+  hostedSource: CredentialRequest['hostedTurn'] | null, d: Deps,onDispatch:()=>void,
 ): Promise<PlatformAuthorizationRequestResult> {
   const unionId = args.unionId ?? (args.openId ? await d.unionIdFor(args.botConfig.larkAppId, args.openId) : null);
   if (!unionId) return unavailable('sender union_id unresolved');
@@ -152,18 +172,38 @@ async function ask(
   if (liveTools.length !== tools.length || liveTools.some((tool, index) => tool !== tools[index])) {
     return { kind: 'unavailable' };
   }
+  const bindingKey=activePlatformCredentialBindingKey(),epoch=readCliAuthEpoch(args.openId??''),unionEpoch=readCliAuthEpoch(unionId);
   onDispatch();
   const result = await d.request({
     unionId, appId: args.botConfig.larkAppId, tools,
     ...(scopes.length ? { scopes } : {}),
+    ...(args.sessionId ? { sessionId: args.sessionId } : {}),
+    ...(args.turnId ? { turnId: args.turnId } : {}),
+    ...(args.botConfig.larkTransport?.mode === 'hosted' ? { platformUrl: args.botConfig.larkTransport.platformUrl } : {}),
+    ...(hostedSource ? { hostedTurn: hostedSource } : {}),
   });
   if (result.ok) {
+    const metadata: CredentialRequestMetadata = {
+      ...(result.requestId ? { requestId: result.requestId } : {}),
+      ...(result.expiresAt !== undefined ? { expiresAt: result.expiresAt } : {}),
+      ...(result.turnGrantId ? { turnGrantId: result.turnGrantId } : {}),
+      ...(result.hostedTurn ? { hostedTurn: result.hostedTurn } : {}),
+    };
     switch (result.status) {
-      case 'sent': return { kind: 'sent', deduped: result.deduped };
-      case 'ready': return { kind: 'ready' };
+      case 'sent': return { kind: 'sent', deduped: result.deduped, ...metadata };
+      case 'ready': {
+        if(!callerAllowed(args))return{kind:'unavailable',guardRefused:true};
+        const now=d.now();
+        if(bindingKey&&bindingKey===activePlatformCredentialBindingKey()&&epoch===readCliAuthEpoch(args.openId??'')&&unionEpoch===readCliAuthEpoch(unionId)){
+          const receipt:PlatformAuthorizationReadyReceipt={appId:args.botConfig.larkAppId,openId:args.openId,unionId,tools,scopes,
+            bindingKey,epoch,unionEpoch,issuedAt:now,expiresAt:Math.min(now+5*60_000,result.expiresAt??Infinity)};
+          for(const observer of readyObservers)try{observer(receipt);}catch{/* optional host checkpoint recording must not change provider response */}
+        }
+        return { kind: 'ready', ...metadata };
+      }
       case 'undeliverable':
         logger.warn(`[platform-auth] platform could not deliver the authorization card: ${result.detail}`);
-        return { kind: 'undeliverable' };
+        return { kind: 'undeliverable', ...metadata };
     }
   }
   switch (result.reason) {

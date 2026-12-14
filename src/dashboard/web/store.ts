@@ -78,6 +78,34 @@ export function contentSearchForQuery(
   return normalized && snapshot?.query === normalized ? snapshot : undefined;
 }
 
+/** Merge a `session.update` patch onto a cached row, removing optional live
+ *  fields (`credits`, `contextUsage`, `runtimeMode`, `qoderAvailableCommands`)
+ *  cleanly when a patch sends explicit clear markers (`null`/`undefined`) so
+ *  stale values never linger across a session switch/reset. */
+export function mergeSessionUpdatePatch(
+  cur: Session,
+  patch: Record<string, unknown> | null | undefined,
+): Session {
+  if (!patch || typeof patch !== 'object') return cur;
+  const next: Session = { ...cur, ...patch };
+  if (Object.prototype.hasOwnProperty.call(patch, 'credits') && (patch.credits === null || patch.credits === undefined)) {
+    delete next.credits;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'contextUsage') && (patch.contextUsage === null || patch.contextUsage === undefined)) {
+    delete next.contextUsage;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'runtimeMode') && (patch.runtimeMode === null || patch.runtimeMode === undefined)) {
+    delete next.runtimeMode;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'qoderModeBypassBlocked') && (patch.qoderModeBypassBlocked === null || patch.qoderModeBypassBlocked === undefined)) {
+    delete next.qoderModeBypassBlocked;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'qoderAvailableCommands') && (patch.qoderAvailableCommands === null || patch.qoderAvailableCommands === undefined)) {
+    delete next.qoderAvailableCommands;
+  }
+  return next;
+}
+
 export class Store {
   constructor(private readonly request: (path: string) => Promise<Response> = path => fetch(path)) {}
   sessions = new Map<string, Session>();
@@ -127,6 +155,23 @@ export class Store {
   // Run history is intentionally not part of Schedule rows. The schedules page
   // uses this narrow signal to refresh its task-local, read-only log preview.
   private scheduleRunLogListeners = new Set<(taskId?: string) => void>();
+  private scheduleObservationSeq = 0;
+  private scheduleObservations = new Map<string, number>();
+
+  /** Local observation generation used to stop a delayed mutation response from
+   * overwriting any newer SSE/snapshot/delete observation for the same task. */
+  scheduleVersion(id: string): number {
+    return this.scheduleObservations.get(id) ?? 0;
+  }
+
+  private noteScheduleObservation(id: string): void {
+    this.scheduleObservations.set(id, ++this.scheduleObservationSeq);
+  }
+
+  private noteScheduleSnapshot(schedules: Schedule[] | null): void {
+    for (const id of this.scheduleObservations.keys()) this.noteScheduleObservation(id);
+    for (const schedule of schedules ?? []) this.noteScheduleObservation(schedule.id);
+  }
 
   setScheduleTimeZone(tz: string) {
     if (typeof tz === 'string' && tz && this.scheduleTimeZone !== tz) {
@@ -143,6 +188,7 @@ export class Store {
   replaceSnapshot(rows: Session[], schedules: Schedule[] | null, scheduleTimeZone?: string,
     history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[] }) {
     this.replaceSessionRows(rows, history);
+    this.noteScheduleSnapshot(schedules);
     this.schedules.clear();
     for (const schedule of schedules ?? []) this.schedules.set(schedule.id, schedule);
     this.schedulesAvailable = schedules !== null;
@@ -162,6 +208,7 @@ export class Store {
   }
 
   replaceSchedulesSnapshot(schedules: Schedule[] | null, timezone?: string) {
+    this.noteScheduleSnapshot(schedules);
     this.schedules.clear();
     for (const schedule of schedules ?? []) this.schedules.set(schedule.id, schedule);
     this.schedulesAvailable = schedules !== null;
@@ -169,6 +216,19 @@ export class Store {
     if (timezone) this.scheduleTimeZone = timezone;
     this.emit();
     if (schedules !== null) for (const fn of this.scheduleRunLogListeners) fn();
+  }
+
+  /** Install the authoritative composed row returned by a successful schedule
+   * mutation only if no newer observation arrived after `expectedVersion`. */
+  upsertSchedule(schedule: Schedule, expectedVersion?: number): boolean {
+    if (!schedule || typeof schedule.id !== 'string' || !schedule.id
+      || expectedVersion !== undefined && this.scheduleVersion(schedule.id) !== expectedVersion) return false;
+    this.schedules.set(schedule.id, schedule);
+    this.noteScheduleObservation(schedule.id);
+    this.schedulesAvailable = true;
+    this.schedulesReady = true;
+    this.emit();
+    return true;
   }
 
   private replaceSessionRows(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[] }) {
@@ -378,23 +438,28 @@ export class Store {
       this.sessions.set(body.session.sessionId, body.session);
     } else if (type === 'session.update') {
       const cur = this.sessions.get(body.sessionId);
-      if (cur) this.sessions.set(body.sessionId, { ...cur, ...body.patch });
+      if (cur) this.sessions.set(body.sessionId, mergeSessionUpdatePatch(cur, body.patch));
     } else if (type === 'session.exited') {
       const cur = this.sessions.get(body.sessionId);
       if (cur) {
-        this.sessions.set(body.sessionId, {
-          ...cur,
+        this.sessions.set(body.sessionId, mergeSessionUpdatePatch(cur, {
           status: 'closed',
           queuedActivationPending: null,
           queuedActivationTailCount: null,
-        });
+          runtimeMode: null,
+          qoderModeBypassBlocked: null,
+          qoderAvailableCommands: null,
+        }));
       }
     } else if (type === 'schedule.created') {
+      this.noteScheduleObservation(body.schedule.id);
       this.schedules.set(body.schedule.id, body.schedule);
     } else if (type === 'schedule.updated') {
+      this.noteScheduleObservation(body.id);
       const cur = this.schedules.get(body.id);
       if (cur) this.schedules.set(body.id, { ...cur, ...body.patch });
     } else if (type === 'schedule.deleted') {
+      this.noteScheduleObservation(body.id);
       this.schedules.delete(body.id);
     } else if (type === 'schedule.fired') {
       if (typeof body?.id === 'string') {

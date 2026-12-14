@@ -1310,7 +1310,7 @@ function renderPostCodeBlock(node: any): string {
   const lang = normalizeFenceLanguage(node.language ?? node.lang);
   const longestFence = Math.max(2, ...[...code.matchAll(/`+/g)].map(m => m[0].length));
   const fence = '`'.repeat(longestFence + 1);
-  return `\n${fence}${lang}\n${code}\n${fence}\n`;
+  return `${fence}${lang}\n${code}\n${fence}`;
 }
 
 function renderPostNode(node: any, numberer?: ImgNumberer, onMentionName?: (name: string) => void): string {
@@ -1327,7 +1327,7 @@ function renderPostNode(node: any, numberer?: ImgNumberer, onMentionName?: (name
     if (typeof node.user_name === 'string' && node.user_name.trim()) onMentionName?.(node.user_name);
     return `@${node.user_name ?? 'unknown'}`;
   }
-  if (node.tag === 'code_block') return renderPostCodeBlock(node);
+  if (node.tag === 'code_block') return `\n${renderPostCodeBlock(node)}\n`;
   if (node.tag === 'media') {
     const resource = mediaResource(node);
     return resource ? resourcePlaceholder(resource, numberer) : '[视频]';
@@ -1345,8 +1345,24 @@ function renderPostNode(node: any, numberer?: ImgNumberer, onMentionName?: (name
   return '';
 }
 
-function joinPostNodeText(parts: string[]): string {
-  return parts.join('').replace(/\n{3,}/g, '\n\n').trim();
+function joinPostNodeText(nodes: any[], render: (node: any) => string): string {
+  const rendered = nodes.map(node => (node?.tag === 'code_block'
+    ? { code: renderPostCodeBlock(node) }
+    : { text: render(node) }));
+  // Collapse extra blank lines in prose only: a code block keeps the blank
+  // lines the sender typed. A fenced block starts and ends with backticks, so
+  // no newline run spans one.
+  let out = '';
+  let prose = '';
+  for (const part of rendered) {
+    if (!('code' in part)) {
+      prose += part.text;
+      continue;
+    }
+    out += `${prose}\n`.replace(/\n{3,}/g, '\n\n') + part.code;
+    prose = '\n';
+  }
+  return (out + prose.replace(/\n{3,}/g, '\n\n')).trim();
 }
 
 /** Placeholder for inbound voice messages. The daemon's audio-transcribe hook
@@ -1363,8 +1379,8 @@ export function extractAuthoredMessageText(msgType: string, rawContent: string, 
   const { title, content } = resolvePostBody(JSON.parse(rawContent));
   const body = content.map(paragraph => {
     const nodes = Array.isArray(paragraph) ? paragraph : [paragraph];
-    return joinPostNodeText(nodes.filter(node => !['img', 'image', 'file', 'media', 'audio'].includes(node?.tag))
-      .map(node => renderPostNode(node)));
+    return joinPostNodeText(nodes.filter(node => !['img', 'image', 'file', 'media', 'audio'].includes(node?.tag)),
+      renderPostNode);
   }).filter(Boolean).join('\n');
   return title ? `${title}\n${body}` : body;
 }
@@ -1384,7 +1400,7 @@ function extractTextContent(msgType: string, rawContent: string, mentions?: RawE
       const body = content
         .map((paragraph: any[]) => {
           const nodes = Array.isArray(paragraph) ? paragraph : [paragraph];
-          return joinPostNodeText(nodes.map((node: any) => renderPostNode(node, numberer, onMentionName)));
+          return joinPostNodeText(nodes, node => renderPostNode(node, numberer, onMentionName));
         })
         .filter(Boolean)
         .join('\n');
@@ -2001,6 +2017,16 @@ const RESOLVED_TEXT_KEY = '__botmux_card_text__';
 /** Renderer-produced names surviving beside the merged card text. */
 const RESOLVED_MENTION_NAMES_KEY = '__botmux_card_mention_names__';
 
+export function hasResolvedCardText(content: unknown): boolean {
+  if (typeof content !== 'string' || !content.includes(RESOLVED_TEXT_KEY)) return false;
+  try {
+    const parsed = JSON.parse(content);
+    return typeof parsed?.[RESOLVED_TEXT_KEY] === 'string';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Marker for sub-cards Lark renders only client-side (collapsible panels,
  * lazy "展开" sections). Neither `im.message.get` representation returns their
@@ -2301,6 +2327,8 @@ const BOTMUX_INTERNAL_CARD_ACTIONS: ReadonlySet<string> = new Set([
   // tmux upgrade owner card
   'tmux_upgrade_run', 'tmux_upgrade_switch_now', 'tmux_upgrade_switch_idle',
   'tmux_upgrade_switch_idle_cancel', 'tmux_upgrade_noop',
+  // host CLI runtime upgrade owner card
+  'cli_runtime_upgrade_run',
 ]);
 
 /** True when the button is one of botmux's own callback buttons. Primary

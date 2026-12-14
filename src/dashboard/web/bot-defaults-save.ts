@@ -31,10 +31,13 @@ const CONFIG_INVARIANT_TEXT_KEYS: Record<string, string> = {
   invalid_sandbox_network_policy: 'botDefaults.networkPolicyStoredInvalid',
   zero_prompt_unsupported: 'botDefaults.promptInjectionUnsupportedScratch',
   reply_delivery_unsupported: 'botDefaults.replyDeliverySaveUnsupported',
+  codex_config_home_conflict: 'botDefaults.codexConfigHomeConflict',
   invalid_receivedReactionEmoji: 'reactionEmoji.invalid',
   invalid_doneReactionEmoji: 'reactionEmoji.invalid',
   read_isolation_active_sessions: 'botDefaults.readIsolationClearActiveSessions',
   read_isolation_teardown_unverified: 'botDefaults.readIsolationClearTeardownUnverified',
+  invalid_qoder_permission_mode: 'botDefaults.qoderPermissionModeInvalid',
+  qoder_permission_mode_blocked_by_disable_cli_bypass: 'botDefaults.qoderPermissionModeBypassDisabledNote',
 };
 
 /** {@link responseErrorText}, with known config-invariant codes translated. */

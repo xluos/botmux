@@ -1389,6 +1389,13 @@ describe('codex buildArgs', () => {
 describe('codex-app buildArgs', () => {
   const adapter = createCodexAppAdapter('/usr/bin/codex');
 
+  it('forwards the no-bypass policy to the runner without changing the default', () => {
+    expect(adapter.buildArgs({ sessionId: 'sid', resume: false, disableCliBypass: true }))
+      .toContain('--disable-cli-bypass');
+    expect(adapter.buildArgs({ sessionId: 'sid', resume: false }))
+      .not.toContain('--disable-cli-bypass');
+  });
+
   it('spawns the node runner and passes the Codex binary', () => {
     const args = adapter.buildArgs({ sessionId: 'sess-app', resume: false, workingDir: '/repo/root' });
     expect(adapter.resolvedBin).toBe(process.execPath);
@@ -4848,7 +4855,7 @@ describe('grok buildArgs', () => {
   });
 
   it('surfaces curated model choices for setup', () => {
-    expect(adapter.modelChoices).toEqual(['grok-4.6', 'grok-4.5']);
+    expect(adapter.modelChoices).toEqual(['grok-4.7', 'grok-4.7-build-fast', 'grok-4.6', 'grok-4.5']);
   });
 
   it('passes --reasoning-effort when configured', () => {

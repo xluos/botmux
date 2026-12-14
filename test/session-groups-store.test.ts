@@ -343,6 +343,52 @@ describe('resolveOneShotCommand (PR review: full buildWrappedLaunch parity)', ()
       argv: ['/custom/bin/omp', '-p'],
     });
   });
+
+  it('supports qodercli in ONE_SHOT_ARGV with tools disabled, no persistence, dont_ask, and -- separator before prompt', () => {
+    const argv = ONE_SHOT_ARGV.qodercli;
+    expect(argv).toEqual([
+      'qodercli', '--permission-mode', 'dont_ask', '--tools', '', '--no-session-persistence', '-p', '--',
+    ]);
+    // Variadic `--tools <tools...>` must be separated from the appended prompt by `-p` / `--`.
+    expect(argv.indexOf('--tools')).toBeLessThan(argv.indexOf('-p'));
+    expect(argv.at(-1)).toBe('--');
+    expect(resolveOneShotCommand({}, argv)).toEqual({ argv });
+    expect(resolveOneShotCommand({ cliPathOverride: '/custom/bin/qodercli' }, argv)).toEqual({
+      argv: ['/custom/bin/qodercli', '--permission-mode', 'dont_ask', '--tools', '', '--no-session-persistence', '-p', '--'],
+    });
+  });
+
+  it('supports atomcode in ONE_SHOT_ARGV with ephemeral, no-tools, no-telemetry, dev, and trailing -p for prompt value', () => {
+    const argv = ONE_SHOT_ARGV.atomcode;
+    expect(argv).toEqual([
+      'atomcode', '--ephemeral', '--no-tools', '--no-telemetry', '--dev', '-p',
+    ]);
+    // `-p, --prompt <PROMPT>` consumes the next arg, so `-p` must be last in the template.
+    expect(argv.at(-1)).toBe('-p');
+    expect(resolveOneShotCommand({}, argv)).toEqual({ argv });
+    expect(resolveOneShotCommand({ cliPathOverride: '/custom/bin/atomcode' }, argv)).toEqual({
+      argv: ['/custom/bin/atomcode', '--ephemeral', '--no-tools', '--no-telemetry', '--dev', '-p'],
+    });
+  });
+
+  it('supports opencode2, codebuddy, and codex-app in ONE_SHOT_ARGV', () => {
+    expect(ONE_SHOT_ARGV.opencode2).toEqual(['opencode2', 'run']);
+    expect(resolveOneShotCommand({ cliPathOverride: '/custom/bin/opencode2' }, ONE_SHOT_ARGV.opencode2)).toEqual({
+      argv: ['/custom/bin/opencode2', 'run'],
+    });
+
+    const codebuddyArgv = ONE_SHOT_ARGV.codebuddy;
+    expect(codebuddyArgv).toEqual(['codebuddy', '-p', '--tools', '', '--']);
+    expect(codebuddyArgv.at(-1)).toBe('--');
+    expect(resolveOneShotCommand({ cliPathOverride: '/custom/bin/codebuddy' }, codebuddyArgv)).toEqual({
+      argv: ['/custom/bin/codebuddy', '-p', '--tools', '', '--'],
+    });
+
+    expect(ONE_SHOT_ARGV['codex-app']).toEqual(['codex', 'exec', '--skip-git-repo-check']);
+    expect(resolveOneShotCommand({ cliPathOverride: '/custom/bin/codex' }, ONE_SHOT_ARGV['codex-app'])).toEqual({
+      argv: ['/custom/bin/codex', 'exec', '--skip-git-repo-check'],
+    });
+  });
 });
 
 describe('buildTitlePrompt', () => {
@@ -441,6 +487,24 @@ describe('oneShotTitleAllowed (/g auto title runs on the host)', () => {
     expect(oneShotTitleAllowed({ cliId: 'claude-code', credentialsSourceDir: '  ' })).toBe(true);
   });
 
+  it('disables the host one-shot title when a runtime plugin is the execution layer', () => {
+    const prev = process.env.BOTMUX_RUNTIME_PLUGIN;
+    delete process.env.BOTMUX_RUNTIME_PLUGIN;
+    try {
+      expect(oneShotTitleAllowed({ cliId: 'codex', sandbox: 'off' })).toBe(true);
+      process.env.BOTMUX_RUNTIME_PLUGIN = '/opt/hooks/sandbox.mjs';
+      expect(oneShotTitleAllowed({ cliId: 'codex', sandbox: 'off' })).toBe(false);
+      // Blank/whitespace and "off" resolve to disabled.
+      process.env.BOTMUX_RUNTIME_PLUGIN = '   ';
+      expect(oneShotTitleAllowed({ cliId: 'codex', sandbox: 'off' })).toBe(true);
+      process.env.BOTMUX_RUNTIME_PLUGIN = 'off';
+      expect(oneShotTitleAllowed({ cliId: 'codex', sandbox: 'off' })).toBe(true);
+    } finally {
+      if (prev === undefined) delete process.env.BOTMUX_RUNTIME_PLUGIN;
+      else process.env.BOTMUX_RUNTIME_PLUGIN = prev;
+    }
+  });
+
   it('refuses on a host with mandatory device-credential isolation', () => {
     expect(oneShotTitleAllowed({ cliId: 'claude-code' })).toBe(true);
     mkdirSync(join(home, '.botmux', 'device-auth'), { recursive: true });
@@ -476,6 +540,12 @@ describe('oneShotProfileEnv (cliConfigDir parity with the worker)', () => {
       CLAUDE_CONFIG_DIR: '/opt/claude-profile',
     });
     expect(oneShotProfileEnv({ cliId: 'claude-code' })).toEqual({});
-    expect(oneShotProfileEnv({ cliId: 'codex', cliConfigDir: '~/.codex-x' })).toEqual({});
+    expect(oneShotProfileEnv({ cliId: 'traex', cliConfigDir: '~/.trae-x' })).toEqual({});
+  });
+
+  it('carries the Codex home for one-shot requests', () => {
+    expect(oneShotProfileEnv({ cliId: 'codex', cliConfigDir: '~/.codex-x' })).toEqual({
+      CODEX_HOME: join(homedir(), '.codex-x'),
+    });
   });
 });

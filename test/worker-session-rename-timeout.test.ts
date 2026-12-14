@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { createTraexAdapter } from '../src/adapters/cli/traex.js';
+import { traexSessionRenameSurface } from '../src/adapters/cli/traex-footer.js';
 import { decideSessionRenameSettlement, shouldRecoverUnconfirmedSessionRename } from '../src/core/session-rename-settlement.js';
+import { IdleDetector } from '../src/utils/idle-detector.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 function renameTimerHarness(surface: 'settled' | 'unsubmitted' | 'occupied' | 'blocked' | 'unknown') {
@@ -264,6 +268,38 @@ describe('native rename confirmation hold cap', () => {
     expect(h.scope.idleDetector.adoptPromptReady).toHaveBeenCalledOnce();
   });
 
+  it('restores TRAE prompt readiness after a post-external-idle /rename instead of resurrecting Turn 1 working', async () => {
+    vi.useFakeTimers();
+    const detector = new IdleDetector(createTraexAdapter('/bin/traex'));
+    try {
+      // Turn 1 starts, TRAE reports OSC 7501 working, and the structured bridge
+      // closes Turn 1 via external idle before a done report arrives.
+      detector.reset({ inputCycle: true });
+      detector.observeProgramStatus({ state: 'working', app: 'traecli' });
+      expect(detector.programStatusHeldWorking()).toBe(true);
+      detector.fireIdle();
+      expect(detector.programStatusActive()).toBe(false);
+
+      // Automatic /rename begins a new inputCycle without emitting OSC 7501.
+      detector.reset({ inputCycle: true });
+      const h = renameTimerHarness('settled');
+      h.scope.idleDetector = detector;
+      h.scope.isPromptReady = false;
+      h.scope.reattachOpenTurnGate = false;
+      h.scope.sessionRenameRecorded = () => true;
+      h.arm();
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(h.scope.sessionRenamePhase).toBe('idle');
+      expect(detector.programStatusHeldBusy()).toBe(false);
+      expect(h.scope.isPromptReady).toBe(true);
+      expect(detector.isIdleNow()).toBe(true);
+      expect(h.scope.flushPending).toHaveBeenCalledOnce();
+    } finally {
+      detector.dispose();
+    }
+  });
+
   it('keeps holding a visible rename command after the cap and tells the user why', async () => {
     vi.useFakeTimers();
     const h = renameTimerHarness('unsubmitted');
@@ -279,6 +315,35 @@ describe('native rename confirmation hold cap', () => {
     expect(timeoutNotices[0]![0]).toEqual(expect.objectContaining({
       type: 'user_notify', turnId: 'turn',
     }));
+  });
+
+  it('never presses recovery Enter after a person changes the full-width @ back to a literal file mention', async () => {
+    vi.useFakeTimers();
+    const command = createTraexAdapter().buildSessionRenameCommand!('A、B @Bot');
+    const original = readFileSync(new URL('./fixtures/session-rename/traex-0.216.0-rename-left-in-composer.txt', import.meta.url), 'utf8');
+    const viewport = original.replace(/❯ \/rename .*/, '❯ /rename A/B @Bot');
+    expect(command).toBe('/rename A、B ＠Bot');
+
+    const h = renameTimerHarness('blocked');
+    h.scope.sessionRenameCommand = command;
+    h.scope.sessionRenameResubmitted = false;
+    h.scope.sessionRenameSurfaceSnapshotNow = () => ({
+      surface: traexSessionRenameSurface(viewport, command), fingerprint: viewport,
+    });
+    h.scope.backend = { write: vi.fn(() => true) };
+    h.scope.webTerminalInputWireDirty = () => false;
+    h.scope.commandLineWritesPending = 0;
+    h.scope.isFlushing = false;
+    h.scope.injectionFlushing = false;
+    h.scope.beginCliWriteCycle = vi.fn();
+    h.scope.resubmitSessionRename = loadWorkerFunction('resubmitSessionRename', h.scope);
+    h.arm();
+
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(h.scope.sessionRenamePhase).toBe('sent');
+    expect(h.scope.backend.write).not.toHaveBeenCalled();
+    expect(h.scope.flushPending).not.toHaveBeenCalled();
   });
 
   it('keeps an explicit dialog or draft blocked after the cap without manufacturing readiness', async () => {
