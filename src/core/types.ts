@@ -326,6 +326,14 @@ export interface DaemonSession {
    *  across parked prompt_ready recovery; only an untouched receipt may restore
    *  the previous state. A worker exit/refork makes this generation stale. */
   inPlaceRestartTurnTerminalPending?: { workerGeneration: number | undefined; attemptId: string };
+  /** Last confirmed TraeX home of the running CLI generation (memory-only,
+   *  never persisted). Updated only on confirmed spawn (`ready`) or correlated
+   *  `restart_result: succeeded`, never optimistically on restart IPC send. */
+  confirmedTraeHome?: string;
+  /** True when this live worker reattached to a pre-existing persistent CLI
+   *  without a prior confirmed home or worker attestation, so optimistic
+   *  `initConfig` env must not be projected as the surviving CLI's TRAE_HOME. */
+  persistentReattachUnconfirmedTraeHome?: boolean;
   /**
    * Unprovable launcher-env keys this worker generation was ever HANDED, kept as
    * a monotonically growing set for the life of the generation.
@@ -385,6 +393,14 @@ export interface DaemonSession {
   codexCapacityOverride?: { model: string; previousSpawnModelOverride?: string };
   /** Formerly pinned workers must also clear their effort launch snapshot. */
   modelPinCleared?: boolean;
+  /** In-memory only. Set when a respawn patch explicitly cleared the worker's
+   *  Antigravity effort because the final model was a `-thinking` id that rejects
+   *  --effort. The next patch for a model that supports effort again must
+   *  re-assert the durable row value once instead of returning the usual empty
+   *  patch (which would retain the cleared worker snapshot). Cleared on that
+   *  re-assertion. Antigravity has no terminal effort writeback, so the row is
+   *  the canonical value. */
+  antigravityEffortClearedForRespawn?: boolean;
   /** True while this session's worker sits in the crash-loop park state: its CLI
    *  is dead, a diagnostic shell is parked, and the NEXT message makes the worker
    *  respawn the CLI itself from its own `lastInitConfig` snapshot — a launch with
@@ -683,7 +699,7 @@ export interface DaemonSession {
   lastThinkingUpdate?: { entries: CotEntry[]; turnId: string; dispatchAttempt?: number; workerGeneration?: number };
   /** Ephemeral native gateway projection; never promotes an old worker/turn snapshot. */
   lastNativeGatewayGoal?: { goal: import('../services/native-goal-state.js').NativeGoalState | null; turnId: string; dispatchAttempt?: number; workerGeneration: number };
-  /** Bounded per-turn admission times for optional reply timing; not restored or guessed. */
+  /** Bounded per-turn admission times for reply timing and Codex task progress. */
   turnReceivedAtMs?: Map<string, number>;
   /** Native write observations, scoped to the worker generation and exact attempt. */
   replyExecutionStarts?: Map<string, {
@@ -1367,8 +1383,8 @@ export interface DaemonSession {
     resolve: (text: string) => void;
     reject?: (err: Error) => void;
     createdAt?: number;
-    /** Duty turns arm their response budget when the worker actually starts
-     *  them, not while they sit behind another turn in the queue. */
+    /** Mark a duty turn active when its worker starts. Only synchronous callers
+     *  with a deadline also start a response timer. */
     start?: () => void;
     started?: boolean;
     /** The synchronous caller timed out, but the exact duty turn is still live;
