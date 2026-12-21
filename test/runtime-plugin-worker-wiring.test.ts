@@ -144,6 +144,36 @@ describe('runtime plugin persistent-pane wiring', () => {
     expect(hookBlock).toContain("effectiveBackendType !== 'pty' && effectiveBackendType !== 'tmux'");
   });
 
+  // 源码结构护栏(K2)：beforeAgentSpawn 在巨型 spawn 闭包内执行，无法直接驱动真实钩子；
+  // 叶子发现的行为由 find-launched-cli-pid 的 VM 用例覆盖。这里守住两段无 seam 的接线：
+  // 必须保存钩子前的原 cliId/argv，并且只在 argv 真被改写的冷启动启用外部包装器叶子认证。
+  // reattach 只有插件指纹、没有本次进程身份，不能仅凭同 comm 换根。
+  it('records the pre-hook CLI target and gates leaf attestation on an actual argv rewrite', () => {
+    const capture = worker.indexOf('const runtimeHookLaunch = {');
+    const rewrite = worker.indexOf('runtimePluginRewrittenLaunch = {');
+    expect(capture).toBeGreaterThan(-1);
+    expect(rewrite).toBeGreaterThan(capture);
+    const captureBlock = worker.slice(capture, rewrite + 420);
+    expect(captureBlock).toContain('bin: spawnBin');
+    expect(captureBlock).toContain('args: [...spawnArgs]');
+    expect(captureBlock).toContain('cliId: effectiveCliId');
+    expect(captureBlock).toContain('runtimeHookLaunch.bin !== spawnBin');
+    expect(captureBlock).toContain('runtimeHookLaunch.args.some(');
+
+    const leafGate = worker.indexOf('const runtimePluginLeafCliId =');
+    expect(leafGate).toBeGreaterThan(rewrite);
+    const activeGate = worker.indexOf('const runtimePluginLeafActive =');
+    const activeExpression = worker.slice(activeGate, activeGate + 400);
+    expect(activeExpression).toContain('!actuallyReattachedPersistent && runtimePluginRewrittenLaunch !== undefined');
+    const gateExpression = worker.slice(leafGate, worker.indexOf('const generation =', leafGate));
+    expect(gateExpression).toContain('runtimePluginRewrittenLaunch!.cliId');
+    expect(worker).toContain('sandboxRequested || credentialOnlyBwrap || runtimePluginLeafCliId');
+    expect(worker).toContain('|| runtimePluginLeafActive');
+    expect(worker).toContain('rejectAmbiguousMatches: runtimePluginLeaf');
+    expect(worker).toContain('expectedCliProcStart: procStart');
+    expect(worker).toContain('procStart !== leafProcStart');
+  });
+
   // 源码结构护栏(K2)：钩子 30s 超时拒绝可能与关闭/代次取代交叠；该拒绝必须归一为
   // CliSpawnSupersededError，而不是走致命错误卡片/退出。闭包内分支无行为 seam。
   it('normalizes a hook rejection that races close or a newer generation to superseded', () => {
@@ -237,9 +267,15 @@ describe('runtime plugin persistent-pane wiring', () => {
     const stamp = worker.indexOf("if (antigravityForceFileToken) childEnv[ANTIGRAVITY_FORCE_FILE_TOKEN_ENV] = '1';");
     expect(stamp).toBeGreaterThan(-1);
     expect(stamp).toBeLessThan(hook);
+    // The force-file switch is composed into the requiredEnv map (alongside the
+    // frozen shared-server HOME) before the planner, and that map is passed as
+    // requiredEnv so the freeze re-asserts it after an allowlist runtime plugin.
+    const requiredDecl = worker.indexOf('const requiredSpawnEnv = {');
+    expect(requiredDecl).toBeGreaterThan(-1);
+    const requiredBlock = worker.slice(requiredDecl, requiredDecl + 500);
+    expect(requiredBlock).toContain('[ANTIGRAVITY_FORCE_FILE_TOKEN_ENV]: \'1\'');
     const plan = worker.indexOf('const spawnEnvPlan = planChildSpawnEnv(');
     const planBlock = worker.slice(plan, plan + 1400);
-    expect(planBlock).toContain('requiredEnv: antigravityForceFileToken');
-    expect(planBlock).toContain('[ANTIGRAVITY_FORCE_FILE_TOKEN_ENV]: \'1\'');
+    expect(planBlock).toContain('requiredEnv: Object.keys(requiredSpawnEnv)');
   });
 });

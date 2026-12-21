@@ -24,6 +24,7 @@ const PNG_B64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7, 
 
 let dir: string;
 let steward: StewardConfig | undefined;
+let ownerSendPluginIds: readonly string[];
 let locale: 'zh' | 'en';
 let delivered: Array<Parameters<DecisionBoardServiceDeps['deliver']>[0]>;
 let deliverImpl: DecisionBoardServiceDeps['deliver'];
@@ -39,6 +40,7 @@ let service: DecisionBoardService;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'decision-board-svc-'));
   steward = { enabled: true, chatId: 'oc_steward' };
+  ownerSendPluginIds = [];
   locale = 'zh';
   delivered = [];
   deliverImpl = async input => { delivered.push(input); return { sessionId: 'sess-steward' }; };
@@ -56,6 +58,7 @@ beforeEach(() => {
     dashboardOrigin: () => dashboardOrigin,
     ownerOpenId: () => 'ou_owner',
     ownerName: async () => '主人',
+    ownerSendMcpPluginIds: () => ownerSendPluginIds,
     timeZone: () => 'UTC',
     batchAttachmentsDir: batchId => join(dir, 'attachments', `board-${batchId}`),
     banner: input => bannerImpl(input),
@@ -76,6 +79,45 @@ async function addDecideItem(title = 'PR #1 合不合') {
   }, { sessionId: 'sess-1' }) as { item: { seq: number; rev: number } };
   return res.item;
 }
+
+it('每次 guide 都重新读取用户桥与签名配置，预置和生效预览保持一致', () => {
+  const initial = service.guide();
+  expect(initial.effective).not.toContain('open-lark');
+  expect(initial.effective).not.toContain('ownerSendSignature');
+
+  ownerSendPluginIds = ['open-lark'];
+  steward = { enabled: true, chatId: 'oc_steward', ownerSendSignature: '-- Owner' };
+  const openLark = service.guide();
+  for (const text of [openLark.effective, openLark.preset]) {
+    expect(text).toContain('open-lark');
+    expect(text).toContain('ownerSendSignature');
+    expect(text).toContain('-- Owner');
+  }
+
+  ownerSendPluginIds = ['larkagentx'];
+  const custom = service.guide();
+  expect(custom.effective).toContain('larkagentx');
+  expect(custom.effective).not.toContain('`open-lark`');
+});
+
+it('entry 模式也保留同一份用户桥规则，不让 effective 与 preset 分叉', () => {
+  ownerSendPluginIds = ['open-lark'];
+  steward = {
+    enabled: true,
+    chatId: 'oc_steward',
+    dispatchChatId: 'oc_dispatch',
+    workerBot: 'cli_worker',
+    ownerSendSignature: '-- {{owner}} / $&',
+  };
+  const { effective, preset } = service.guide();
+  for (const text of [effective, preset]) {
+    expect(text).toContain('open-lark');
+    expect(text).toContain(JSON.stringify('-- {{owner}} / $&'));
+  }
+  expect(effective).toContain('## 用户桥发消息');
+  expect(effective).not.toContain('## 推进\n');
+  expect(effective).not.toContain('未设置的变量：');
+});
 
 describe('board sync hook native mutation', () => {
   it('checks the current opt-in before opening the board and restricts exact target links', async () => {
@@ -1469,5 +1511,26 @@ describe('事项关联群', () => {
     // 没有群时原因照常带出。
     await cli({ action: 'add', title: 'n', noChat: '只有 issue' });
     expect(service.detail(2, 'owner').item.noChatReason).toBe('只有 issue');
+  });
+
+  it('list --json 的 decide 投影带 progress 和渲染后的 thread 链接：入口日报可直接取进展与话题链接', async () => {
+    await cli({ action: 'add', title: 'owner 要选 A/B', fields: { question: '选哪个？' }, options: ['A=做法一', 'B=做法二'], links: ['thread=oc_dispatch/omt_topic'] });
+    await cli({ action: 'set', ref: '1', fields: { state: 'decide', progress: '已给 A/B 两案，等 owner 拍板' } });
+
+    const decide = await cli({ action: 'list', view: 'decide' });
+    expect(decide.items).toHaveLength(1);
+    expect(decide.items[0]).toMatchObject({ seq: 1, state: 'decide', progress: '已给 A/B 两案，等 owner 拍板' });
+    // itemLinks 只给 Dashboard URL；list 投影还必须带 renderLinks 的真实飞书 thread URL。
+    const threadLink = decide.items[0].links?.find((l: { kind: string }) => l.kind === 'thread');
+    expect(threadLink).toBeTruthy();
+    expect(threadLink.url).toContain('thread/open');
+    expect(threadLink.url).toContain('omt_topic');
+    // decide/accept 不在 active 视图：前置 active 巡检补不上这段进展/链接。
+    const active = await cli({ action: 'list', view: 'active' });
+    expect(active.items).toHaveLength(0);
+    // show 同口径带进展与渲染链接。
+    const shown = await cli({ action: 'show', ref: '1' });
+    expect(shown.item).toMatchObject({ progress: '已给 A/B 两案，等 owner 拍板' });
+    expect(shown.links[0]).toMatchObject({ kind: 'thread', url: expect.stringContaining('thread/open') });
   });
 });

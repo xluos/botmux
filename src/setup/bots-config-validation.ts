@@ -11,6 +11,7 @@ import { normalizeCodexBrowserConfig } from '../core/codex-browser-config.js';
 import { normalizeEnvPolicy } from '../core/env-policy.js';
 import { normalizeExistingAppServerConfig } from '../core/existing-app-server.js';
 import { parseSandboxNetworkPolicy } from '../core/sandbox-network-policy.js';
+import { isProtectedResultToolsConfig } from '../core/plugins/mcp/protected-result-policy.js';
 import { normalizeCredentialsSourceDir } from '../services/cli-credential-source.js';
 import { normalizeClaudeCodeBotConfig } from '../services/claude-mcp-isolation-policy.js';
 import { normalizeCodexInstancePool, validateCodexInstanceRoster } from '../services/codex-instance-pool.js';
@@ -20,13 +21,16 @@ import { normalizeFeedbackPresentation } from '../services/feedback-presentation
 import { parseGroupCreationDefaults } from '../services/group-creation-options.js';
 import { parseInviteConfig } from '../services/invite-config.js';
 import { normalizeNoProgressNotifyPolicy } from '../services/no-progress-notify-policy.js';
+import { normalizeTurnInactivityTimeoutMs } from '../services/turn-inactivity-watchdog.js';
 import { normalizeOncallGroupPolicy } from '../services/oncall-group-policy.js';
 import { parseTriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import { normalizeVcMeetingListenerPolicy } from '../services/vc-meeting-listener-policy.js';
 import { isQoderPermissionModeAllowed, normalizeQoderPermissionMode } from '../services/qoder-permission-mode.js';
 import { isLocalBotId } from './local-bot.js';
+import { isBotEntryDisabled } from '../core/bot-entry-disabled.js';
 import { normalizeLarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 import { parseLarkTransportConfig } from '../im/lark/hosted/transport-config.js';
+import { antigravityTransport } from '../services/antigravity-transport.js';
 
 export type BotConfigValidationResult =
   | { ok: true; count: number }
@@ -69,11 +73,18 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
         return { ok: false, message: `bots.json entry ${i} must be an object` };
       }
 
-      const codexInstancePool = normalizeCodexInstancePool(entry.codexInstancePool, entry);
-
       if (typeof entry.larkAppId !== 'string' || entry.larkAppId.trim().length === 0) {
         return { ok: false, message: `bots.json entry ${i} is missing larkAppId` };
       }
+      if (entry.disabled !== undefined && typeof entry.disabled !== 'boolean') {
+        return { ok: false, message: `bots.json entry ${i} has invalid disabled (must be a boolean)` };
+      }
+      // A disabled row is only a reserved slot now. It must not block the rest
+      // of the fleet because its old secret / CLI / transport config has since
+      // gone stale; the exact daemon loader refuses to launch it anyway.
+      if (isBotEntryDisabled(entry)) continue;
+
+      const codexInstancePool = normalizeCodexInstancePool(entry.codexInstancePool, entry);
 
       if (entry.mojo !== undefined) {
         const normalizedMojo = normalizeMojoConfig(entry.mojo);
@@ -188,12 +199,8 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
         throw new Error(`Bot config [${i}]: protectedResults must be true or false`);
       }
       if (entry.protectedResultTools !== undefined) {
-        if (entry.protectedResults !== true || !entry.protectedResultTools
-          || typeof entry.protectedResultTools !== 'object' || Array.isArray(entry.protectedResultTools)
-          || Object.entries(entry.protectedResultTools).some(([pluginId, tools]) =>
-            !/^[a-z0-9][a-z0-9-]{0,99}$/.test(pluginId) || !Array.isArray(tools) || !tools.length
-            || tools.some(tool => typeof tool !== 'string' || !/^[A-Za-z0-9_.-]{1,200}$/.test(tool)))) {
-          throw new Error(`Bot config [${i}]: protectedResultTools requires protectedResults and explicit plugin tool names`);
+        if (entry.protectedResults !== true || !isProtectedResultToolsConfig(entry.protectedResultTools)) {
+          throw new Error(`Bot config [${i}]: protectedResultTools requires protectedResults and valid legacy tool lists or protected plugin declarations`);
         }
       }
       if (entry.autoApprovePermissionRequests != null && typeof entry.autoApprovePermissionRequests !== 'boolean') {
@@ -236,6 +243,7 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
       const existingAppServer = normalizeExistingAppServerConfig(
         entry.existingAppServer,
         `Bot config [${i}].existingAppServer`,
+        entryCliId,
       );
       parseTriggerUserAuthConfig(entry.triggerUserAuth);
       const codexBrowser = normalizeCodexBrowserConfig(
@@ -254,11 +262,19 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
         }
       }
       if (existingAppServer) {
-        if (entryCliId !== 'codex' && entryCliId !== 'codex-app') {
-          throw new Error(`Bot config [${i}]: existingAppServer is supported only for cliId "codex" or "codex-app"`);
+        if (entryCliId !== 'codex' && entryCliId !== 'codex-app' && entryCliId !== 'antigravity') {
+          throw new Error(`Bot config [${i}]: existingAppServer is supported only for cliId "codex", "codex-app", or "antigravity"`);
         }
         if (entry.codexRpcInput === true) {
           throw new Error(`Bot config [${i}]: existingAppServer cannot be combined with codexRpcInput`);
+        }
+        if (entryCliId === 'antigravity') {
+          // Use the runtime parser itself: trim/case-folding only in the
+          // validator would accept a value that every worker launch rejects.
+          const transport = antigravityTransport(entry.env);
+          if (transport !== 'terminal') {
+            throw new Error(`Bot config [${i}]: existingAppServer cannot be combined with AGY_BOTMUX_TRANSPORT=${entry.env?.AGY_BOTMUX_TRANSPORT}`);
+          }
         }
         if (typeof entry.wrapperCli === 'string' && entry.wrapperCli.trim()) {
           throw new Error(`Bot config [${i}]: existingAppServer cannot be combined with wrapperCli`);
@@ -288,6 +304,14 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
       }
       if (entry.noProgressNotify !== undefined) {
         normalizeNoProgressNotifyPolicy(entry.noProgressNotify);
+      }
+      if (entry.defaultWorkingDirAutoWorktreeFailClosed !== undefined
+        && typeof entry.defaultWorkingDirAutoWorktreeFailClosed !== 'boolean') {
+        throw new Error(`Bot config [${i}]: defaultWorkingDirAutoWorktreeFailClosed must be a boolean`);
+      }
+      if (entry.turnInactivityTimeoutMs !== undefined && entry.turnInactivityTimeoutMs !== null
+        && normalizeTurnInactivityTimeoutMs(entry.turnInactivityTimeoutMs) === undefined) {
+        throw new Error(`Bot config [${i}]: turnInactivityTimeoutMs must be a positive integer no greater than 2147483647`);
       }
       if (entry.feedback !== undefined) {
         normalizeFeedbackPolicyLayer(entry.feedback);

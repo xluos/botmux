@@ -12,6 +12,9 @@ const readLeaseCapability = process.argv.includes('--read-lease-capability');
 const deleteSessionCapability = process.argv.includes('--delete-session-capability');
 const deleteAuxiliaryCapability = process.argv.includes('--delete-auxiliary-capability');
 const readInboxStatusCapability = process.argv.includes('--read-inbox-status-capability');
+const readQueueStatsCapability = process.argv.includes('--read-queue-stats-capability');
+const readQueueStatsOldShape = process.argv.includes('--read-queue-stats-old-shape');
+const pruneQueuesCapability = process.argv.includes('--prune-queues-capability');
 const storeTimeCapability = process.argv.includes('--store-time-capability');
 const atomicControlCapability = process.argv.includes('--atomic-control-capability');
 const emitStderr = process.argv.includes('--emit-stderr');
@@ -73,6 +76,8 @@ lines.on('line', line => {
       ...(deleteSessionCapability ? ['deleteSession'] : []),
       ...(deleteAuxiliaryCapability ? ['deleteAuxiliaryState'] : []),
       ...(readInboxStatusCapability ? ['readInboxStatus'] : []),
+      ...(readQueueStatsCapability ? ['readCoordinationQueueStats'] : []),
+      ...(pruneQueuesCapability ? ['pruneTerminalCoordinationRecords'] : []),
       ...(storeTimeCapability ? ['readStoreTime'] : []),
       ...(atomicControlCapability ? ['commitControlOperationCanonical'] : []),
     ];
@@ -148,6 +153,37 @@ lines.on('line', line => {
             : eventId === 'evt-mismatched'
               ? { eventId: 'evt-other', state: 'completed', updatedAt: 100, completedAt: 100 }
               : null,
+    });
+    return;
+  }
+  if (request.method === 'readCoordinationQueueStats') {
+    const outbox = readQueueStatsOldShape
+      ? { pending: 1, reserved: 0, attempting: 1, ambiguous: 1, delivered: 20, oldestPendingAt: 98_000, oldestAmbiguousAt: 90_000 }
+      : { pending: 1, reserved: 0, attempting: 1, ambiguous: 1, delivered: 20, oldestPendingAt: 98_000, oldestAmbiguousAt: 90_000, expiredReserved: 0, expiredAttempting: 0 };
+    send({
+      ...base,
+      type: 'result',
+      result: {
+        sampledAt: 100_000,
+        inbox: { queued: 2, claimed: 1, expiredClaims: 0, completed: 10, oldestQueuedAt: 95_000 },
+        outbox,
+        controlOperations: { pending: 0, attempting: 0, ambiguous: 0, completed: 5 },
+      },
+    });
+    return;
+  }
+  if (request.method === 'pruneTerminalCoordinationRecords') {
+    const limit = request.input?.limitPerTable;
+    send({
+      ...base,
+      type: 'result',
+      result: limit === 1
+        ? { kind: 'stale_lease' }
+        : {
+            kind: 'pruned',
+            inboxDeleted: 3,
+            hasMore: limit === 2,
+          },
     });
     return;
   }

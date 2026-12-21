@@ -14,7 +14,7 @@ import { freshClaudeStrictModels, authorizeClaudeModelWrite } from '../../servic
 import { isTtadkWrapper, lookupCliSelection, lookupCliSelectionForBotShape, selectionKeyForBot, ttadkAcceptsModel } from '../../setup/cli-selection.js';
 import { buildQoderModelChoiceLabels } from '../../services/qoder-model-catalog.js';
 import { t, type Locale } from '../../i18n/index.js';
-import { cliHasNoRawPassthroughSurface } from '../../core/passthrough-commands.js';
+import { cliSupportsSessionModelAction } from '../../core/passthrough-commands.js';
 import { canOperate } from './event-dispatcher.js';
 import { deliverEphemeralOrReply, isSessionTransferring, sessionReasoningControl, sessionUsesClaudeCode, supportsClaudeSessionSettings, topicReasoningControl } from '../../core/worker-pool.js';
 import { readTraexModelLoads } from '../../services/traex-model-load.js';
@@ -336,14 +336,14 @@ function sessionModelCatalogueContext(ds: DaemonSession, bot: BotConfig) {
   const configDir = session.cliConfigDir ?? (inheritsLaunchShape ? bot.cliConfigDir : undefined);
   const adopted = !!(ds.adoptedFrom || session.adoptedFrom || ds.initConfig?.adoptMode);
   const key = selectionKeyForBot(cliId, wrapper, launchMode);
-  const matchesBot = !adopted && !snapshot && !session.cliInstanceBinding && !session.existingAppServerEndpoint && cliId === bot.cliId
+  const matchesBot = !adopted && !snapshot && !session.cliInstanceBinding && !session.existingAppServerEndpoint && !session.sharedServer && cliId === bot.cliId
     && (wrapper?.trim() || '') === (bot.wrapperCli?.trim() || '') && launchMode === bot.cliLaunchMode
     && (!!wrapper || executable === botExecutable) && configDir === bot.cliConfigDir
     && (session.codexProfile ?? undefined) === bot.codexProfile;
   // A one-shot probe cannot target a per-session account/profile or an
   // externally launched adopt target. Unknown launchers must not substitute
   // the host's native CLI catalogue either.
-  const canProbe = !adopted && !session.cliInstanceBinding && !session.existingAppServerEndpoint
+  const canProbe = !adopted && !session.cliInstanceBinding && !session.existingAppServerEndpoint && !session.sharedServer
     && !session.codexProfile && (!configDir || (matchesBot && cliSupportsConfigDir(cliId)))
     && !!lookupCliSelectionForBotShape(cliId, wrapper, launchMode)
     && (matchesBot || !executable);
@@ -948,7 +948,7 @@ export async function showSessionModelPicker(
     notice = t('card.session_settings.unsupported', undefined, loc);
   } else if ((!ds.worker || ds.worker.killed) && !(supportsClaudeSessionSettings(ds) && ds.session.suspendedColdResume)) {
     notice = t('daemon.cmd_needs_active_cli', { cmd: '/models' }, loc);
-  } else if (cliHasNoRawPassthroughSurface(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
+  } else if (!cliSupportsSessionModelAction(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
     notice = t('card.reply_actions.model_unsupported', undefined, loc);
   }
   if (notice) { await reply(rootId, notice); return; }

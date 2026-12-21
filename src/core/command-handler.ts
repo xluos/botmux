@@ -1,3 +1,4 @@
+import { codexAppExecutionLine } from './stream-card-activity.js';
 import { recentRepoChoices } from './recent-repo-choices.js';
 import { sessionDelegatedSlashCommands } from './remote-runner-slash.js';
 import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
@@ -43,12 +44,13 @@ import { plannedOpeningBackendType } from './opening-backend.js';
 import { prepareHookEnvelopeForReplay } from './prompt-hook-replay.js';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { join, resolve, basename } from 'node:path';
 import { config } from '../config.js';
 import { buildTerminalUrl } from './terminal-url.js';
-import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, loadBotConfigs, type BotConfig } from '../bot-registry.js';
+import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, effectiveBotDisplayName, loadBotConfigs, type BotConfig } from '../bot-registry.js';
 import { resolveAtomcodeAdoptEnv } from './session-env-resolve.js';
-import { triggerUserAuthApplies, credentialSourceOf, capabilityOn, type TriggerUserAuthCredentialSourceCapability } from '../services/trigger-user-auth.js';
+import { triggerUserAuthApplies, credentialSourceOf, capabilityOn, type TriggerUserAuthCredentialSourceCapability, type TriggerUserAuthCredentialSource } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
 import { startBytedcliLogin, completeBytedcliLogin, describeBytedcliAuth, pendingBytedcliChallenge, hasBytedcliHome } from '../services/bytedcli-auth.js';
 import { requestMeegoLogin } from '../services/meego-auth.js';
@@ -76,7 +78,7 @@ import { worktreeSlugFromContextAI } from '../services/worktree-slug-ai.js';
 import { attachedHostDiagnosticPaths, attachedWorktreePaths, scrubWorktreeCardForAudience, scrubWorktreeNoticeText, worktreeNoticeRedacted } from '../services/worktree-notice-privacy.js';
 import { getSessionPersistentBackendType, isRemoteBackendSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, persistentBackendTargetForSession, probePersistentBackendTargetAfterKill, resolvePairedSpawnBackendType } from './persistent-backend.js';
 import { isRemoteCliId } from './remote-cli-ids.js';
-import { buildRepoSelectCard, buildAdoptSelectCard, buildCodexAppThreadSelectCard, buildSlashListCard, getCliDisplayName, buildConfigCard, buildForkPanelCard, buildAdoptBlockedCard } from '../im/lark/card-builder.js';
+import { buildRepoSelectCard, buildAdoptSelectCard, buildCodexAppThreadSelectCard, buildAntigravitySharedConvSelectCard, buildSlashListCard, getCliDisplayName, buildConfigCard, buildForkPanelCard, buildAdoptBlockedCard } from '../im/lark/card-builder.js';
 import { TABLE_AUTO_ROW_STYLE } from '../im/lark/table-style.js';
 import { buildDismissConfirmCard, buildDismissReceiptCard } from '../im/lark/dismiss-card.js';
 import { handleDashboardCommand } from './dashboard-command/index.js';
@@ -112,7 +114,7 @@ import {
 } from './schedule-task-generation.js';
 import { effectiveTalkerSchedulePolicy, talkerSchedulePolicy } from './schedule-talker.js';
 import { isAssistantOwnerOfChat } from './assistant-spawn.js';
-import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, updateQoderConfig, updateQoderEffort, updateQoderMode, rollbackSessionModelPin, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
+import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, updateQoderConfig, updateQoderEffort, updateQoderMode, updateOnlyLoopsEffort, updateOnlyLoopsRuntimeConfig, rollbackSessionModelPin, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, sessionEffectiveEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
 import {
   expandHome,
   getSessionWorkingDir,
@@ -123,7 +125,7 @@ import {
   getAvailableBots,
   resumeSession,
 } from './session-manager.js';
-import { claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from './initial-user-turn.js';
+import { buildPendingRawFollowUp, claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from './initial-user-turn.js';
 import { clearSessionTagViaSubmit, resendSessionTagCard, sessionTagSnapshot } from '../services/session-tag.js';
 import { discoverSlashCommandsForAdapter, listMcpServerNames, supportsFilesystemCommandDiscovery } from './command-discovery.js';
 import { validateWorkingDir } from './working-dir.js';
@@ -135,7 +137,25 @@ import { validateZellijAdoptTarget } from './zellij-adopt-discovery.js';
 import { validateOrcaAdoptTarget } from './orca-adopt-discovery.js';
 import { adoptedFromForTarget, isOrcaAdoptTarget, isZellijAdoptTarget, type LiveAdoptTarget } from './adopt-target.js';
 import { listCodexAppThreads, type CodexAppThreadSummary } from '../services/codex-app-threads.js';
-import { generateAuthUrl, getTokenStatus, resolveUserToken, listAuthorizedUsers, resolveOAuthRedirectUri, DOC_COMMENT_OAUTH_SCOPES, FEED_GROUP_OAUTH_SCOPES, isUsableOpenId } from '../utils/user-token.js';
+import {
+  AgyCliServerClient,
+  antigravityConversationTitle,
+  createAntigravitySharedServerBinding,
+  type AntigravitySharedConversationSummary,
+} from '../services/antigravity-shared-server.js';
+import {
+  antigravitySharedOpeningTakeoverWriteOptions,
+  captureAntigravitySharedOpeningTakeoverSnapshot,
+  consumeAntigravitySharedOpeningForTakeover,
+} from './shared-antigravity-opening.js';
+import {
+  isAntigravityExistingAppServerConfig,
+  isCodexExistingAppServerConfig,
+  type SharedServerBinding,
+} from './existing-app-server.js';
+import { generateAuthUrl, trackAuthorizationCodeRequest, getTokenStatus, resolveUserToken, listAuthorizedUsers, resolveOAuthRedirectUri, DOC_COMMENT_OAUTH_SCOPES, FEED_GROUP_OAUTH_SCOPES, isUsableOpenId } from '../utils/user-token.js';
+import { deliverUserAuthorizationCard, registerUserAuthorizationCardRecoveryHandler, type UserAuthorizationCardRecoveryBinding } from './user-authorization-card.js';
+import { syncHostedOAuthTransport } from '../im/lark/hosted/hosted-oauth-client.js';
 import { revokeAllTriggerUserAuth, revokeTriggerUserAuth } from '../services/revoke-trigger-user-auth.js';
 import { platformUnionIdFor } from './platform-credential-source.js';
 import { bytecloudBrokerEnabled } from './identity-policy.js';
@@ -163,6 +183,7 @@ import {
 } from '../services/bot-config-store.js';
 import { formatClearedRemoteRunnerOptions, type RemoteRunnerModelOptions } from '../services/remote-runner-model-options.js';
 import { resolveCliId, findInvalidAllowedUserEntries } from '../setup/bot-config-editor.js';
+import { deriveSessionPhase } from './session-phase.js';
 import { buildClosedSessionCardAsync } from './closed-session-card.js';
 import { ttadkConfigModelChoices } from '../setup/cli-selection.js';
 import { publishAttentionPatch, announcePendingRepoSession } from './session-activity.js';
@@ -170,8 +191,9 @@ import { setCardMode } from '../services/card-mode-store.js';
 import { clearChatReplyMode, pinCreatedRelayChatMode, resolveRegularGroupMode, setChatReplyMode } from '../services/chat-reply-mode-store.js';
 import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-store.js';
 import { setCotMode } from '../services/cot-mode-store.js';
+import { updateBotCardPrefs } from '../services/card-prefs-store.js';
 import { handleCotThinkingUpdate } from '../im/lark/cot-message.js';
-import { canOperate, canOperateBotSender, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver } from '../im/lark/event-dispatcher.js';
+import { canOperate, canOperateBotSender, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver, loginRecoveryStillAllowed } from '../im/lark/event-dispatcher.js';
 import { IDLE_AUTO_COMPACT_MIN_CONTEXT_TOKENS, applyIdleAutoCompactSetting, idleAutoCompactMinutes, isIdleAutoCompactEnabled, parseIdleAutoCompactCommand } from './idle-auto-compact.js';
 import { buildSafeInsightReport } from '../services/insight/report.js';
 import type { SafeInsightReport } from '../services/insight/types.js';
@@ -192,7 +214,7 @@ import {
   readRoleProfileEntry,
   writeRoleProfileEntry,
 } from '../services/role-profile-store.js';
-import type { LarkMessage, CodexAppTurnInput, FrozenSessionReplyTarget, ScheduleExecutionPosition, CliTurnPayload } from '../types.js';
+import type { LarkMessage, FrozenSessionReplyTarget, ScheduleExecutionPosition, CliTurnPayload } from '../types.js';
 import type { ResolvedSender } from '../im/lark/identity-cache.js';
 import { activeSessionKey, sessionKey, sessionAnchorId, storedSessionAnchorId, principalLaneRoutingAnchorId, markRepoCardConsumed } from './types.js';
 import type { DaemonSession } from './types.js';
@@ -202,7 +224,9 @@ import { runSkillsImCommand } from './skills/im-command.js';
 import { fetchDaemonIpc } from './daemon-ipc-auth.js';
 import { findOnlineDaemon } from '../utils/daemon-discovery.js';
 import { modelPinText } from './model-pin.js';
-import { writeSessionModelPin, sessionAcceptsDirectCommand, recordTurnExplicitMention, stopActiveWorkerTurn } from './worker-pool.js';
+import { isSessionRestartInFlight, isSessionEffortChangeInFlight, writeSessionModelPin, sessionAcceptsDirectCommand, recordTurnExplicitMention, stopActiveWorkerTurn } from './worker-pool.js';
+import type { WorkerForkAdmission } from './worker-pool.js';
+import { isP2pForceTopicRoot } from '../services/p2p-force-topic-store.js';
 import { loadSessionCodexReasoningCatalog } from '../services/codex-bot-reasoning-catalog.js';
 import { failedTurnRewindInFlight } from './failed-turn-rewind.js';
 import { messageMentionsBot, parseApiMessage, extractResources } from '../im/lark/message-parser.js';
@@ -210,7 +234,7 @@ import { updateSessionTitle } from './session-title.js';
 import { markProjectImportPending, noteProjectAssociationChanged } from './project-session-association-events.js';
 import { requestAgentSessionRename, resolveAgentSessionAutoRename } from './session-rename.js';
 import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
-import { withBotTurnMutation, tryWithBotTurnMutation, runDetachedBotTurnAdmission, withBotTurnAdmission } from './bot-turn-mutation-gate.js';
+import { SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation, runDetachedBotTurnAdmission, withBotTurnAdmission } from './bot-turn-mutation-gate.js';
 import { REWIND_CHECKPOINT_LIMIT, findCheckpoint, scanClaudeTranscriptCheckpoints, waitForTranscriptQuiet, withOpenTranscript, type RewindCheckpoint, type RewindResult } from './context-rewind.js';
 import { REWIND_BACKUP_RETENTION, pruneRewindBackupsBeside, registerRewindBackup, rewindBackupDirForSession } from './rewind-backup-retention.js';
 import { trackProcessExited, waitAllWithin } from './producer-quiescence.js';
@@ -252,6 +276,91 @@ import { runGroupContextSlashCommand } from './group-context-command.js';
 import { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, normalizePassthroughCommand, parseCustomPassthroughInput, cliHasNoRawPassthroughSurface, narrowFramedPassthroughCommands, slashInvocationHasArgs } from './passthrough-commands.js';
 export { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS };
 import { antigravityTransport } from '../services/antigravity-transport.js';
+import { doubaoTransport } from '../services/doubao-transport.js';
+
+const LOCAL_LOGIN_CARD_RECOVERY_KIND = 'local-login-v1';
+
+interface LocalLoginRecoveryPayload {
+  requested: string[];
+  governed: boolean;
+  source: TriggerUserAuthCredentialSource;
+  /** Required for context-sensitive talk legs such as p2pOpen; old bindings stay fail-closed there. */
+  chatType?: 'p2p' | 'group';
+}
+
+function localLoginRecoveryPayload(value: unknown): LocalLoginRecoveryPayload | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const candidate = value as Record<string, unknown>;
+  if (!Object.keys(candidate).every(key => ['requested', 'governed', 'source', 'chatType'].includes(key))) return null;
+  if (!Array.isArray(candidate.requested) || candidate.requested.length > 64
+    || candidate.requested.some(scope => typeof scope !== 'string' || !/^[a-z0-9_.:-]{1,256}$/i.test(scope))) return null;
+  if (typeof candidate.governed !== 'boolean' || !['auto', 'platform', 'local'].includes(String(candidate.source))) return null;
+  if (candidate.chatType !== undefined && candidate.chatType !== 'p2p' && candidate.chatType !== 'group') return null;
+  return {
+    requested: [...candidate.requested], governed: candidate.governed, source: candidate.source as TriggerUserAuthCredentialSource,
+    ...(candidate.chatType ? { chatType: candidate.chatType } : {}),
+  };
+}
+
+function localLoginRecoveryCurrent(binding: UserAuthorizationCardRecoveryBinding): boolean {
+  const payload = localLoginRecoveryPayload(binding.recovery.payload);
+  if (!payload) return false;
+  try {
+    const bot = getBot(binding.appId);
+    // Recovery uses the same admission tier as /login itself: operators, open
+    // bots and current talk-only grants are valid; p2pOpen requires the chatType
+    // captured at issuance, so old context-free bindings remain fail-closed.
+    return capabilityOn(bot.config.triggerUserAuth, 'lark-user') === payload.governed
+      && credentialSourceOf(bot.config.triggerUserAuth, 'lark-user') === payload.source
+      && loginRecoveryStillAllowed(binding.appId, binding.chatId, binding.openId, payload.chatType);
+  } catch { return false; }
+}
+
+function generateLocalAuthorization(cfg: BotConfig, requested: string[], openId?: string) {
+  syncHostedOAuthTransport(cfg);
+  const base = [
+    cfg.larkAppId, cfg.larkAppSecret, normalizeBrand(cfg.brand), requested, openId, cfg.openApiBaseUrl,
+  ] as const;
+  return cfg.clientAssertion
+    ? generateAuthUrl(...base, cfg.clientAssertion)
+    : generateAuthUrl(...base);
+}
+
+function trackLocalLoginCard(
+  binding: UserAuthorizationCardRecoveryBinding,
+  authUrl: string,
+  state: string,
+  persisted?: { scopes: string[]; expiresAt: number },
+) {
+  const cfg = getBot(binding.appId).config;
+  return trackAuthorizationCodeRequest({
+    appId: cfg.larkAppId, appSecret: cfg.larkAppSecret, brand: normalizeBrand(cfg.brand),
+    openId: binding.openId, state, authUrl,
+    ...(persisted ? { scopes: persisted.scopes, expiresAt: persisted.expiresAt } : {}),
+    isCurrent: () => localLoginRecoveryCurrent(binding),
+    ...(cfg.openApiBaseUrl ? { openApiBaseUrl: cfg.openApiBaseUrl } : {}),
+    ...(cfg.clientAssertion ? { clientAssertion: cfg.clientAssertion } : {}),
+  });
+}
+
+function restartLocalLoginCard(binding: UserAuthorizationCardRecoveryBinding) {
+  const payload = localLoginRecoveryPayload(binding.recovery.payload);
+  if (!payload || !localLoginRecoveryCurrent(binding)) throw new Error('authorization policy changed');
+  const cfg = getBot(binding.appId).config;
+  const { authUrl, state } = generateLocalAuthorization(cfg, payload.requested, binding.openId);
+  return trackLocalLoginCard(binding, authUrl, state);
+}
+
+registerUserAuthorizationCardRecoveryHandler(LOCAL_LOGIN_CARD_RECOVERY_KIND, {
+  isCurrent: localLoginRecoveryCurrent,
+  resume: binding => {
+    if (!localLoginRecoveryCurrent(binding)) throw new Error('authorization policy changed');
+    const cfg = getBot(binding.appId).config;
+    syncHostedOAuthTransport(cfg);
+    return trackLocalLoginCard(binding, binding.authUrl, binding.state, binding);
+  },
+  restart: async binding => restartLocalLoginCard(binding),
+});
 
 /** Resolve the Antigravity transport for adapter-capability display/routing;
  *  an invalid env value fails safe to the terminal TUI rules (the wedge
@@ -259,6 +368,14 @@ import { antigravityTransport } from '../services/antigravity-transport.js';
 function guardTransportFromEnv(env?: Readonly<Record<string, string>>): 'terminal' | 'acp' {
   try {
     return antigravityTransport(env);
+  } catch {
+    return 'terminal';
+  }
+}
+
+function guardDoubaoTransportFromEnv(env?: Readonly<Record<string, string>>): 'terminal' | 'acp' {
+  try {
+    return doubaoTransport(env);
   } catch {
     return 'terminal';
   }
@@ -354,7 +471,8 @@ function getAdapterPassthroughCapabilities(cliId: CliId, transport?: 'terminal' 
     undefined,
     // Antigravity's ACP adapter is runner-framed and declares no TUI modal
     // lists; the transport selects the terminal vs ACP capability set.
-    cliId === 'antigravity' && transport ? { antigravityTransport: transport } : undefined,
+    cliId === 'antigravity' && transport ? { antigravityTransport: transport }
+      : cliId === 'doubao' && transport ? { doubaoTransport: transport } : undefined,
   );
   const caps: AdapterPassthroughCapabilities = {
     defaults: normalizeCapabilityList(adapter.defaultPassthroughCommands),
@@ -985,6 +1103,9 @@ export interface CommandHandlerDeps {
   /** Source entry, independent of a shared session or newly created topic. */
   invocationContext?: 'new-topic' | 'thread';
   activeSessions: Map<string, DaemonSession>;
+  /** Narrow test/embedding seam for the shared-adopt transition. Production
+   *  callers omit this and use the authoritative worker-pool forkWorker. */
+  forkWorkerForSharedAdopt?: typeof forkWorker;
   sessionReply: (rootId: string, content: string, msgType?: string, larkAppId?: string, turnId?: string, opts?: WorkerSessionReplyOptions) => Promise<string>;
   getActiveCount: () => number;
   lastRepoScan: Map<string, import('../services/project-scanner.js').ProjectInfo[]>;
@@ -2359,6 +2480,35 @@ export async function handleCotCommand(
     await reply(masterOn ? t('cmd.cot.on_ok', undefined, loc) : t('cmd.cot.on_master_off', undefined, loc));
     return;
   }
+  if (/^thinking(?:\s|$)/.test(sub)) {
+    const arg = sub.slice('thinking'.length).trim();
+    if (arg === 'off' || arg === 'on') {
+      // Bot-wide config write: apply the same strict admin gate as /botconfig
+      // (reject open-mode bots and non-allowlisted callers).
+      let bot;
+      try { bot = getBot(larkAppId); } catch { await reply(t('cmd.config.no_bot', undefined, loc)); return; }
+      const admins = bot.resolvedAllowedUsers ?? [];
+      if (admins.length === 0) { await reply(t('cmd.config.no_owner', undefined, loc)); return; }
+      if (!senderOpenId || !admins.includes(senderOpenId)) { await reply(t('cmd.config.not_admin', undefined, loc)); return; }
+      const show = arg === 'on';
+      const r = await updateBotCardPrefs(larkAppId, { cotShowThinking: show });
+      if (!r.ok) {
+        await reply(t('cmd.cot.fail', { reason: r.reason }, loc));
+        return;
+      }
+      await reply(t(show ? 'cmd.cot.thinking_on_ok' : 'cmd.cot.thinking_off_ok', undefined, loc));
+      return;
+    }
+    if (arg === '' || arg === 'status') {
+      const showThinking = (() => {
+        try { return getBot(larkAppId).config.cotShowThinking !== false; } catch { return true; }
+      })();
+      await reply(t(showThinking ? 'cmd.cot.thinking_status_on' : 'cmd.cot.thinking_status_off', undefined, loc));
+      return;
+    }
+    await reply(t('cmd.cot.usage', undefined, loc));
+    return;
+  }
   if (sub === 'show') {
     const ds = deps.activeSessions.get(sessionKey(rootId, larkAppId));
     if (!ds) {
@@ -2369,9 +2519,14 @@ export async function handleCotCommand(
     if (ds.lastThinkingUpdate) {
       if (replyCardModeFor(ds, ds.lastThinkingUpdate.turnId) !== 'legacy') {
         const update = ds.lastThinkingUpdate;
+        const cfg = getBot(larkAppId).config;
         await updateTurnReplyCard(ds, update.turnId, {
-          kind: 'tools', tools: publicReplyCardTools(update.entries, getBot(larkAppId).config.thinkingCardToolResult !== false),
-          activity: publicReplyCardActivity(update.entries),
+          kind: 'tools', tools: publicReplyCardTools(update.entries, cfg.thinkingCardToolResult !== false),
+          activity: publicReplyCardActivity(
+            update.entries,
+            cfg.cotShowThinking !== false,
+            !ds.session.adoptedFrom && !ds.initConfig?.adoptMode,
+          ),
         }, (body, type, uuid, beforeWrite) => deps.sessionReply(rootId, body, type, larkAppId, update.turnId, { uuid, beforeWrite }),
         { dispatchAttempt: update.dispatchAttempt, forceVisible: true });
         updateReplyCardNativeThinking(ds, update);
@@ -2380,23 +2535,28 @@ export async function handleCotCommand(
       // Turn in flight with thinking already accumulated — render right away
       // (the worker only emits on NEW entries, so waiting could miss a turn
       // whose thinking phase is over).
-      handleCotThinkingUpdate(ds, { type: 'thinking_update', ...ds.lastThinkingUpdate });
-      await reply(t('cmd.cot.show_now', undefined, loc));
+      const shown = handleCotThinkingUpdate(ds, { type: 'thinking_update', ...ds.lastThinkingUpdate });
+      await reply(t(shown ? 'cmd.cot.show_now' : 'cmd.cot.show_armed', undefined, loc));
     } else {
       await reply(t('cmd.cot.show_armed', undefined, loc));
     }
     return;
   }
   if (sub === '' || sub === 'status') {
-    const chatOff = (() => {
-      try { return !!getBot(larkAppId).config.noCotChats?.includes(chatId); } catch { return false; }
+    const { chatOff, showThinking } = (() => {
+      try {
+        const cfg = getBot(larkAppId).config;
+        return { chatOff: !!cfg.noCotChats?.includes(chatId), showThinking: cfg.cotShowThinking !== false };
+      } catch {
+        return { chatOff: false, showThinking: true };
+      }
     })();
     const status = !masterOn
       ? t('cmd.cot.status_master_off', undefined, loc)
       : chatOff
         ? t('cmd.cot.status_chat_off', undefined, loc)
         : t('cmd.cot.status_on', undefined, loc);
-    await reply(status);
+    await reply(showThinking ? status : `${status}${t('cmd.cot.status_thinking_hidden_suffix', undefined, loc)}`);
     return;
   }
 
@@ -2569,6 +2729,33 @@ export function resetPendingRewindPreviewsForTest(): void {
   pendingRewindPreviews.clear();
 }
 
+// A topic reset replaces a Botmux session, not just the ACP process. Check again
+// inside the anchor lock after building the old session's recovery card.
+const onlyLoopsResetInFlight = new WeakMap<DaemonSession, symbol>();
+
+function onlyLoopsResetHasUnsupportedP2pTopic(ds: DaemonSession): boolean {
+  if (ds.chatType !== 'p2p') return false;
+  // Closing a fork child removes its force-topic marker. A replacement cannot
+  // restore that routing state yet, so fail closed before touching the worker.
+  // Plain /t topics keep their marker across close, but use the same conservative
+  // boundary until reset explicitly preserves this durable routing contract.
+  return !!ds.session.forkedFrom
+    || isP2pForceTopicRoot(ds.larkAppId, sessionAnchorId(ds), ds.chatId);
+}
+
+function canResetOnlyLoops(ds: DaemonSession): boolean {
+  const phase = deriveSessionPhase(ds);
+  return (phase === 'ready' || phase === 'running' || phase === 'dormant')
+    && !onlyLoopsResetInFlight.has(ds)
+    && !onlyLoopsResetHasUnsupportedP2pTopic(ds)
+    && !ds.pendingRepo && !ds.worktreeCreating && !ds.pendingRepoCommitInFlight
+    && !ds.adoptedFrom && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode
+    && !ds.session.dispatchLaunchSpec && !ds.session.headless && !ds.session.assistantOwnerOpenId
+    && !ds.session.principalLane && !isRemoteBackendSession(ds)
+    && !isSessionRestartInFlight(ds) && !isSessionEffortChangeInFlight(ds)
+    && sessionAcceptsDirectCommand(ds);
+}
+
 function canOperateForCommandMessage(larkAppId: string, chatId: string | undefined, message: LarkMessage): boolean {
   // external roster 只能走 bot 专用 operate；真人/卡片 union 即使与外部条目相同，
   // 也只能走通用 canOperate，不能借手填 union 变成 operator。
@@ -2596,7 +2783,7 @@ export async function reconcileRetiredEffortTaskInput(
   const current = () => deps.activeSessions.get(sessionKey(rootId, larkAppId)) === ds
     && ds.session.sessionId === sessionId && ds.worker === worker && ds.workerGeneration === workerGeneration
     && ds.session.workerGeneration === generation
-    && (((cliId === 'atomcode' || cliId === 'qodercli') && nativeId === undefined) || ds.session.cliSessionId === nativeId)
+    && (((cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops') && nativeId === undefined) || ds.session.cliSessionId === nativeId)
     && ds.session.status === 'active';
   if (confirmation.terminal && confirmation.inputHash === replay.inputHash) {
     try { await replay.checkpoint(ds.session, current); }
@@ -2606,7 +2793,7 @@ export async function reconcileRetiredEffortTaskInput(
   }
   if (confirmation.inputHash === replay.inputHash && confirmation.effort === command?.effort
     && (committed || (confirmation.cliId === cliId
-      && (!((cliId === 'atomcode' || cliId === 'qodercli') && confirmation.nativeId === undefined) && confirmation.nativeId === nativeId)
+      && (!((cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops') && confirmation.nativeId === undefined) && confirmation.nativeId === nativeId)
       && confirmation.workerGeneration === workerGeneration && confirmation.sessionWorkerGeneration === generation))) return false;
   const auditedSenderFlip = recordEffortTaskSenderFlip(confirmation, message, nativeAudit);
   if (auditedSenderFlip) logger.warn(`[${larkAppId}] retired effort sender flip ${message.messageId}: ${JSON.stringify(confirmation.senderFlipAudit)}`);
@@ -3144,6 +3331,20 @@ export async function handleCommand(
   logger.debug(`repo command`, message);
 
   try {
+    const resetOnlyLoops = cmd === '/new' || cmd === '/clear';
+    if (resetOnlyLoops || cmd === '/model') {
+      if (!ds) { await replyNoSession(replyHere, loc); return; }
+      if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId) !== 'onlyloops') return;
+      if (resetOnlyLoops && (!message.senderId || !canOperateForCommandMessage(ds.larkAppId, ds.chatId, message))) {
+        await replyHere(t('daemon.cmd_allowed_users_only', { cmd }, loc)); return;
+      }
+      if (resolveBotDisabledPassthroughCommands(ds.larkAppId).has(cmd)) {
+        await replyHere(t('daemon.passthrough_disabled_by_bot', { cmd }, loc)); return;
+      }
+      if (message.attachments?.length || (resetOnlyLoops && message.content.trim().toLowerCase() !== cmd)) {
+        await replyHere(t(resetOnlyLoops ? 'cmd.onlyloops.reset_usage' : 'cmd.onlyloops.model_usage', undefined, loc)); return;
+      }
+    }
     switch (cmd) {
       case '/tag': {
         if (!ds) { await replyNoSession(replyHere, loc); break; }
@@ -3198,17 +3399,25 @@ export async function handleCommand(
         }, loc));
         break;
       }
+      case '/model':
       case '/modelpin': {
         if (!ds) { await replyNoSession(replyHere, loc); break; }
         if (!message.senderId || !canOperateForCommandMessage(ds.larkAppId, ds.chatId, message)) {
           await sessionReply(rootId, t('daemon.cmd_allowed_users_only', { cmd }, loc)); break;
         }
         const args = message.content.trim().split(/\s+/).slice(1);
+        if (!args.length && cmd === '/model') {
+          // Unlike top-level /models, this picker must never edit the bot default.
+          await showSessionModelPicker(ds, rootId, message.senderId, message.senderUnionId, sessionReply, loc);
+          break;
+        }
         if (!args.length) {
           await sessionReply(rootId, modelPinText(resolveSessionModelPinView(ds, getBot(ds.larkAppId).config)) ?? '未固定，跟随既有模型解析规则'); break;
         }
         if ((args[0] === '--follow-bot' && args.length !== 1) || args.length > 2) {
-          await sessionReply(rootId, '/modelpin <model> [effort] | /modelpin --follow-bot'); break;
+          await sessionReply(rootId, cmd === '/model'
+            ? t('cmd.onlyloops.model_usage', undefined, loc)
+            : '/modelpin <model> [effort] | /modelpin --follow-bot'); break;
         }
         // Do not interrupt a business turn just to change its next launch.
         try {
@@ -3341,8 +3550,11 @@ export async function handleCommand(
           const applyNow = ds.worker && !ds.worker.killed && sessionAcceptsDirectCommand(ds)
             && !ds.adoptedFrom && !isRemoteBackendSession(ds);
           const sessionCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
-          if (applyNow && sessionCliId === 'atomcode') {
-            const live = await updateAtomcodeRuntimeConfig(ds);
+          if (applyNow && (sessionCliId === 'atomcode' || sessionCliId === 'onlyloops')) {
+            const liveLabel = sessionCliId === 'onlyloops' ? 'OnlyLoops' : 'AtomCode';
+            const live = sessionCliId === 'onlyloops'
+              ? await updateOnlyLoopsRuntimeConfig(ds)
+              : await updateAtomcodeRuntimeConfig(ds);
             if (live.status === 'applied' || live.status === 'future_only') {
               const suffix = live.status === 'applied'
                 ? '，已实时热切换生效（无需重启 CLI）。'
@@ -3365,15 +3577,15 @@ export async function handleCommand(
                   // writeSessionModelPin 写库失败时会把内存 pin 补偿回滚到本次回滚调用前的
                   // 被拒 pin 并 rethrow；空吞会让用户误以为已恢复，后续启动仍解析被拒配置。
                   rollbackFailed = true;
-                  logger.warn(`[${logTag}] AtomCode /modelpin 非法配置回滚话题 pin 失败: ${String(rollbackError instanceof Error ? rollbackError.message : rollbackError)}`);
+                  logger.warn(`[${logTag}] ${liveLabel} /modelpin 非法配置回滚话题 pin 失败: ${String(rollbackError instanceof Error ? rollbackError.message : rollbackError)}`);
                 }
               }
               if (rollbackFailed) {
-                await sessionReply(rootId, `AtomCode 不支持该模型/强度配置${choices}，实时切换未生效；但话题模型设置回滚失败（会话存储写入异常），当前保存的仍是本次被拒绝的配置。请稍后用受支持的模型/强度重新执行 /modelpin。`);
+                await sessionReply(rootId, `${liveLabel} 不支持该模型/强度配置${choices}，实时切换未生效；但话题模型设置回滚失败（会话存储写入异常），当前保存的仍是本次被拒绝的配置。请稍后用受支持的模型/强度重新执行 /modelpin。`);
               } else if (pinReplacedConcurrently) {
-                await sessionReply(rootId, `AtomCode 不支持该模型/强度配置${choices}，本次设置未生效；话题固定期间已有更新的设置，当前保留最新的话题模型设置。`);
+                await sessionReply(rootId, `${liveLabel} 不支持该模型/强度配置${choices}，本次设置未生效；话题固定期间已有更新的设置，当前保留最新的话题模型设置。`);
               } else {
-                await sessionReply(rootId, `AtomCode 不支持该模型/强度配置${choices}，已恢复原话题模型设置。`);
+                await sessionReply(rootId, `${liveLabel} 不支持该模型/强度配置${choices}，已恢复原话题模型设置。`);
               }
               break;
             }
@@ -3524,9 +3736,11 @@ export async function handleCommand(
         if (!effortCommand) {
           const usageKey = cliId === 'atomcode'
             ? 'cmd.effort.atomcode_usage'
-            : cliId === 'qodercli'
-              ? 'cmd.effort.qoder_usage'
-              : 'cmd.effort.usage';
+            : cliId === 'onlyloops'
+              ? 'cmd.effort.onlyloops_usage'
+              : cliId === 'qodercli'
+                ? 'cmd.effort.qoder_usage'
+                : 'cmd.effort.usage';
           await sessionReply(rootId, t(usageKey, undefined, loc));
           break;
         }
@@ -3540,7 +3754,7 @@ export async function handleCommand(
         const current = () => activeSessions.get(sessionKey(rootId, larkAppId!)) === ds
           && ds.worker === worker && ds.workerGeneration === workerGeneration
           && ds.session.workerGeneration === generation
-          && (((cliId === 'atomcode' || cliId === 'qodercli') && nativeId === undefined) || ds.session.cliSessionId === nativeId) && ds.session.status === 'active';
+          && (((cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops') && nativeId === undefined) || ds.session.cliSessionId === nativeId) && ds.session.status === 'active';
         // Unconfirmed commands keep their original first-await/native IPC order.
         if (confirmation && await reconcileRetiredEffortTaskInput(ds, rootId, message, deps, larkAppId!)) break;
         if (replay && !confirmation && (ds.session.codexEffortTaskConfirmations?.length ?? 0) >= 64
@@ -3557,7 +3771,7 @@ export async function handleCommand(
           ? new Promise<import('../types.js').QoderConfigResult>(resolve => { resolveQoderDeferred = resolve; })
           : undefined;
         let result: import('../types.js').CodexAppEffortResult = confirmation
-          ? { status: 'future_only', reason: cliId === 'codex' || cliId === 'atomcode' || cliId === 'qodercli' ? 'cli_next_turn' : undefined }
+          ? { status: 'future_only', reason: cliId === 'codex' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops' ? 'cli_next_turn' : undefined }
           : cliId === 'qodercli'
             ? await updateQoderEffort(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message),
               { source: 'command', setBy: message.senderId }, async deferred => {
@@ -3575,7 +3789,9 @@ export async function handleCommand(
               ? updateCodexCliEffort
               : cliId === 'atomcode'
                 ? updateAtomcodeEffort
-                : updateCodexAppEffort)(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message), { source: 'command', setBy: message.senderId });
+                : cliId === 'onlyloops'
+                  ? updateOnlyLoopsEffort
+                  : updateCodexAppEffort)(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message), { source: 'command', setBy: message.senderId });
         const selectionAtConfirmation = JSON.stringify([
           ds.session.modelPin, ds.session.reasoningEffort, ds.session.qoderEffortIntent,
           ds.initConfig?.model, ds.initConfig?.reasoningEffort, ds.initConfig?.qoderReasoningEffort,
@@ -3625,9 +3841,11 @@ export async function handleCommand(
             ? 'cmd.effort.invalid_without_choices'
             : result.status === 'unavailable' && cliId === 'atomcode'
               ? 'cmd.effort.atomcode_unavailable'
-              : result.status === 'unavailable' && cliId === 'qodercli'
-                ? 'cmd.effort.qoder_unavailable'
-                : `cmd.effort.${result.status}`;
+              : result.status === 'unavailable' && cliId === 'onlyloops'
+                ? 'cmd.effort.onlyloops_unavailable'
+                : result.status === 'unavailable' && cliId === 'qodercli'
+                  ? 'cmd.effort.qoder_unavailable'
+                  : `cmd.effort.${result.status}`;
         try {
           await sessionReply(rootId, t(replyKey, {
             effort, choices: result.choices?.join(', ') ?? '',
@@ -4198,7 +4416,7 @@ export async function handleCommand(
           // deleting it would be unsafe.
           if (isSharedAdoptSession(ds)) {
             const targetSessionId = ds.session.sessionId;
-            const detached = await withBotTurnMutation(ds.larkAppId, async () => {
+            const mutation = await tryWithBotTurnMutation(ds.larkAppId, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, async () => {
               const current = [...activeSessions.values()].find(
                 candidate => candidate.session.sessionId === targetSessionId,
               );
@@ -4211,6 +4429,11 @@ export async function handleCommand(
                 return 'refused' as const;
               }
             });
+            if (!mutation.acquired) {
+              await sessionReply(rootId, t('cmd.close.admission_busy', undefined, loc));
+              break;
+            }
+            const detached = mutation.value;
             if (detached === 'missing') {
               await replyNoSession(replyHere, loc);
               break;
@@ -4226,9 +4449,11 @@ export async function handleCommand(
             await sessionReply(
               rootId,
               t(
-                ds.session.existingAppServerEndpoint
-                  ? 'cmd.detach.existing_app_server_success'
-                  : 'cmd.detach.success',
+                ds.session.sharedServer?.transport === 'agy-connect'
+                  ? 'cmd.detach.antigravity_shared_server_success'
+                  : ds.session.existingAppServerEndpoint
+                    ? 'cmd.detach.existing_app_server_success'
+                    : 'cmd.detach.success',
                 undefined,
                 loc,
               ),
@@ -4308,7 +4533,7 @@ export async function handleCommand(
           }
           const targetSessionId = ds.session.sessionId;
           let closedCardReceipt: Promise<boolean> | undefined;
-          const closed = await withBotTurnMutation(ds.larkAppId, async () => {
+          const mutation = await tryWithBotTurnMutation(ds.larkAppId, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, async () => {
             // Re-resolve the exact session after all peer admissions drain. A
             // relay may have moved it to another key while this command was
             // admitted; closeSession removes its current identity, never the
@@ -4363,6 +4588,11 @@ export async function handleCommand(
             }
             return { status: 'closed' as const, current, card, privateCard };
           });
+          if (!mutation.acquired) {
+            await sessionReply(rootId, t('cmd.close.admission_busy', undefined, loc));
+            break;
+          }
+          const closed = mutation.value;
           if (!closed) {
             await replyNoSession(replyHere, loc);
             break;
@@ -4635,12 +4865,13 @@ export async function handleCommand(
           break;
         }
         const existingAppServerAdopt = !!ds.session.existingAppServerEndpoint;
+        const antigravitySharedServerAdopt = ds.session.sharedServer?.transport === 'agy-connect';
         if (!isSharedAdoptSession(ds)) {
           await sessionReply(rootId, t('cmd.detach.not_adopted', undefined, loc));
           break;
         }
         const closedSessionId = ds.session.sessionId;
-        const detached = await withBotTurnMutation(ds.larkAppId, async () => {
+        const detachMutation = await tryWithBotTurnMutation(ds.larkAppId, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, async () => {
           const current = [...activeSessions.values()].find(
             candidate => candidate.session.sessionId === closedSessionId,
           );
@@ -4653,6 +4884,11 @@ export async function handleCommand(
             return 'refused' as const;
           }
         });
+        if (!detachMutation.acquired) {
+          await sessionReply(rootId, t('cmd.close.admission_busy', undefined, loc));
+          break;
+        }
+        const detached = detachMutation.value;
         if (detached === 'missing') {
           await replyNoSession(replyHere, loc);
           break;
@@ -4668,15 +4904,17 @@ export async function handleCommand(
         await sessionReply(
           rootId,
           t(
-            existingAppServerAdopt
-              ? 'cmd.detach.existing_app_server_success'
-              : 'cmd.detach.success',
+            antigravitySharedServerAdopt
+              ? 'cmd.detach.antigravity_shared_server_success'
+              : existingAppServerAdopt
+                ? 'cmd.detach.existing_app_server_success'
+                : 'cmd.detach.success',
             undefined,
             loc,
           ),
         );
         logger.info(
-          `[${logTag}] Detached ${existingAppServerAdopt ? 'existing App Server' : 'terminal'} adopt by ${cmd} command`,
+          `[${logTag}] Detached ${antigravitySharedServerAdopt ? 'Antigravity shared server' : existingAppServerAdopt ? 'existing App Server' : 'terminal'} adopt by ${cmd} command`,
         );
         break;
       }
@@ -4975,7 +5213,7 @@ export async function handleCommand(
         const agentSync = requestAgentSessionRename(ds, updated.title);
         const cliName = sessionCliDisplayName(ds);
         if (agentSync.status === 'requested') {
-          await sessionReply(rootId, t('cmd.rename.updated_requested', { title: updated.title, cliName }, loc));
+          await sessionReply(rootId, t(agentSync.cliId === 'onlyloops' ? 'cmd.rename.updated_queued' : 'cmd.rename.updated_requested', { title: updated.title, cliName }, loc));
         } else if (agentSync.status === 'not_running') {
           await sessionReply(rootId, t('cmd.rename.updated_not_running', { title: updated.title }, loc));
         } else if (agentSync.status === 'unsupported') {
@@ -4987,7 +5225,19 @@ export async function handleCommand(
         logger.info(`[${logTag}] Session renamed by /rename: ${updated.title} (agentSync=${agentSync.status})`);
         break;
       }
+      case '/new':
+      case '/clear':
       case '/repo': {
+        // Reuse the same-anchor replacement transaction, never /restart (which resumes history).
+        if (resetOnlyLoops && ds && onlyLoopsResetInFlight.has(ds)) {
+          await replyHere(t('cmd.onlyloops.reset_inflight', undefined, loc)); break;
+        }
+        if (resetOnlyLoops && ds && onlyLoopsResetHasUnsupportedP2pTopic(ds)) {
+          await replyHere(t('cmd.onlyloops.reset_unsupported', undefined, loc)); break;
+        }
+        if (resetOnlyLoops && (!ds || !canResetOnlyLoops(ds))) {
+          await replyHere(t('cmd.onlyloops.reset_unavailable', undefined, loc)); break;
+        }
         // 个人助理模式：同 /cd，目录固定在 owner 的 work/。
         if (ds?.session.assistantOwnerOpenId) {
           await sessionReply(rootId, t('cmd.assistant.cwd_locked', undefined, loc));
@@ -5004,7 +5254,7 @@ export async function handleCommand(
           logger.warn(`[${logTag}] Repo switch refused: remote session requires explicit close before replacement`);
           break;
         }
-        const repoArg = message.content.replace(/^\/repo\s*/, '').trim();
+        const repoArg = resetOnlyLoops ? '' : message.content.replace(/^\/repo\s*/, '').trim();
         // #4961: repo/worktree switches close the old session and post a closed
         // card (old cwd + resume command) and teardown errors into the same
         // anchor. Compute the audience decision once for the whole /repo flow;
@@ -5075,7 +5325,7 @@ export async function handleCommand(
               || (current.pendingFollowUps?.length ?? 0) > 0
               || current.pendingChatContext !== undefined
               || current.pendingGroupJoinContext !== undefined;
-            let wrappedInput: { content: string; codexAppInput?: CodexAppTurnInput; localImages?: string[] } | undefined;
+            let wrappedInput: CliTurnPayload | undefined;
             if (hasBufferedInput) {
               const { buildNewTopicCliInput: buildInput, ensureSessionWhiteboard, getAvailableBots } = await import('./session-manager.js');
               ensureSessionWhiteboard(current);
@@ -5106,6 +5356,7 @@ export async function handleCommand(
                   chatId: current.chatId,
                   whiteboardId: current.session.whiteboardId,
                   substituteTrigger: current.pendingSubstituteTrigger,
+                  displayText: [current.pendingCodexAppText, ...(current.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n'),
                   codexAppText: current.pendingCodexAppText,
                   acceptedInput: current.pendingAcceptedInput,
                   codexAppApplicationContext: current.pendingCodexAppApplicationContext,
@@ -5126,24 +5377,9 @@ export async function handleCommand(
               );
             }
             if (pendingRawInput && hasBufferedInput && wrappedInput) {
-              current.pendingFollowUpInput = {
-                userPrompt: current.pendingCodexAppText !== undefined || current.pendingCodexAppFollowUps
-                  ? [current.pendingCodexAppText ?? '', ...(current.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n')
-                  : pendingPrompt || current.pendingFollowUps?.join('\n\n') || '',
-                cliInput: wrappedInput.content,
-                ...(typeof current.pendingPromptEnqueuedAt === 'number'
-                  && Number.isFinite(current.pendingPromptEnqueuedAt) && current.pendingPromptEnqueuedAt >= 0
-                  ? { enqueuedAt: current.pendingPromptEnqueuedAt }
-                  : {}),
-                ...((current.pendingFollowUpTurnIds?.at(-1) ?? current.pendingFollowUpTurnId)
-                  ? { turnId: current.pendingFollowUpTurnIds?.at(-1) ?? current.pendingFollowUpTurnId }
-                  : {}),
-                ...(effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true && wrappedInput.codexAppInput
-                  ? { codexAppInput: wrappedInput.codexAppInput }
-                  : {}),
-                ...(wrappedInput.localImages?.length ? { localImages: wrappedInput.localImages } : {}),
-                codexAppInputGateFrozen: true,
-              };
+              current.pendingFollowUpInput = buildPendingRawFollowUp(
+                current, wrappedInput, effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true,
+              );
             }
             if (pendingRawInput) rememberLastCliInput(current, pendingRawInput, pendingRawInput, current.pendingRawTurnId ?? current.pendingTurnId ?? current.session.pendingRepoSetup?.turnId);
             else if (hasBufferedInput && wrappedInput) rememberLastCliInput(current, pendingPrompt, wrappedInput, current.pendingTurnId ?? current.session.pendingRepoSetup?.turnId);
@@ -5276,7 +5512,7 @@ export async function handleCommand(
             // teardown before claiming the card or mutating any state so a
             // refusal leaves the current session fully retryable.
             try {
-              teardownAuthoritativePersistentBackingBeforeClose(ds!);
+              if (!resetOnlyLoops) teardownAuthoritativePersistentBackingBeforeClose(ds!);
             } catch (err) {
               const reason = err instanceof Error ? err.message : String(err);
               logger.warn(`[${logTag}] Repo switch refused because backing teardown was not proven: ${reason}`);
@@ -5292,6 +5528,19 @@ export async function handleCommand(
             // card), so `claude --resume` later would reopen the old context in
             // the new repo's cwd. The new repo is pinned onto the fresh session
             // below instead.
+            let resetAdmission: WorkerForkAdmission | undefined;
+            let resetDeferredReplySent = false;
+            let resetFailureReplySent = false;
+            let resetNativeRenameRequested = false;
+            const requestResetNativeRename = (target: DaemonSession) => {
+              const title = target.session.nativeSessionTitle?.trim();
+              if (!title || resetNativeRenameRequested) return;
+              resetNativeRenameRequested = true;
+              const renamed = requestAgentSessionRename(target, title);
+              if (renamed.status !== 'requested') {
+                logger.warn(`[${logTag}] OnlyLoops native rename after reset was ${renamed.status}`);
+              }
+            };
             const targetSessionId = ds!.session.sessionId;
             const switched = await withBotTurnMutation(ds!.larkAppId, async () => {
               const candidate = [...activeSessions.values()].find(
@@ -5316,7 +5565,20 @@ export async function handleCommand(
                 if (hasProtectedSessionMutationOwnership(current)) {
                   return { ok: false as const, error: 'dispatch_pending' as const };
                 }
+                if (onlyLoopsResetInFlight.has(current)) {
+                  return { ok: false as const, error: 'reset_inflight' as const };
+                }
                 const closedCard = await buildClosedSessionCardAsync(current, loc);
+                if (resetOnlyLoops) {
+                  if (onlyLoopsResetHasUnsupportedP2pTopic(current)) {
+                    return { ok: false as const, error: 'reset_unsupported' as const };
+                  }
+                  if (current.session.sessionId !== targetSessionId || activeSessions.get(key) !== current
+                    || !canResetOnlyLoops(current) || !canOperateForCommandMessage(current.larkAppId, current.chatId, message)) {
+                    return { ok: false as const, error: 'session_replaced' as const };
+                  }
+                  teardownAuthoritativePersistentBackingBeforeClose(current);
+                }
                 const oldSession = current.session;
                 const closeResult = await closeWorkerPoolSession(targetSessionId);
                 // A refused close (remote cancellation unproven) leaves the row
@@ -5348,49 +5610,143 @@ export async function handleCommand(
                 current.repoCardMessageId = undefined;
 
                 const predecessorRevision = current.session.sessionRuntimeContract?.session.revision ?? 0;
-                const session = sessionStore.createSession(
-                  current.chatId,
-                  current.scope === 'chat' ? oldSession.rootMessageId : rootId,
-                  displayName,
-                  current.chatType,
-                  current.scope,
-                  { source: 'ordinary-feishu' },
-                );
+                const anchor = current.scope === 'chat' ? oldSession.rootMessageId : rootId;
+                const setReplacementFields = (session: DaemonSession['session']) => {
+                  session.workingDir = selectedPath;
+                  session.larkAppId = current.larkAppId;
+                  if (sessionContractPrimary(current.larkAppId)) {
+                    session.durablePrimaryPredecessor = {
+                      sessionId: oldSession.sessionId, contractRevision: predecessorRevision,
+                    };
+                  }
+                  session.chatDisplayName = oldSession.chatDisplayName;
+                  session.ownerOpenId = oldSession.ownerOpenId;
+                  session.creatorOpenId = oldSession.creatorOpenId;
+                  session.lastCallerOpenId = oldSession.lastCallerOpenId;
+                };
+                let session: DaemonSession['session'];
+                if (resetOnlyLoops) {
+                  // Write the complete replacement in one transaction. A separate
+                  // update could leave a durable, unconfigured active row on failure.
+                  try {
+                    session = sessionStore.createSessionWithOwnedMutation({
+                      chatId: current.chatId, rootMessageId: anchor, title: displayName,
+                      chatType: current.chatType, scope: current.scope,
+                      intent: { source: 'ordinary-feishu' }, ownedSessionIds: [],
+                    }, (_, created) => {
+                      setReplacementFields(created);
+                      created.cliId = 'onlyloops';
+                      // Keep the launch identity used by ordinary sessions that
+                      // have no cliLaunchSnapshot. Otherwise sessionAgentConfig
+                      // re-freezes the replacement from the live Bot config.
+                      created.agentFrozen = oldSession.agentFrozen;
+                      created.cliRuntime = oldSession.cliRuntime && structuredClone(oldSession.cliRuntime);
+                      created.cliPathOverride = oldSession.cliPathOverride;
+                      created.cliConfigDir = oldSession.cliConfigDir;
+                      created.wrapperCli = oldSession.wrapperCli;
+                      created.cliLaunchMode = oldSession.cliLaunchMode;
+                      created.modelBackendVariant = oldSession.modelBackendVariant;
+                      created.ownerUnionId = oldSession.ownerUnionId;
+                      created.titleSource = oldSession.titleSource;
+                      created.titleUpdatedAt = oldSession.titleUpdatedAt;
+                      created.nativeSessionTitle = oldSession.nativeSessionTitle;
+                      created.nativeSessionTitleUserDefined = oldSession.nativeSessionTitleUserDefined;
+                      // Reset keeps the same topic and directory; keep the
+                      // current title (topic seed or manual rename) instead of
+                      // labeling the replacement with the CLI name.
+                      created.title = oldSession.title || displayName;
+                      created.model = oldSession.model;
+                      created.cliLaunchSnapshot = oldSession.cliLaunchSnapshot && structuredClone(oldSession.cliLaunchSnapshot);
+                      created.groupDefaultModels = oldSession.groupDefaultModels;
+                      created.modelPin = oldSession.modelPin && { ...oldSession.modelPin };
+                      created.reasoningEffort = oldSession.reasoningEffort;
+                      created.initialUserTurnPending = true;
+                    }).session;
+                  } catch (err) {
+                    logger.error(`[${logTag}] OnlyLoops reset failed after close: ${String(err)}`);
+                    return { ok: false as const, error: 'reset_failed' as const, closedCard };
+                  }
+                } else {
+                  session = sessionStore.createSession(current.chatId, anchor, displayName,
+                    current.chatType, current.scope, { source: 'ordinary-feishu' });
+                  setReplacementFields(session);
+                }
                 current.session = session;
                 current.lastUserPrompt = undefined;
                 current.lastCliInput = undefined;
                 current.lastCliInputTurnId = undefined;
                 current.workingDir = selectedPath;
-                session.workingDir = selectedPath;
-                session.larkAppId = current.larkAppId;
-                if (sessionContractPrimary(current.larkAppId)) {
-                  session.durablePrimaryPredecessor = {
-                    sessionId: oldSession.sessionId, contractRevision: predecessorRevision,
-                  };
-                }
-                session.chatDisplayName = oldSession.chatDisplayName;
-                session.ownerOpenId = oldSession.ownerOpenId;
-                session.creatorOpenId = oldSession.creatorOpenId;
-                session.lastCallerOpenId = oldSession.lastCallerOpenId;
                 current.streamCardId = undefined;
                 current.streamCardNonce = undefined;
                 current.streamCardPending = undefined;
                 current.streamCardPendingTurnId = undefined;
                 rehomeReplyTargetState(current);
-                sessionStore.updateSession(session);
+                if (!resetOnlyLoops) sessionStore.updateSession(session);
                 current.hasHistory = false;
                 activeSessions.set(key, current);
+                let start: WorkerForkAdmission = 'accepted';
+                if (resetOnlyLoops) {
+                  const resetToken = Symbol('onlyloops-reset');
+                  const launchSessionId = current.session.sessionId;
+                  const resetLaunch = {
+                    sessionId: launchSessionId,
+                    isCurrent: () => activeSessions.get(key) === current
+                      && current.session.sessionId === launchSessionId && current.session.status === 'active',
+                  };
+                  let forkReturned: boolean;
+                  try {
+                    forkReturned = forkWorker(current, '', false, {
+                      onAdmission: value => {
+                        if (value !== 'deferred' && onlyLoopsResetInFlight.get(current) === resetToken) {
+                          onlyLoopsResetInFlight.delete(current);
+                        }
+                        // A replay from an older replacement may settle its own
+                        // token, but must not mutate or notify the newer session.
+                        if (!resetLaunch.isCurrent()) return;
+                        resetAdmission = value;
+                        if (value === 'accepted') requestResetNativeRename(current);
+                        if (value === 'rejected' && resetDeferredReplySent && !resetFailureReplySent) {
+                          resetFailureReplySent = true;
+                          void sessionReply(rootId, t('cmd.onlyloops.reset_start_failed', undefined, loc))
+                            .catch(error => logger.warn(`[${logTag}] OnlyLoops reset rejection reply failed: ${String(error)}`));
+                        }
+                      },
+                    });
+                  } catch (error) {
+                    resetAdmission = 'rejected';
+                    forkReturned = false;
+                    logger.warn(`[${logTag}] OnlyLoops reset worker start threw: ${String(error)}`);
+                  }
+                  // Real forkWorker reports terminal/deferred admission. Keep a
+                  // compatibility fallback for older adapters and test doubles.
+                  start = resetAdmission ?? (forkReturned !== false && current.worker && !current.worker.killed
+                    ? 'accepted' : 'rejected');
+                  if (start === 'deferred') onlyLoopsResetInFlight.set(current, resetToken);
+                  if (start === 'accepted' && resetLaunch.isCurrent()) requestResetNativeRename(current);
+                  markInitialUserTurnPending(current);
+                  return { ok: true as const, current, closedCard, cardToWithdraw, start, resetLaunch };
+                }
                 forkWorker(current, '', false);
                 // Brand-new CLI in a brand-new session record: it has never
                 // seen the botmux opening context either, so the next real
                 // business message is its new-topic first turn (same invariant
                 // as the pending path).
                 markInitialUserTurnPending(current);
-                return { ok: true as const, current, closedCard, cardToWithdraw };
+                return { ok: true as const, current, closedCard, cardToWithdraw, start };
               });
             });
             if (!switched.ok) {
-              if (switched.error === 'dispatch_pending') {
+              if (switched.error === 'reset_inflight') {
+                await replyHere(t('cmd.onlyloops.reset_inflight', undefined, loc));
+              } else if (switched.error === 'reset_unsupported') {
+                await replyHere(t('cmd.onlyloops.reset_unsupported', undefined, loc));
+              } else if (switched.error === 'reset_failed') {
+                await replyHere(t('cmd.onlyloops.reset_failed', undefined, loc));
+                await deliverEphemeralOrReply(ds!, message.senderId, switched.closedCard, 'interactive',
+                  () => sessionReply(rootId, scrubRepoCard(switched.closedCard), 'interactive'), deps.invocationReplyTarget);
+              } else if (resetOnlyLoops) {
+                await replyHere(t('cmd.onlyloops.reset_unavailable', undefined, loc));
+              } else if (switched.error === 'dispatch_pending') {
                 await sessionReply(
                   rootId,
                   '当前 Codex App 仍有未结算消息，暂不能切换仓库；请等待本轮完成或关闭会话。',
@@ -5431,7 +5787,28 @@ export async function handleCommand(
               () => sessionReply(rootId, scrubRepoCard(switched.closedCard), 'interactive'),
               deps.invocationReplyTarget,
             );
-            await sessionReply(rootId, scrubRepoText(t('cmd.repo.switched_to', { name: displayName }, loc)));
+            if (resetOnlyLoops) {
+              if ('resetLaunch' in switched && switched.resetLaunch?.isCurrent() === false) {
+                logger.warn(`[${logTag}] OnlyLoops reset result superseded by another session replacement`);
+                return false;
+              }
+              const start = resetAdmission ?? switched.start;
+              if (start === 'deferred') {
+                await sessionReply(rootId, t('cmd.onlyloops.reset_deferred', undefined, loc));
+                resetDeferredReplySent = true;
+                // Cover a rejection that raced the deferred receipt itself;
+                // later rejections are delivered by onAdmission above.
+                if (resetAdmission === 'rejected' && !resetFailureReplySent) {
+                  resetFailureReplySent = true;
+                  await sessionReply(rootId, t('cmd.onlyloops.reset_start_failed', undefined, loc));
+                }
+              } else {
+                await sessionReply(rootId, t(start === 'accepted'
+                  ? 'cmd.onlyloops.reset_done' : 'cmd.onlyloops.reset_start_failed', undefined, loc));
+              }
+            } else {
+              await sessionReply(rootId, scrubRepoText(t('cmd.repo.switched_to', { name: displayName }, loc)));
+            }
             if (switched.cardToWithdraw) {
               try { await deleteMessage(switched.current.larkAppId, switched.cardToWithdraw); }
               catch { /* best-effort */ }
@@ -5444,6 +5821,11 @@ export async function handleCommand(
           logger.info(`[${logTag}] Repo selected via ${how}: ${selectedPath}`);
           return true;
         };
+
+        if (resetOnlyLoops && ds) {
+          await commitRepoSelection(ds.workingDir ?? ds.session.workingDir ?? getSessionWorkingDir(ds), 'OnlyLoops', cmd);
+          break;
+        }
 
         // `/repo wt <N|name|path> [branch]` → create a worktree off the repo's
         // remote default branch and open THAT as the session repo. Without a
@@ -6191,8 +6573,10 @@ export async function handleCommand(
           const qoderModeValue = effectiveCliId === 'qodercli'
             ? (ds.activeRuntimeMode ?? ds.session.qoderMode)
             : undefined;
+          const execution = alive && effectiveCliId === 'codex-app' ? codexAppExecutionLine(ds, loc) : undefined;
           const lines = [
             `Session: ${ds.session.sessionId}`,
+            ...(execution ? [execution] : []),
             ...[modelPinText(resolveSessionModelPinView(ds, botCfg))].filter((s): s is string => !!s),
             ...(ds.session.cliInstanceBinding ? [`Codex instance: ${ds.session.cliInstanceBinding.instanceId ?? 'legacy'} (${ds.session.cliInstanceBinding.source}; ${ds.session.creationSource ?? 'legacy'})`] : []),
             ...(agyAccountLine ? [agyAccountLine] : []),
@@ -6472,8 +6856,9 @@ export async function handleCommand(
         // Any reply carrying an authorization link reaches only the sender: a
         // group member opening someone else's link would authorize as THEMSELVES.
         const loginChatId = ds?.chatId ?? message.chatId;
+        const loginChatType = ds?.chatType ?? message.chatType;
         const authLinkReply = (text: string, privateCommand = '/login') => deliverAuthLink({
-          privateChat: (ds?.chatType ?? message.chatType) === 'p2p',
+          privateChat: loginChatType === 'p2p',
           openId: isUsableOpenId(loginOpenId) ? loginOpenId : undefined,
           text,
           replyInPlace: content => sessionReply(rootId, content),
@@ -6483,6 +6868,51 @@ export async function handleCommand(
           locale: loc,
           privateCommand,
         });
+        const localOAuthCardReply = async (
+          authUrl: string,
+          state: string,
+          requested: string[],
+          titleKey: 'cmd.login.title' | 'cmd.login.scope_title' | 'cmd.login.tags_title' = 'cmd.login.title',
+        ) => {
+          // Without a verified sender there is no safe interactive-card owner.
+          // Keep the legacy per-app flow and its existing paste-back instructions.
+          if (!isUsableOpenId(loginOpenId)) {
+            await authLinkReply(loginPromptLines(authUrl, loc, titleKey).join('\n'));
+            return;
+          }
+          const openId = loginOpenId;
+          const track = (url: string, oauthState: string) => trackAuthorizationCodeRequest({
+            appId: botCfg2.larkAppId,
+            appSecret: botCfg2.larkAppSecret,
+            brand: normalizeBrand(botCfg2.brand),
+            openId,
+            state: oauthState,
+            authUrl: url,
+            isCurrent: () => loginSourceStillCurrent('lark-user'),
+            ...(botCfg2.openApiBaseUrl ? { openApiBaseUrl: botCfg2.openApiBaseUrl } : {}),
+            ...(botCfg2.clientAssertion ? { clientAssertion: botCfg2.clientAssertion } : {}),
+          });
+          await deliverUserAuthorizationCard({
+            appId: botCfg2.larkAppId,
+            botName: effectiveBotDisplayName(getBot(botCfg2.larkAppId)),
+            openId,
+            locale: loc,
+            privateChat: loginChatType === 'p2p',
+            authorization: track(authUrl, state),
+            ...(loginChatId ? { chatId: loginChatId } : {}),
+            replyText: content => sessionReply(rootId, content),
+            replyCard: card => sessionReply(rootId, card, 'interactive'),
+            outOfRange: () => outOfRangeEscalation(botCfg2.larkAppId, openId),
+            isCurrent: () => loginSourceStillCurrent('lark-user'),
+            recovery: {
+              kind: LOCAL_LOGIN_CARD_RECOVERY_KIND,
+              payload: {
+                requested: [...requested], governed: larkGoverned, source: larkSource,
+                ...(loginChatType ? { chatType: loginChatType } : {}),
+              },
+            },
+          });
+        };
         // Sessions on the managed lark-cli binding authorize the receiving app;
         // legacy sessions keep the original login flow below. Decided from
         // configuration, so a new topic's first /login (no worker yet) gets the
@@ -6499,6 +6929,7 @@ export async function handleCommand(
             apiOnly: botCfg2.apiOnly,
             adoptMode: !!ds.session.adoptedFrom,
             existingAppServerEndpoint: ds.session.existingAppServerEndpoint,
+            sharedServer: ds.session.sharedServer,
             backendType: ds.session.backendType ?? botCfg2.backendType ?? config.daemon.backendType,
             larkToolBinding: botCfg2.larkToolBinding,
           },
@@ -6595,13 +7026,14 @@ export async function handleCommand(
             const platformLoginCurrent = () =>
               (!includePlatformLark || loginSourceStillCurrent('lark-user'))
               && (!includePlatformBytedcli || loginSourceStillCurrent('bytecloud'));
+            const loginTurnId = message.messageId;
             const asked = await askPlatformToAuthorize({
               botConfig: botCfg2,
-              ...(ds ? {
-                sessionId: ds.session.sessionId,
-                replyAnchor: platformAuthorizationReplyAnchorFor(ds, message.messageId),
-              } : {}),
-              turnId: message.messageId,
+              ...(ds ? { sessionId: ds.session.sessionId } : {}),
+              turnId: loginTurnId,
+              ...(ds
+                ? { replyAnchor: platformAuthorizationReplyAnchorFor(ds, loginTurnId) }
+                : { replyAnchor: { replyToMessageId: loginTurnId, rootMessageId: message.rootId } }),
               ...(isUsableOpenId(loginOpenId) ? { openId: loginOpenId } : {}),
               ...(message.senderUnionId ? { unionId: message.senderUnionId } : {}),
               isCurrent: platformLoginCurrent,
@@ -6613,7 +7045,8 @@ export async function handleCommand(
                 : asked.kind === 'ready' ? t('cmd.login.platform_ready', undefined, loc)
                   : asked.kind === 'undeliverable' ? t('cmd.login.platform_undeliverable', { url: platformCredsUrl }, loc)
                     : asked.kind === 'request_cap' ? t('cmd.login.platform_request_cap', { url: platformCredsUrl }, loc)
-                      : t('cmd.login.platform_unavailable', undefined, loc));
+                      : asked.kind === 'scope_not_enabled' ? t('provider_auth.platform_scope_not_enabled', { scopes: asked.notEnabledScopes.join(' ') }, loc)
+                        : t('cmd.login.platform_unavailable', undefined, loc));
             } else {
               const which = [includePlatformLark ? 'lark-cli' : '', includePlatformBytedcli ? 'bytedcli' : ''].filter(Boolean).join(' / ');
               const provider = [includePlatformLark ? t('trigger_user_auth.provider_lark', undefined, loc) : '',
@@ -6632,9 +7065,8 @@ export async function handleCommand(
 
         if (larkBound && ((subCmd === '' && !localBytedcliAlongsidePlatform) || subCmd === 'lark')) {
           if (!loginSourceStillCurrent('lark-user')) { await replyPolicyChanged(); break; }
-          const { authUrl } = generateAuthUrl(botCfg2.larkAppId, botCfg2.larkAppSecret,
-            normalizeBrand(botCfg2.brand), [], loginOpenId, botCfg2.openApiBaseUrl);
-          await authLinkReply(loginPromptLines(authUrl, loc).join('\n'));
+          const { authUrl, state } = generateLocalAuthorization(botCfg2, [], loginOpenId);
+          await localOAuthCardReply(authUrl, state, []);
           break;
         }
 
@@ -6773,19 +7205,8 @@ export async function handleCommand(
             await sessionReply(rootId, t('cmd.login.scope_unknown', { scopes: unknown.join(' ') }, loc));
             break;
           }
-          const { authUrl: scopedUrl } = generateAuthUrl(
-            botCfg2.larkAppId,
-            botCfg2.larkAppSecret,
-            normalizeBrand(botCfg2.brand),
-            requested,
-            loginOpenId,
-            botCfg2.openApiBaseUrl,
-          );
-          await authLinkReply([
-            ...loginPromptLines(scopedUrl, loc, 'cmd.login.scope_title'),
-            '',
-            t('cmd.login.scope_footer', { scopes: requested.join(' ') }, loc),
-          ].join('\n'));
+          const { authUrl: scopedUrl, state: scopedState } = generateLocalAuthorization(botCfg2, requested, loginOpenId);
+          await localOAuthCardReply(scopedUrl, scopedState, requested, 'cmd.login.scope_title');
           break;
         }
 
@@ -6848,39 +7269,18 @@ export async function handleCommand(
         // im:feed_group_v1 scope（与 /subscribe-lark-doc 的专项 scope 同款模式，
         // 不污染通用 /login）。授权完成后 feed-group 标签模式全自动挂载。
         if (subCmd === 'tags' || subCmd === 'tag' || subCmd === '标签') {
-          const { authUrl: tagAuthUrl } = generateAuthUrl(
-            botCfg2.larkAppId,
-            botCfg2.larkAppSecret,
-            normalizeBrand(botCfg2.brand),
-            FEED_GROUP_OAUTH_SCOPES,
-            loginOpenId,
-            botCfg2.openApiBaseUrl,
+          const { authUrl: tagAuthUrl, state: tagAuthState } = generateLocalAuthorization(
+            botCfg2, FEED_GROUP_OAUTH_SCOPES, loginOpenId,
           );
-          await authLinkReply([
-            ...loginPromptLines(tagAuthUrl, loc, 'cmd.login.tags_title'),
-            '',
-            t('cmd.login.tags_footer', undefined, loc),
-          ].join('\n'));
+          await localOAuthCardReply(tagAuthUrl, tagAuthState, FEED_GROUP_OAUTH_SCOPES, 'cmd.login.tags_title');
           break;
         }
         if (larkPlatformOnly) {
           await sessionReply(rootId, t('cmd.login.provider_usage', undefined, loc));
           break;
         }
-        const { authUrl } = generateAuthUrl(
-          botCfg2.larkAppId,
-          botCfg2.larkAppSecret,
-          normalizeBrand(botCfg2.brand),
-          [],
-          loginOpenId,
-          botCfg2.openApiBaseUrl,
-        );
-        await authLinkReply([
-          ...loginPromptLines(authUrl, loc),
-          '',
-          t('cmd.login.footer', undefined, loc),
-          t('cmd.login.status_hint', undefined, loc),
-        ].join('\n'));
+        const { authUrl, state } = generateLocalAuthorization(botCfg2, [], loginOpenId);
+        await localOAuthCardReply(authUrl, state, []);
         break;
       }
 
@@ -6920,16 +7320,7 @@ export async function handleCommand(
         // 旧流程：文档 scope 不污染通用 /login；缺少时由本命令发专用 OAuth 链接。
         const subCfg = getBot(larkAppId).config;
         const replyDocLogin = async () => {
-          const { authUrl } = generateAuthUrl(
-            subCfg.larkAppId,
-            subCfg.larkAppSecret,
-            normalizeBrand(subCfg.brand),
-            DOC_COMMENT_OAUTH_SCOPES,
-            // 归属到下这条 /subscribe-lark-doc 的人：订阅是他建立的，之后的评论
-            // 读写就按他的权限走。
-            message.senderId,
-            subCfg.openApiBaseUrl,
-          );
+          const { authUrl } = generateLocalAuthorization(subCfg, DOC_COMMENT_OAUTH_SCOPES, message.senderId);
           await deliverAuthLink({
             privateChat: (ds.chatType ?? message.chatType) === 'p2p',
             openId: isUsableOpenId(message.senderId) ? message.senderId : undefined,
@@ -7326,6 +7717,8 @@ export async function handleCommand(
               await sessionReply(rootId, t('cmd.resume.fork_unsupported', { cli: cliName, id: session.sessionId }, loc));
             } else if (forked.error === 'workspace_retired') {
               await sessionReply(rootId, t('card.action.resume_workspace_retired', undefined, loc));
+            } else if (forked.error === 'fork_scratch_unsupported') {
+              await sessionReply(rootId, t('cmd.resume.fork_scratch_unsupported', { id: session.sessionId }, loc));
             } else if (forked.error === 'adopt_not_forkable') {
               await sessionReply(rootId, t('cmd.fork.adopt_not_forkable', undefined, loc));
             } else if (forked.error === 'not_started_yet') {
@@ -7352,6 +7745,10 @@ export async function handleCommand(
           await replyTransferInProgress(replyHere, loc);
           break;
         }
+        if (ds?.session.sharedServer?.transport === 'agy-connect') {
+          await sessionReply(rootId, t('cmd.antigravity_shared_adopt.already_attached', undefined, loc));
+          break;
+        }
         if (ds?.session.existingAppServerEndpoint) {
           await sessionReply(rootId, t('cmd.codex_existing_app_server_adopt.already_attached', undefined, loc));
           break;
@@ -7365,7 +7762,15 @@ export async function handleCommand(
           break;
         }
         const botCfgForAdopt = ds ? getBot(ds.larkAppId).config : (larkAppId ? getBot(larkAppId).config : undefined);
-        if (botCfgForAdopt?.cliId === 'codex-app' || botCfgForAdopt?.existingAppServer) {
+        if (botCfgForAdopt?.cliId === 'antigravity' && isAntigravityExistingAppServerConfig(botCfgForAdopt.existingAppServer)) {
+          if (!ds) {
+            await replyNoSession(replyHere, loc);
+            break;
+          }
+          await handleAntigravitySharedAdoptCommand(adoptArgs, rootId, ds, deps, larkAppId);
+          break;
+        }
+        if (botCfgForAdopt?.cliId === 'codex-app' || isCodexExistingAppServerConfig(botCfgForAdopt?.existingAppServer)) {
           if (!ds) {
             await replyNoSession(replyHere, loc);
             break;
@@ -8894,20 +9299,25 @@ export async function handleCommand(
         const forkChildOwnerOpenId = forkByAdminOfOthers && !forkSenderIsBot
           ? forkSenderOpenId
           : undefined;
+        // Front guards (fork needs a clean, real, idle source — same as relay).
+        // Check shared-adopt BEFORE forkCapabilityError so shared Antigravity
+        // sessions report adopt_not_forkable rather than unsupported_backend.
+        if (isSharedAdoptSession(ds) && !ds.session.existingAppServerEndpoint) {
+          await sessionReply(rootId, t('cmd.fork.adopt_not_forkable', undefined, loc));
+          break;
+        }
         // Capability gate — refuse non-forkable backends up front with a clear,
         // typed message (mirrors the design doc §4 refusal). Cheap check before
         // we create any group.
-        const { isForkCapableSession } = await import('./worker-pool.js');
-        if (!isForkCapableSession(ds)) {
-          const cliName = getCliDisplayName((ds.session.cliId ?? getBot(forkAppId).config.cliId ?? 'claude-code') as CliId);
-          await sessionReply(rootId, t('cmd.fork.unsupported_backend', { cli: cliName }, loc));
+        const { forkCapabilityError } = await import('./worker-pool.js');
+        const forkGateError = forkCapabilityError(ds);
+        if (forkGateError === 'fork_scratch_unsupported') {
+          await sessionReply(rootId, t('cmd.fork.scratch_unsupported', undefined, loc));
           break;
         }
-
-        // Front guards (fork needs a clean, real, idle source — same as relay).
-        // These MUST run before creating either a topic root or a new group.
-        if (isSharedAdoptSession(ds) && !ds.session.existingAppServerEndpoint) {
-          await sessionReply(rootId, t('cmd.fork.adopt_not_forkable', undefined, loc));
+        if (forkGateError) {
+          const cliName = getCliDisplayName((ds.session.cliId ?? getBot(forkAppId).config.cliId ?? 'claude-code') as CliId);
+          await sessionReply(rootId, t('cmd.fork.unsupported_backend', { cli: cliName }, loc));
           break;
         }
         if (ds.pendingRepo) {
@@ -8988,6 +9398,7 @@ export async function handleCommand(
             const errKey = result.error === 'worker_busy' ? 'cmd.fork.mid_turn'
               : result.error === 'adopt_not_forkable' ? 'cmd.fork.adopt_not_forkable'
               : result.error === 'fork_unsupported_backend' ? 'cmd.fork.unsupported_backend'
+              : result.error === 'fork_scratch_unsupported' ? 'cmd.fork.scratch_unsupported'
               : result.error === 'not_started_yet' ? 'cmd.fork.not_started_yet'
               : result.error === 'source_changed' ? 'cmd.fork.source_changed'
               : result.error === 'source_check_failed' ? 'cmd.fork.source_check_failed'
@@ -9140,6 +9551,7 @@ export async function handleCommand(
             : forkResult.error === 'worker_busy' ? 'cmd.fork.mid_turn'
             : forkResult.error === 'adopt_not_forkable' ? 'cmd.fork.adopt_not_forkable'
             : forkResult.error === 'fork_unsupported_backend' ? 'cmd.fork.unsupported_backend'
+            : forkResult.error === 'fork_scratch_unsupported' ? 'cmd.fork.scratch_unsupported'
             : forkResult.error === 'not_started_yet' ? 'cmd.fork.not_started_yet'
             : forkResult.error === 'source_changed' ? 'cmd.fork.source_changed'
             : forkResult.error === 'source_check_failed' ? 'cmd.fork.source_check_failed'
@@ -9361,7 +9773,9 @@ export async function handleCommand(
         // config): an Antigravity ACP session has no TUI modal lists to show.
         const listTransport = effectiveCliId === 'antigravity'
           ? guardTransportFromEnv(ds?.initConfig?.env ?? botCfg?.env)
-          : undefined;
+          : effectiveCliId === 'doubao'
+            ? guardDoubaoTransportFromEnv(ds?.initConfig?.env ?? botCfg?.env)
+            : undefined;
         const adapterExcluded = noPassthrough ? new Set<string>() : new Set(resolveAdapterExcludedPassthroughCommands(larkAppId, effectiveCliId, listTransport));
         const botDisabled = noPassthrough && narrowFramed.length === 0
           ? new Set<string>()
@@ -9410,6 +9824,7 @@ export async function handleCommand(
               {
                 ...(adapterConfigDir ? { configDir: adapterConfigDir } : {}),
                 ...(effectiveCliId === 'antigravity' && listTransport ? { antigravityTransport: listTransport } : {}),
+                ...(effectiveCliId === 'doubao' && listTransport ? { doubaoTransport: listTransport } : {}),
               },
             );
           } catch (err) {
@@ -9442,7 +9857,9 @@ export async function handleCommand(
         const helpCliIdForPassthrough = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId;
         const helpTransport = helpCliIdForPassthrough === 'antigravity'
           ? guardTransportFromEnv(ds?.initConfig?.env ?? botCfg?.env)
-          : undefined;
+          : helpCliIdForPassthrough === 'doubao'
+            ? guardDoubaoTransportFromEnv(ds?.initConfig?.env ?? botCfg?.env)
+            : undefined;
         const passthroughCommands = [...resolvePassthroughCommands(helpAppId, helpCliIdForPassthrough, true, helpTransport)];
         const delegatedCommands = sessionDelegatedSlashCommands(botCfg, ds, config.daemon.backendType);
         const helpCliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg?.cliId ?? '';
@@ -9450,6 +9867,7 @@ export async function handleCommand(
           t('help.heading_session', undefined, loc),
           ...(helpCliId === 'atomcode'
             ? [t('cmd.effort.atomcode_usage', undefined, loc)]
+            : helpCliId === 'onlyloops' ? [t('cmd.onlyloops.reset_usage', undefined, loc), t('cmd.onlyloops.model_usage', undefined, loc), t('cmd.effort.onlyloops_usage', undefined, loc)]
             : helpCliId === 'qodercli'
               ? [t('cmd.effort.qoder_usage', undefined, loc), t('cmd.mode.qoder_usage', undefined, loc)]
               : helpCliId === 'codex-app'
@@ -9698,6 +10116,14 @@ async function blockRiffTakeover(
   return true;
 }
 
+function updateSessionWithOptionalOpeningTransition(
+  session: DaemonSession['session'],
+  options: ReturnType<typeof antigravitySharedOpeningTakeoverWriteOptions>,
+): void {
+  if (options.antigravitySharedBindingTransition) sessionStore.updateSession(session, options);
+  else sessionStore.updateSession(session);
+}
+
 export async function startCodexAppThreadSession(
   thread: CodexAppThreadSummary,
   ds: DaemonSession,
@@ -9709,7 +10135,9 @@ export async function startCodexAppThreadSession(
     deps.sessionReply(rid, content, msgType, larkAppId);
   const loc: Locale = localeForBot(ds.larkAppId ?? larkAppId);
   const botCfg = getBot(ds.larkAppId).config;
-  const existingAppServerEndpoint = botCfg.existingAppServer?.endpoint;
+  const existingAppServerEndpoint = isCodexExistingAppServerConfig(botCfg.existingAppServer)
+    ? botCfg.existingAppServer.endpoint
+    : undefined;
   // The existing App Server path uses the official Codex CLI; the Codex App
   // adapter cannot honor zero injection. Reject before changing the target,
   // including notifier adoption whose sessionReply is intentionally swallowed.
@@ -9730,9 +10158,28 @@ export async function startCodexAppThreadSession(
         && candidate.session.status === 'active',
     );
     if (!current || current !== ds) return { status: 'gone' as const };
-    if (hasProtectedSessionMutationOwnership(current)) {
+    if (hasProtectedSessionMutationOwnership(current) || current.session.antigravitySharedOpening?.phase === 'creating') {
       return { status: 'pending' as const, anchor: sessionAnchorId(current) };
     }
+    const previousSession = structuredClone(current.session);
+    const previousOpeningTakeover = captureAntigravitySharedOpeningTakeoverSnapshot(previousSession);
+    const captureCodexRuntime = () => ({
+      adoptedFrom: current.adoptedFrom ? structuredClone(current.adoptedFrom) : undefined,
+      workingDir: current.workingDir,
+      hasHistory: current.hasHistory,
+      currentTurnTitle: current.currentTurnTitle,
+      lastScreenContent: current.lastScreenContent,
+      lastScreenStatus: current.lastScreenStatus,
+    });
+    const previousCodexRuntime = captureCodexRuntime();
+    const restoreCodexRuntime = (runtime: ReturnType<typeof captureCodexRuntime>): void => {
+      current.adoptedFrom = runtime.adoptedFrom ? structuredClone(runtime.adoptedFrom) : undefined;
+      current.workingDir = runtime.workingDir;
+      current.hasHistory = runtime.hasHistory;
+      current.currentTurnTitle = runtime.currentTurnTitle;
+      current.lastScreenContent = runtime.lastScreenContent;
+      current.lastScreenStatus = runtime.lastScreenStatus;
+    };
     current.adoptedFrom = undefined;
     current.workingDir = thread.cwd;
     current.hasHistory = true;
@@ -9766,8 +10213,38 @@ export async function startCodexAppThreadSession(
       delete current.session.existingAppServerEndpoint;
     }
     current.session.adoptedFrom = undefined;
-    sessionStore.updateSession(current.session);
-    forkWorker(current, '', true);
+    updateSessionWithOptionalOpeningTransition(current.session,
+      consumeAntigravitySharedOpeningForTakeover(current.session, previousOpeningTakeover));
+    const importedOpeningTakeover = captureAntigravitySharedOpeningTakeoverSnapshot(current.session);
+    const importedCodexRuntime = captureCodexRuntime();
+    try {
+      forkWorker(current, '', true);
+    } catch (error) {
+      const rollbackWriteOptions = antigravitySharedOpeningTakeoverWriteOptions(
+        previousOpeningTakeover, importedOpeningTakeover,
+      );
+      for (const key of Object.keys(current.session)) delete (current.session as unknown as Record<string, unknown>)[key];
+      Object.assign(current.session, structuredClone(previousSession));
+      restoreCodexRuntime(previousCodexRuntime);
+      let rollbackError: unknown;
+      try {
+        updateSessionWithOptionalOpeningTransition(current.session, rollbackWriteOptions);
+      } catch (rollbackFailure) {
+        rollbackError = rollbackFailure;
+        // updateSession restores the actual durable row on failure. Keep the
+        // runtime on that imported route rather than claiming the rollback won.
+        restoreCodexRuntime(importedCodexRuntime);
+        logger.warn(`[adopt] Failed to roll back Codex App thread takeover: ${String(rollbackFailure)}`);
+      }
+      noteProjectAssociationChanged(current.session);
+      if (rollbackError) {
+        throw new Error(
+          `Codex App thread takeover failed: ${String(error)}; rollback failed: ${String(rollbackError)}`,
+          { cause: error },
+        );
+      }
+      throw error;
+    }
     noteProjectAssociationChanged(current.session);
     return { status: 'switched' as const, anchor: sessionAnchorId(current) };
   });
@@ -9792,6 +10269,412 @@ export async function startCodexAppThreadSession(
       loc,
     ),
   );
+}
+
+/**
+ * Guard against binding two active BotMux sessions to the same Antigravity
+ * shared-server conversationId. External surfaces (WebUI, native SSH CLI,
+ * AgentView) may share freely, while BotMux enforces at most one active BotMux
+ * binding per conversationId to prevent duplicate forwarding and write races.
+ */
+export function findConflictingAntigravitySharedBinding(
+  conversationId: string,
+  currentSessionId: string,
+  activeSessions: Iterable<Pick<DaemonSession, 'session'>>,
+  storedSessions: Iterable<Pick<import('../types.js').Session, 'sessionId' | 'status' | 'cliId' | 'cliSessionId' | 'sharedServer' | 'antigravitySharedOpening'>> = [],
+): string | undefined {
+  const target = conversationId.trim().toLowerCase();
+  if (!target) return undefined;
+  const matches = (
+    s: Pick<import('../types.js').Session, 'sessionId' | 'status' | 'cliId' | 'cliSessionId' | 'sharedServer' | 'antigravitySharedOpening'>,
+  ): boolean => {
+    if (s.sessionId === currentSessionId || s.status !== 'active') return false;
+    if (
+      s.sharedServer?.transport === 'agy-connect'
+      && typeof s.cliSessionId === 'string'
+      && s.cliSessionId.trim().toLowerCase() === target
+    ) {
+      return true;
+    }
+    if (
+      s.antigravitySharedOpening?.phase === 'created'
+      && typeof s.antigravitySharedOpening.conversationId === 'string'
+      && s.antigravitySharedOpening.conversationId.trim().toLowerCase() === target
+    ) {
+      return true;
+    }
+    return false;
+  };
+  for (const candidate of activeSessions) {
+    if (matches(candidate.session)) return candidate.session.sessionId;
+  }
+  for (const stored of storedSessions) {
+    if (matches(stored)) return stored.sessionId;
+  }
+  return undefined;
+}
+
+export function antigravitySharedBindingForSession(
+  ds: DaemonSession,
+  botCfg: BotConfig,
+): SharedServerBinding {
+  if (botCfg.cliId !== 'antigravity' || !isAntigravityExistingAppServerConfig(botCfg.existingAppServer)) {
+    throw new Error('Antigravity shared conversation attachment requires an antigravity bot with existingAppServer');
+  }
+  const effectiveEnv = sessionEffectiveEnvForSession(ds, botCfg);
+  return createAntigravitySharedServerBinding(botCfg.existingAppServer.serverFile, effectiveEnv.HOME);
+}
+
+async function handleAntigravitySharedAdoptCommand(
+  args: string,
+  rootId: string,
+  ds: DaemonSession,
+  deps: CommandHandlerDeps,
+  larkAppId?: string,
+): Promise<void> {
+  const sessionReply = (rid: string, content: string, msgType?: string) =>
+    deps.sessionReply(rid, content, msgType, larkAppId);
+  const loc: Locale = localeForBot(ds.larkAppId ?? larkAppId);
+  const botCfg = getBot(ds.larkAppId).config;
+  let sourceBinding: SharedServerBinding;
+  try {
+    sourceBinding = antigravitySharedBindingForSession(ds, botCfg);
+  } catch (err: any) {
+    await sessionReply(rootId, t('cmd.antigravity_shared_adopt.list_failed', { error: err?.message ?? String(err) }, loc));
+    return;
+  }
+  const sourceSession = ds.session;
+  const sourceActiveKey = activeSessionKey(ds);
+
+  const client = new AgyCliServerClient({
+    serverFile: sourceBinding.serverFile,
+    home: sourceBinding.home,
+  });
+
+  let conversations: AntigravitySharedConversationSummary[];
+  try {
+    conversations = await client.listConversations({ pageSize: 50 });
+  } catch (err: any) {
+    await sessionReply(rootId, t('cmd.antigravity_shared_adopt.list_failed', { error: err?.message ?? String(err) }, loc));
+    return;
+  }
+  if (
+    ds.session !== sourceSession
+    || ds.session.status !== 'active'
+    || activeSessionKey(ds) !== sourceActiveKey
+    || deps.activeSessions.get(sourceActiveKey) !== ds
+    || isSessionTransferring(ds)
+  ) {
+    await replyTransferInProgress((content) => sessionReply(rootId, content), loc);
+    return;
+  }
+
+  const trimmedArgs = args.trim();
+  if (trimmedArgs) {
+    const needle = trimmedArgs.toLowerCase();
+    let target = conversations.find(c => c.conversationId.toLowerCase() === needle);
+    if (!target && needle.length >= 4) {
+      const prefixMatches = conversations.filter(c => c.conversationId.toLowerCase().startsWith(needle));
+      if (prefixMatches.length === 1) {
+        target = prefixMatches[0];
+      } else if (prefixMatches.length > 1) {
+        await sessionReply(rootId, t('cmd.antigravity_shared_adopt.ambiguous_prefix', { prefix: trimmedArgs }, loc));
+        return;
+      }
+    }
+    if (!target) {
+      try {
+        target = await client.getConversation(trimmedArgs);
+      } catch (err: any) {
+        await sessionReply(rootId, t('cmd.antigravity_shared_adopt.list_failed', { error: err?.message ?? String(err) }, loc));
+        return;
+      }
+      if (
+        ds.session !== sourceSession
+        || ds.session.status !== 'active'
+        || activeSessionKey(ds) !== sourceActiveKey
+        || deps.activeSessions.get(sourceActiveKey) !== ds
+        || isSessionTransferring(ds)
+      ) {
+        await replyTransferInProgress((content) => sessionReply(rootId, content), loc);
+        return;
+      }
+    }
+    if (!target) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.conversation_not_found', { conversationId: trimmedArgs }, loc));
+      return;
+    }
+    try {
+      await startAntigravitySharedConversationSession(target, ds, deps, larkAppId, sourceBinding);
+    } catch (err: any) {
+      await sessionReply(rootId, t('cmd.antigravity_shared_adopt.start_failed', {
+        error: err?.message ?? String(err),
+      }, loc));
+    }
+    return;
+  }
+
+  if (conversations.length === 0) {
+    await sessionReply(rootId, t('cmd.antigravity_shared_adopt.no_conversations', undefined, loc));
+    return;
+  }
+
+  const cardJson = buildAntigravitySharedConvSelectCard(conversations, rootId, loc);
+  await sessionReply(rootId, cardJson, 'interactive');
+}
+
+export async function startAntigravitySharedConversationSession(
+  conversation: AntigravitySharedConversationSummary,
+  ds: DaemonSession,
+  deps: CommandHandlerDeps,
+  larkAppId: string | undefined,
+  sourceBinding: SharedServerBinding,
+): Promise<void> {
+  if (ds.session.cliInstanceBinding) {
+    throw new Error('A bound Codex instance session cannot attach to a shared Antigravity conversation; use a new session');
+  }
+  const sessionReply = (rid: string, content: string, msgType?: string) =>
+    deps.sessionReply(rid, content, msgType, larkAppId);
+  const loc: Locale = localeForBot(ds.larkAppId ?? larkAppId);
+  const title = antigravityConversationTitle(conversation);
+
+  if (isSessionTransferring(ds)) {
+    await replyTransferInProgress((content) => sessionReply(sessionAnchorId(ds), content), loc);
+    return;
+  }
+  if (await blockRiffTakeover(ds, sessionReply)) return;
+  if (await blockTakeoverWhilePendingRepo(ds, sessionReply)) return;
+
+  const targetSessionId = ds.session.sessionId;
+  const switched = await withBotTurnMutation(ds.larkAppId, async () => {
+    const current = [...deps.activeSessions.values()].find(
+      candidate => candidate.session.sessionId === targetSessionId
+        && candidate.session.status === 'active',
+    );
+    if (!current || current !== ds) return { status: 'gone' as const };
+    if (hasProtectedSessionMutationOwnership(current) || current.session.antigravitySharedOpening?.phase === 'creating') {
+      return { status: 'pending' as const, anchor: sessionAnchorId(current) };
+    }
+    if (
+      current.session.sharedServer
+      || current.session.existingAppServerEndpoint
+      || current.adoptedFrom
+      || current.session.adoptedFrom
+    ) {
+      return { status: 'already_attached' as const, anchor: sessionAnchorId(current) };
+    }
+    // The lookup result belongs to this exact serverFile + effective HOME. Bot
+    // config hot reload mutates the registered object in place, so recheck the
+    // descriptor INSIDE the same synchronous mutation section as the commit.
+    let currentSource: SharedServerBinding;
+    try {
+      currentSource = antigravitySharedBindingForSession(current, getBot(current.larkAppId).config);
+    } catch {
+      return { status: 'source_changed' as const, anchor: sessionAnchorId(current) };
+    }
+    if (!isDeepStrictEqual(currentSource, sourceBinding)) {
+      return { status: 'source_changed' as const, anchor: sessionAnchorId(current) };
+    }
+    const conflictSessionId = findConflictingAntigravitySharedBinding(
+      conversation.conversationId,
+      current.session.sessionId,
+      deps.activeSessions.values(),
+      sessionStore.listSessions(),
+    );
+    if (conflictSessionId) {
+      return { status: 'conflict' as const, anchor: sessionAnchorId(current), conflictSessionId };
+    }
+
+    const prevSnapshot = {
+      adoptedFrom: current.adoptedFrom,
+      workingDir: current.workingDir,
+      hasHistory: current.hasHistory,
+      currentTurnTitle: current.currentTurnTitle,
+      lastScreenContent: current.lastScreenContent,
+      lastScreenStatus: current.lastScreenStatus,
+      session: structuredClone(current.session),
+    };
+    const restoreRuntimeSnapshot = () => {
+      current.adoptedFrom = prevSnapshot.adoptedFrom;
+      current.workingDir = prevSnapshot.workingDir;
+      current.hasHistory = prevSnapshot.hasHistory;
+      current.currentTurnTitle = prevSnapshot.currentTurnTitle;
+      current.lastScreenContent = prevSnapshot.lastScreenContent;
+      current.lastScreenStatus = prevSnapshot.lastScreenStatus;
+    };
+    const restoreSessionSnapshot = () => {
+      // Object.assign alone leaves keys introduced by the failed transition.
+      for (const key of Object.keys(current.session)) delete (current.session as unknown as Record<string, unknown>)[key];
+      Object.assign(current.session, structuredClone(prevSnapshot.session));
+    };
+    const restoreRuntimeAfterWriteFailure = () => {
+      if (!current.session.sharedServer) {
+        restoreRuntimeSnapshot();
+        return;
+      }
+      current.adoptedFrom = current.session.adoptedFrom as DaemonSession['adoptedFrom'];
+      current.workingDir = current.session.workingDir;
+      current.hasHistory = true;
+    };
+    const hasCurrentBinding = () => (
+      current === ds
+      && current.session.status === 'active'
+      && current.session.cliSessionId === conversation.conversationId
+      && current.session.projectRouteRevision === importedRevision
+      && current.session.sharedServer?.transport === sourceBinding.transport
+      && current.session.sharedServer.serverFile === sourceBinding.serverFile
+      && current.session.sharedServer.home === sourceBinding.home
+    );
+    const isCurrentAttachment = () => (
+      hasCurrentBinding()
+      && current.session.lastHumanMessageAt === importedLastHumanMessageAt
+      && isDeepStrictEqual(current.session.lastTurn, importedLastTurn)
+    );
+
+    const cwd = current.workingDir ?? current.session.workingDir ?? getSessionWorkingDir(current);
+    current.adoptedFrom = undefined;
+    current.workingDir = cwd;
+    current.hasHistory = true;
+    current.currentTurnTitle = undefined;
+    current.lastScreenContent = undefined;
+    current.lastScreenStatus = undefined;
+    current.session.workingDir = cwd;
+    current.session.title = `Antigravity: ${title}`;
+    current.session.cliId = 'antigravity';
+    current.session.cliSessionId = conversation.conversationId;
+    current.session.sharedServer = structuredClone(sourceBinding);
+    delete current.session.antigravitySharedOpening;
+    delete current.session.existingAppServerEndpoint;
+    const importedRevision = (current.session.projectRouteRevision ?? 1) + 1;
+    const importedLastHumanMessageAt = current.session.lastHumanMessageAt;
+    const importedLastTurn = structuredClone(current.session.lastTurn);
+    current.session.projectRouteRevision = importedRevision;
+    current.session.projectImportSource = 'adopt';
+    markProjectImportPending(current.session);
+    // Do not reuse a frozen runner/wrapper/model from the temporary topic shell.
+    delete current.session.cliRuntime;
+    delete current.session.cliPathOverride;
+    delete current.session.wrapperCli;
+    delete current.session.cliLaunchMode;
+    delete current.session.model;
+    delete current.session.reasoningEffort;
+    delete current.session.qoderEffortIntent;
+    delete current.session.serviceTier;
+    delete current.session.agentFrozen;
+    current.session.adoptedFrom = undefined;
+    try {
+      sessionStore.updateSession(current.session, {
+        antigravitySharedBindingTransition: {
+          expectedSharedServer: prevSnapshot.session.sharedServer,
+          expectedCliSessionId: prevSnapshot.session.cliSessionId,
+          expectedLastTurn: prevSnapshot.session.lastTurn,
+          expectedLastHumanMessageAt: prevSnapshot.session.lastHumanMessageAt,
+        },
+      });
+    } catch (error) {
+      // updateSession restores the actual durable row on write failure. Mirror
+      // its runtime fields instead of claiming that our old snapshot won.
+      restoreRuntimeAfterWriteFailure();
+      throw error;
+    }
+
+    const replies: Promise<string>[] = [];
+    const queueReply = (key: string, params?: Record<string, string | number>) => {
+      const reply = sessionReply(sessionAnchorId(current), t(key, params, loc));
+      replies.push(reply);
+      void reply.catch(error => logger.warn(`[adopt] Failed to deliver shared-server admission reply: ${String(error)}`));
+    };
+    let admission: 'accepted' | 'deferred' | 'rejected' | undefined;
+    let terminal = false;
+    let deferredReplySent = false;
+    const succeed = () => {
+      if (terminal) return;
+      terminal = true;
+      if (isCurrentAttachment()) queueReply('cmd.antigravity_shared_adopt.success', { title });
+    };
+    const reject = (cause?: unknown) => {
+      if (terminal) return;
+      terminal = true;
+      if (!hasCurrentBinding()) return;
+      if (!isCurrentAttachment() || hasProtectedSessionMutationOwnership(current)) {
+        // A newer human turn owns the current state. Do not roll it back, but
+        // never hide the late worker rejection either.
+        queueReply('cmd.antigravity_shared_adopt.rollback_failed', { error: String(cause ?? 'worker_rejected') });
+        return;
+      }
+      restoreRuntimeSnapshot();
+      restoreSessionSnapshot();
+      try {
+        sessionStore.updateSession(current.session, {
+          antigravitySharedBindingTransition: {
+            expectedSharedServer: sourceBinding,
+            expectedCliSessionId: conversation.conversationId,
+            expectedLastTurn: importedLastTurn,
+            expectedLastHumanMessageAt: importedLastHumanMessageAt,
+          },
+        });
+        noteProjectAssociationChanged(current.session);
+        queueReply('cmd.antigravity_shared_adopt.start_failed', { error: String(cause ?? 'worker_rejected') });
+      } catch (error) {
+        // The failed CAS leaves current.session on the actual durable row. Keep
+        // runtime state compatible with that row and make uncertainty visible.
+        restoreRuntimeAfterWriteFailure();
+        noteProjectAssociationChanged(current.session);
+        logger.warn(`[adopt] Failed to roll back shared-server attachment: ${String(error)}`);
+        queueReply('cmd.antigravity_shared_adopt.rollback_failed', { error: String(error) });
+      }
+    };
+    let started: boolean;
+    try {
+      started = (deps.forkWorkerForSharedAdopt ?? forkWorker)(current, '', true, {
+        onAdmission: value => {
+          admission = value;
+          if (value === 'accepted') succeed();
+          else if (value === 'rejected') reject();
+          else if (!terminal && !deferredReplySent) {
+            deferredReplySent = true;
+            if (isCurrentAttachment()) queueReply('cmd.antigravity_shared_adopt.start_pending');
+          }
+        },
+      });
+    } catch (error) {
+      started = false;
+      reject(error);
+    }
+    noteProjectAssociationChanged(current.session);
+    // Real forkWorker reports accepted/rejected/deferred. Preserve compatibility
+    // with older mocks, but an explicit false without a callback is a rejection.
+    if (!admission) {
+      if (started === false) reject(new Error('worker admission refused'));
+      else succeed();
+    }
+    return { status: 'switched' as const, anchor: sessionAnchorId(current), replies };
+  });
+
+  if (switched.status === 'gone') {
+    await replyNoSession((content) => sessionReply(sessionAnchorId(ds), content), loc);
+    return;
+  }
+  if (switched.status === 'already_attached') {
+    await sessionReply(switched.anchor, t('cmd.antigravity_shared_adopt.already_attached', undefined, loc));
+    return;
+  }
+  if (switched.status === 'pending') {
+    await sessionReply(switched.anchor, t('cmd.antigravity_shared_adopt.pending_mutation', undefined, loc));
+    return;
+  }
+  if (switched.status === 'source_changed') {
+    await sessionReply(switched.anchor, t('cmd.antigravity_shared_adopt.source_changed', undefined, loc));
+    return;
+  }
+  if (switched.status === 'conflict') {
+    await sessionReply(
+      switched.anchor,
+      t('cmd.antigravity_shared_adopt.already_bound_other_topic', { sessionId: switched.conflictSessionId }, loc),
+    );
+    return;
+  }
+  await Promise.all(switched.replies);
 }
 
 export async function startAdoptSession(
@@ -9875,45 +10758,53 @@ export async function startAdoptSession(
         && candidate.session.status === 'active',
     );
     if (!current || current !== ds) return { status: 'gone' as const };
-    if (hasProtectedSessionMutationOwnership(current)) {
+    if (hasProtectedSessionMutationOwnership(current) || current.session.antigravitySharedOpening?.phase === 'creating') {
       return { status: 'pending' as const, anchor: sessionAnchorId(current) };
     }
-    const previousAdoptLineage = {
+    const captureAdoptLineage = () => ({
       workingDir: current.workingDir,
       adoptedFrom: current.adoptedFrom ? structuredClone(current.adoptedFrom) : undefined,
       confirmedTraeHome: current.confirmedTraeHome,
       persistentReattachUnconfirmedTraeHome: current.persistentReattachUnconfirmedTraeHome,
       session: {
+        ...captureAntigravitySharedOpeningTakeoverSnapshot(current.session),
         workingDir: current.session.workingDir,
         title: current.session.title,
         serviceTier: current.session.serviceTier,
         adoptedFrom: current.session.adoptedFrom ? structuredClone(current.session.adoptedFrom) : undefined,
-        cliSessionId: current.session.cliSessionId,
         projectRouteRevision: current.session.projectRouteRevision,
         projectImportSource: current.session.projectImportSource,
         projectImportPending: current.session.projectImportPending,
       },
-    };
-    const restorePreviousAdoptLineage = (): void => {
-      current.workingDir = previousAdoptLineage.workingDir;
-      current.adoptedFrom = previousAdoptLineage.adoptedFrom
-        ? structuredClone(previousAdoptLineage.adoptedFrom)
-        : undefined;
-      current.confirmedTraeHome = previousAdoptLineage.confirmedTraeHome;
-      current.persistentReattachUnconfirmedTraeHome = previousAdoptLineage.persistentReattachUnconfirmedTraeHome;
-      Object.assign(current.session, {
-        ...previousAdoptLineage.session,
-        adoptedFrom: previousAdoptLineage.session.adoptedFrom
-          ? structuredClone(previousAdoptLineage.session.adoptedFrom)
-          : undefined,
+    });
+    const previousAdoptLineage = captureAdoptLineage();
+    let importedAdoptLineage: ReturnType<typeof captureAdoptLineage> | undefined;
+    const applyAdoptLineage = (lineage: ReturnType<typeof captureAdoptLineage>): void => {
+      current.workingDir = lineage.workingDir;
+      current.adoptedFrom = lineage.adoptedFrom ? structuredClone(lineage.adoptedFrom) : undefined;
+      current.confirmedTraeHome = lineage.confirmedTraeHome;
+      current.persistentReattachUnconfirmedTraeHome = lineage.persistentReattachUnconfirmedTraeHome;
+      Object.assign(current.session, structuredClone(lineage.session), {
+        adoptedFrom: lineage.session.adoptedFrom ? structuredClone(lineage.session.adoptedFrom) : undefined,
       });
       // An absent old marker is a durable cleared notification. Preserve an
       // already-pending notification from an earlier import instead of losing it.
-      current.session.projectImportPending = previousAdoptLineage.session.projectImportPending ?? false;
+      current.session.projectImportPending = lineage.session.projectImportPending ?? false;
+    };
+    const restorePreviousAdoptLineage = (): { status: 'restored' } | { status: 'failed'; error: unknown } => {
+      const rollbackWriteOptions = importedAdoptLineage
+        ? antigravitySharedOpeningTakeoverWriteOptions(previousAdoptLineage.session, importedAdoptLineage.session)
+        : {};
+      applyAdoptLineage(previousAdoptLineage);
       try {
-        sessionStore.updateSession(current.session);
+        updateSessionWithOptionalOpeningTransition(current.session, rollbackWriteOptions);
+        return { status: 'restored' };
       } catch (err) {
+        // A failed CAS/write restores the imported durable row. Mirror its
+        // runtime fields instead of leaving a previous-lineage facade over it.
+        if (importedAdoptLineage) applyAdoptLineage(importedAdoptLineage);
         logger.warn(`[adopt] Failed to restore previous lineage after rejected adopt: ${String(err)}`);
+        return { status: 'failed', error: err };
       }
     };
     current.workingDir = target.cwd;
@@ -9929,16 +10820,27 @@ export async function startAdoptSession(
     current.session.projectRouteRevision = (current.session.projectRouteRevision ?? 1) + 1;
     current.session.projectImportSource = 'adopt';
     markProjectImportPending(current.session);
-    sessionStore.updateSession(current.session);
+    updateSessionWithOptionalOpeningTransition(current.session,
+      consumeAntigravitySharedOpeningForTakeover(current.session, previousAdoptLineage.session));
+    importedAdoptLineage = captureAdoptLineage();
     let admission: 'accepted' | 'rejected';
     try {
       admission = forkAdoptWorker(current);
     } catch (err) {
-      restorePreviousAdoptLineage();
+      const rollback = restorePreviousAdoptLineage();
+      if (rollback.status === 'failed') {
+        throw new Error(
+          `External session adopt failed: ${String(err)}; rollback failed: ${String(rollback.error)}`,
+          { cause: err },
+        );
+      }
       throw err;
     }
     if (admission !== 'accepted') {
-      restorePreviousAdoptLineage();
+      const rollback = restorePreviousAdoptLineage();
+      if (rollback.status === 'failed') {
+        return { status: 'rollback_failed' as const, anchor: sessionAnchorId(current), error: rollback.error };
+      }
       return { status: 'rejected' as const, anchor: sessionAnchorId(current) };
     }
     noteProjectAssociationChanged(current.session);
@@ -9946,6 +10848,10 @@ export async function startAdoptSession(
   });
   if (adopted.status === 'gone') {
     await replyNoSession((content) => sessionReply(sessionAnchorId(ds), content), loc);
+    return;
+  }
+  if (adopted.status === 'rollback_failed') {
+    await sessionReply(adopted.anchor, t('cmd.adopt.rollback_failed', { error: String(adopted.error) }, loc));
     return;
   }
   if (adopted.status === 'rejected') {
@@ -10036,6 +10942,10 @@ interface ResumeImportLineage {
     | 'workingDir'
     | 'cliSessionId'
     | 'cliConfigDir'
+    | 'antigravitySharedOpening'
+    | 'sharedServer'
+    | 'lastTurn'
+    | 'lastHumanMessageAt'
     | 'adoptedFrom'
     | 'title'
     | 'projectRouteRevision'
@@ -10056,8 +10966,8 @@ function captureResumeImportLineage(ds: DaemonSession): ResumeImportLineage {
     hasHistory: ds.hasHistory,
     initForkSession: ds.initConfig?.forkSession,
     session: {
+      ...captureAntigravitySharedOpeningTakeoverSnapshot(ds.session),
       workingDir: ds.session.workingDir,
-      cliSessionId: ds.session.cliSessionId,
       cliConfigDir: ds.session.cliConfigDir,
       adoptedFrom: ds.session.adoptedFrom ? structuredClone(ds.session.adoptedFrom) : undefined,
       title: ds.session.title,
@@ -10074,15 +10984,45 @@ function captureResumeImportLineage(ds: DaemonSession): ResumeImportLineage {
   };
 }
 
-function applyResumeImportLineage(ds: DaemonSession, lineage: ResumeImportLineage): void {
+function applyResumeImportRuntime(ds: DaemonSession, lineage: ResumeImportLineage): void {
   ds.workingDir = lineage.workingDir;
   ds.adoptedFrom = lineage.adoptedFrom ? structuredClone(lineage.adoptedFrom) : undefined;
   ds.confirmedTraeHome = lineage.confirmedTraeHome;
   ds.persistentReattachUnconfirmedTraeHome = lineage.persistentReattachUnconfirmedTraeHome;
   ds.hasHistory = lineage.hasHistory;
   if (ds.initConfig) ds.initConfig.forkSession = lineage.initForkSession;
-  Object.assign(ds.session, {
-    ...lineage.session,
+}
+
+function applyDurableResumeImportRuntime(
+  ds: DaemonSession,
+  durable: DaemonSession['session'],
+  imported: ResumeImportLineage,
+): void {
+  ds.workingDir = durable.workingDir;
+  ds.adoptedFrom = durable.adoptedFrom
+    ? structuredClone(durable.adoptedFrom) as DaemonSession['adoptedFrom']
+    : undefined;
+  const sameImportedRoute = durable.cliSessionId === imported.session.cliSessionId
+    && durable.workingDir === imported.session.workingDir
+    && isDeepStrictEqual(durable.adoptedFrom, imported.session.adoptedFrom);
+  // Confirmed-home state is runtime-only. Preserve it only when durable still
+  // is the imported route; a winning C route cannot inherit B/old-A attestation.
+  ds.confirmedTraeHome = sameImportedRoute ? imported.confirmedTraeHome : undefined;
+  ds.persistentReattachUnconfirmedTraeHome = sameImportedRoute
+    ? imported.persistentReattachUnconfirmedTraeHome : false;
+  ds.hasHistory = imported.hasHistory;
+  if (ds.initConfig) {
+    if (!sameImportedRoute) {
+      ds.initConfig.adoptMode = durable.adoptedFrom !== undefined;
+      ds.initConfig.cliSessionId = durable.cliSessionId;
+    }
+    ds.initConfig.forkSession = sameImportedRoute ? imported.initForkSession : durable.pendingForkSession;
+  }
+}
+
+function applyResumeImportLineage(ds: DaemonSession, lineage: ResumeImportLineage): void {
+  applyResumeImportRuntime(ds, lineage);
+  Object.assign(ds.session, structuredClone(lineage.session), {
     adoptedFrom: lineage.session.adoptedFrom ? structuredClone(lineage.session.adoptedFrom) : undefined,
   });
 }
@@ -10115,7 +11055,7 @@ export async function startResumeImportSession(
         && candidate.session.status === 'active',
     );
     if (!current || current !== ds) return { status: 'gone' as const };
-    if (hasProtectedSessionMutationOwnership(current)) {
+    if (hasProtectedSessionMutationOwnership(current) || current.session.antigravitySharedOpening?.phase === 'creating') {
       return { status: 'pending' as const, anchor: sessionAnchorId(current) };
     }
     const owningAppId = current.larkAppId || larkAppId;
@@ -10164,7 +11104,8 @@ export async function startResumeImportSession(
     // Resume sandbox decision is left to forkWorker (resume=true → not
     // sandboxed, matching restore semantics). Mark history so this is a resume.
     current.hasHistory = true;
-    sessionStore.updateSession(current.session);
+    updateSessionWithOptionalOpeningTransition(current.session,
+      consumeAntigravitySharedOpeningForTakeover(current.session, previousLineage.session));
 
     let importedLineage = captureResumeImportLineage(current);
     const importedRevision = current.session.projectRouteRevision;
@@ -10184,13 +11125,28 @@ export async function startResumeImportSession(
     );
     const rollback = (): 'restored' | 'stale' | 'failed' => {
       if (!importStillCurrent()) return 'stale';
+      const rollbackWriteOptions = antigravitySharedOpeningTakeoverWriteOptions(
+        previousLineage.session, importedLineage.session,
+      );
       applyResumeImportLineage(current, previousLineage);
       try {
-        sessionStore.updateSession(current.session);
+        updateSessionWithOptionalOpeningTransition(current.session, rollbackWriteOptions);
       } catch (error) {
-        // Keep memory faithful to the last durable image if the compensating
-        // write fails; never pretend the old lineage was restored successfully.
-        applyResumeImportLineage(current, importedLineage);
+        // Prefer the authoritative durable snapshot over either historical
+        // closure. In particular, never erase a receipt committed during a
+        // deferred wait by replaying importedLineage over the restored row.
+        const durable = sessionStore.getOwnedSession(current.session.sessionId);
+        if (durable) {
+          const durableSnapshot = structuredClone(durable);
+          for (const key of Object.keys(current.session)) delete (current.session as unknown as Record<string, unknown>)[key];
+          Object.assign(current.session, durableSnapshot);
+          applyDurableResumeImportRuntime(current, durableSnapshot, importedLineage);
+        } else {
+          // Lightweight/legacy stores may not expose an owned snapshot. Keep
+          // their established imported-image fallback without weakening the
+          // durable-row guarantee above.
+          applyResumeImportLineage(current, importedLineage);
+        }
         logger.warn(`[adopt] Failed to roll back resume import: ${String(error)}`);
         return 'failed';
       }

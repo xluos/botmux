@@ -73,6 +73,7 @@ function daemonScope(): Record<string, any> {
     // The extracted real noteTurnReceived calls the daemon-local hosted binder;
     // this adversarial suite covers async-answer identity, not hosted sources.
     bindHostedTurnSource: () => undefined,
+    noteSessionPrincipal: () => {}, sessionPrincipalOpenId: () => undefined,
     trustedCallerForInboundTurn: vi.fn(async () => ({ senderType: 'user', requestLarkAppId: 'app', requestUserOpenId: 'ou_owner' })),
     asyncInput: { threadId: 'thread', itemId: 'call', nativeTurnId: 'native-original' },
     codexAsyncAnswerSteerTarget, codexAsyncAnswerSteerable, larkTransportEnabled: () => true,
@@ -258,7 +259,7 @@ describe('correlated async answer adversarial production probes', () => {
       getStrictOwnerOpenId: () => undefined,
       beginReplyTargetTurn, identityPublicationConflicted: () => false,
       identityModelForPublication: () => 'proven', localeForBot: () => 'en',
-      triggerUserAuthEnabledFor: () => true, streamingCardDisabledFor: () => false,
+      triggerUserAuthEnabledFor: () => true, startTurnReceivedReaction: () => undefined,
     });
     Object.assign(scope.askSession, { scope: 'thread', activeInteractiveTurn: {
       turnId: 'om_original', caller: { senderType: 'user', requestLarkAppId: 'app', requestUserOpenId: 'ou_other' },

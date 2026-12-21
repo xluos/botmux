@@ -24,7 +24,11 @@
  *
  * The real forkWorker spawns a child process; we inject a spy via opts.
  */
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { verifyAntigravityTransport } from '../src/services/antigravity-transport.js';
 
 vi.mock('../src/services/session-store.js', () => {
   let counter = 0;
@@ -61,9 +65,16 @@ vi.mock('../src/services/session-store.js', () => {
 // stubbed config would break import) so the "codex terminal is forkable" cases
 // assert against a KNOWN global-off state rather than the dev machine's real
 // ~/.botmux/config.json (test-hygiene: avoids environment-dependent drift).
+const rawGlobalSessionEnv = vi.hoisted(() => vi.fn(() => undefined));
 vi.mock('../src/global-config.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/global-config.js')>();
-  return { ...actual, readGlobalConfig: vi.fn(() => ({})) };
+  return {
+    ...actual,
+    readGlobalConfig: vi.fn(() => ({})),
+    // Controlled global session-env layer (default: none, matching the fenced
+    // empty config) so the live-composed-transport test can inject ACP.
+    readRawGlobalSessionEnv: rawGlobalSessionEnv,
+  };
 });
 vi.mock('../src/bot-registry.js', () => ({
   getBot: vi.fn(() => ({
@@ -116,6 +127,7 @@ import {
   forkClosedSession,
   withActiveSessionKeyLock,
   isForkCapableSession,
+  forkCapabilityError,
   forkWorker,
   setActiveSessionsRegistry,
   turnStartingCardStatus,
@@ -179,6 +191,17 @@ const callFork = (
   forkWorkerImpl: forkWorkerSpy as any,
 });
 
+// Fork capability resolves BOTMUX_SANDBOX with env-first precedence, so pin
+// it to "no force" for EVERY test: a scratch-forced host must not make a
+// positive forkable case fail when run alone, and the stub is restored after
+// each test instead of leaking into later describes.
+beforeEach(() => {
+  vi.stubEnv('BOTMUX_SANDBOX', '');
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
 describe('isForkCapableSession', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -189,7 +212,7 @@ describe('isForkCapableSession', () => {
   });
 
   it('accepts native fork-capable CLIs on a local terminal', () => {
-    for (const cliId of ['claude-code', 'seed', 'relay', 'codex', 'traex', 'grok', 'antigravity', 'qodercli'] as const) {
+    for (const cliId of ['claude-code', 'seed', 'relay', 'codex', 'traex', 'grok', 'antigravity', 'qodercli', 'onlyloops'] as const) {
       const ds = makeSourceDs({ cliId });
       expect(isForkCapableSession(ds)).toBe(true);
     }
@@ -235,6 +258,16 @@ describe('isForkCapableSession', () => {
     }
   });
 
+  it('forkCapabilityError: scratch refusal gets its own code; remote and unknown CLIs stay generic', () => {
+    expect(forkCapabilityError(makeSourceDs({ cliId: 'antigravity', sandbox: 'scratch' }))).toBe('fork_scratch_unsupported');
+    expect(forkCapabilityError(makeSourceDs({ cliId: 'qodercli', sandbox: 'scratch' }))).toBe('fork_scratch_unsupported');
+    expect(forkCapabilityError(makeSourceDs({ cliId: 'antigravity', sandbox: true }))).toBeUndefined();
+    // Remote backend bypasses the sandbox, so the generic refusal applies.
+    expect(forkCapabilityError(makeSourceDs({ cliId: 'antigravity', sandbox: 'scratch', backendType: 'remote-runner' })))
+      .toBe('fork_unsupported_backend');
+    expect(forkCapabilityError(makeSourceDs({ cliId: 'aiden', sandbox: 'scratch' }))).toBe('fork_unsupported_backend');
+  });
+
   it('keeps Antigravity forkable under the oncall sandbox and other CLIs under scratch', () => {
     expect(isForkCapableSession(makeSourceDs({ cliId: 'antigravity', sandbox: true }))).toBe(true);
     expect(isForkCapableSession(makeSourceDs({ cliId: 'claude-code', sandbox: 'scratch' }))).toBe(true);
@@ -254,13 +287,26 @@ describe('isForkCapableSession', () => {
     }
   });
 
+  it('refuses OnlyLoops in the scratch COW sandbox (fork child overlay cannot see source session dir)', () => {
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'onlyloops', sandbox: 'scratch' }))).toBe(false);
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'onlyloops', sandbox: true }))).toBe(true);
+    vi.stubEnv('BOTMUX_SANDBOX', 'scratch');
+    try {
+      expect(isForkCapableSession(makeSourceDs({ cliId: 'onlyloops', sandbox: false }))).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('refuses aiden because its adapter has no native fork contract', () => {
     const ds = makeSourceDs({ cliId: 'aiden' });
     expect(isForkCapableSession(ds)).toBe(false);
   });
 
-  it('refuses codex-app (app-server live session, no local rollout)', () => {
+  it('allows local Codex App but never forks an unconfirmed child', () => {
     const ds = makeSourceDs({ cliId: 'codex-app' });
+    expect(isForkCapableSession(ds)).toBe(true);
+    ds.session.pendingForkSession = true;
     expect(isForkCapableSession(ds)).toBe(false);
   });
 
@@ -295,6 +341,110 @@ describe('isForkCapableSession', () => {
       initConfig: { type: 'init', codexRpcInput: true } as any,
     });
     expect(isForkCapableSession(ds)).toBe(false);
+  });
+
+  it('refuses Antigravity ACP transport at the gate (live or frozen env); terminal stays forkable', () => {
+    const mockEnv = (env?: Record<string, string>) => vi.mocked(getBot).mockReturnValue({
+      config: { cliId: 'antigravity', larkAppId: 'cli_app_test', env },
+      botName: 'TestBot',
+    } as any);
+    mockEnv({ AGY_BOTMUX_TRANSPORT: 'acp' });
+    const ds = makeSourceDs({ cliId: 'antigravity' });
+    expect(isForkCapableSession(ds)).toBe(false);
+    expect(forkCapabilityError(ds)).toBe('fork_unsupported_backend');
+    // Spawn-time env still ACP after the live config flipped back to terminal.
+    mockEnv({ AGY_BOTMUX_TRANSPORT: 'terminal' });
+    const frozen = makeSourceDs({ cliId: 'antigravity' }, {
+      initConfig: { type: 'init', env: { AGY_BOTMUX_TRANSPORT: 'acp' } } as any,
+    });
+    expect(isForkCapableSession(frozen)).toBe(false);
+    expect(isForkCapableSession(ds)).toBe(true);
+    mockEnv(undefined);
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'antigravity' }))).toBe(true);
+  });
+
+  it('does not refuse a terminal Antigravity /cli snapshot whose bot env sets ACP (bot set is skipped at spawn)', () => {
+    // A bot-level AGY_BOTMUX_TRANSPORT=acp targets the bot's default CLI. A
+    // /cli-selected (or instance-bound) session skips the bot env SET at spawn,
+    // so its frozen/live transport is terminal and its fork child inherits the
+    // same snapshot and skips the set too. Reading raw botCfg.env would wrongly
+    // refuse this forkable terminal session.
+    vi.mocked(getBot).mockReturnValue({
+      config: { cliId: 'antigravity', larkAppId: 'cli_app_test', env: { AGY_BOTMUX_TRANSPORT: 'acp' } },
+      botName: 'TestBot',
+    } as any);
+    const snapshot = makeSourceDs(
+      { cliId: 'antigravity', cliLaunchSnapshot: { version: 1, state: 'resolved', cliId: 'antigravity' } as any },
+      { initConfig: { type: 'init', env: {} } as any },
+    );
+    expect(isForkCapableSession(snapshot)).toBe(true);
+    expect(forkCapabilityError(snapshot)).toBeUndefined();
+    // The same skip rule applies to native-instance-bound sessions.
+    const instanceBound = makeSourceDs(
+      { cliId: 'antigravity', cliInstanceBinding: { instanceId: 'inst-1' } as any },
+      { initConfig: { type: 'init', env: {} } as any },
+    );
+    expect(isForkCapableSession(instanceBound)).toBe(true);
+  });
+
+  it('refuses Antigravity when the LIVE COMPOSED env (global sessionEnv layer) resolves to ACP', () => {
+    // The spawn composes global + bot env via resolveSessionEnvForSession, not
+    // raw botCfg.env. A global sessionEnv ACP opt-in must reach the gate even
+    // when the bot has no AGY key and the frozen env is terminal.
+    vi.mocked(getBot).mockReturnValue({
+      // Bot does not set the key; the global sessionEnv layer supplies ACP.
+      config: { cliId: 'antigravity', larkAppId: 'cli_app_test' },
+      botName: 'TestBot',
+    } as any);
+    rawGlobalSessionEnv.mockReturnValue({ set: { AGY_BOTMUX_TRANSPORT: 'acp' } });
+    try {
+      const ds = makeSourceDs(
+        { cliId: 'antigravity' },
+        { initConfig: { type: 'init', env: { AGY_BOTMUX_TRANSPORT: 'terminal' } } as any },
+      );
+      expect(isForkCapableSession(ds)).toBe(false);
+      expect(forkCapabilityError(ds)).toBe('fork_unsupported_backend');
+    } finally {
+      rawGlobalSessionEnv.mockReturnValue(undefined);
+    }
+  });
+
+  it('reads the durable ACP transport marker for restored/closed sources without frozen initConfig', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'pr5801-marker-'));
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    try {
+      const acpId = 'restored-acp-session';
+      verifyAntigravityTransport({
+        dataDir, sessionId: acpId, transport: 'acp', reattach: false,
+      });
+      // Restored runtime literal / forkClosedSession synthesis carry no initConfig.
+      const restoredAcp = makeSourceDs(
+        { cliId: 'antigravity', sessionId: acpId, status: 'closed' as any },
+        {},
+      );
+      vi.mocked(getBot).mockReturnValue({
+        config: { cliId: 'antigravity', larkAppId: 'cli_app_test' },
+        botName: 'TestBot',
+      } as any);
+      expect(isForkCapableSession(restoredAcp)).toBe(false);
+      expect(forkCapabilityError(restoredAcp)).toBe('fork_unsupported_backend');
+
+      // A terminal marker stays forkable.
+      const termId = 'restored-terminal-session';
+      verifyAntigravityTransport({
+        dataDir, sessionId: termId, transport: 'terminal', reattach: false,
+      });
+      const restoredTerm = makeSourceDs({ cliId: 'antigravity', sessionId: termId });
+      expect(isForkCapableSession(restoredTerm)).toBe(true);
+
+      // No marker (pre-marker / lost file) is not positive ACP evidence: keep
+      // the historical terminal default forkable rather than false-refusing.
+      const noMarker = makeSourceDs({ cliId: 'antigravity', sessionId: 'ancient-terminal-session' });
+      expect(isForkCapableSession(noMarker)).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it('refuses a non-forkable CLI (e.g. opencode)', () => {
@@ -362,6 +512,33 @@ describe('forkSession — frozen launch posture inheritance', () => {
       config: { cliId: 'claude-code', larkAppId: 'cli_app_test' },
       botName: 'TestBot',
     } as any);
+  });
+
+  it('forks a OnlyLoops session through daemon forkSession with pendingForkSession and source native ID', async () => {
+    vi.mocked(getBot).mockReturnValue({
+      config: { cliId: 'onlyloops', larkAppId: 'cli_app_test' },
+      botName: 'OnlyLoopsBot',
+    } as any);
+    const src = makeSourceDs({
+      cliId: 'onlyloops',
+      cliSessionId: 'fl_parent_daemon_1',
+      sandbox: false,
+      reasoningEffort: 'high',
+    });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    expect(isForkCapableSession(src)).toBe(true);
+    const res = await callFork(src);
+    expect(res.ok).toBe(true);
+    const child = vi.mocked(sessionStore.createSession).mock.results[0].value as Session;
+    expect(child.cliId).toBe('onlyloops');
+    expect(child.cliSessionId).toBe('fl_parent_daemon_1');
+    expect(child.pendingForkSession).toBe(true);
+    expect(child.reasoningEffort).toBe('high');
+    expect(forkWorkerSpy).toHaveBeenCalledTimes(1);
+    const childDs = forkWorkerSpy.mock.calls[0]?.[0] as DaemonSession;
+    expect(childDs.session.pendingForkSession).toBe(true);
+    expect(src.session.cliSessionId).toBe('fl_parent_daemon_1');
+    expect(src.session.pendingForkSession).toBeFalsy();
   });
 
   it('prepares a shared child without handing the source ID to terminal fork', async () => {
@@ -807,8 +984,8 @@ describe('forkSession — refusals', () => {
     expect(forkWorkerSpy).not.toHaveBeenCalled();
   });
 
-  it('fork_unsupported_backend for a codex-app source', async () => {
-    const src = makeSourceDs({ cliId: 'codex-app' });
+  it('fork_unsupported_backend for an externally adopted codex-app source', async () => {
+    const src = makeSourceDs({ cliId: 'codex-app', projectImportSource: 'adopt' });
     registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
     const r = await callFork(src);
     expect(r.ok).toBe(false);
@@ -1148,6 +1325,21 @@ describe('forkClosedSession（/resume <别处的 id>：从已关闭记录复制�
       childOwnerOpenId: 'ou_resumer',
     });
   };
+
+  it('已关闭的 Antigravity scratch 记录（无上报身份，退回冻结值）返回 scratch 专用错误而非通用不支持', async () => {
+    vi.stubEnv('BOTMUX_SANDBOX', '');
+    try {
+      const row = closedRow({ cliId: 'antigravity', sandbox: 'scratch' });
+      expect(await callClosedFork(row)).toEqual({ ok: false, error: 'fork_scratch_unsupported' });
+      expect(forkWorkerSpy).not.toHaveBeenCalled();
+      // Env-forced scratch on a row frozen off hits the same refusal.
+      vi.stubEnv('BOTMUX_SANDBOX', 'scratch');
+      expect(await callClosedFork(closedRow({ cliId: 'antigravity', sandbox: false })))
+        .toEqual({ ok: false, error: 'fork_scratch_unsupported' });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   it('在目标锚点铸出带完整上下文的子会话，原关闭记录不动', async () => {
     const row = closedRow();
